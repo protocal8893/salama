@@ -182,6 +182,29 @@ pub fn image_transform<'py>(
     }
 }
 
+/// File name for Content-Disposition: last path segment, extension matching the content type,
+/// characters other than [A-Za-z0-9._-] replaced so the header needs no quoting rules.
+fn save_name(rel: &str, ctype: &str) -> String {
+    let last = rel.rsplit('/').next().unwrap_or("image");
+    let stem = match last.rfind('.') {
+        Some(i) if i > 0 => &last[..i],
+        _ => last,
+    };
+    let stem: String = stem
+        .chars()
+        .take(100)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let ext = match ctype {
+        "image/avif" => "avif",
+        "image/webp" => "webp",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        _ => "jpg",
+    };
+    format!("{}.{ext}", if stem.is_empty() { "image" } else { &stem })
+}
+
 /// The mount serving this path, if any.
 pub fn mount_for(path: &str) -> Option<Arc<ImageMount>> {
     if !ANY.load(Relaxed) {
@@ -346,6 +369,11 @@ pub async fn handle(m: Arc<ImageMount>, req: Request<Incoming>) -> Resp {
     if !not_modified {
         h.insert(CONTENT_TYPE, HeaderValue::from_static(v.ctype));
         h.insert(CONTENT_LENGTH, HeaderValue::from(v.body.len()));
+        // "Save image as" names the file after the URL (poster.jpg) although the body may be AVIF
+        // or WebP: give it the name with the real extension
+        if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename=\"{}\"", save_name(&rel, v.ctype))) {
+            h.insert(hyper::header::CONTENT_DISPOSITION, cd);
+        }
     }
     h.insert(ETAG, v.etag.clone());
     h.insert(VARY, HeaderValue::from_static("Accept"));
@@ -631,7 +659,19 @@ pub fn transform(src: &[u8], width: u32, want: Want, max_pixels: u64) -> Result<
                 )
                 .write_image(&px, w, h, ct)
                 .map_err(bad)?;
-                (buf, "image/png")
+                // an opaque PNG that is really a photo or painting (posters often are) is much
+                // smaller as JPEG; drawings, text and screenshots compress well as PNG and stay PNG
+                let mut jpg = Vec::new();
+                if !alpha {
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, JPEG_QUALITY)
+                        .write_image(&px, w, h, ct)
+                        .map_err(bad)?;
+                }
+                if !jpg.is_empty() && jpg.len() * 2 < buf.len() {
+                    (jpg, "image/jpeg")
+                } else {
+                    (buf, "image/png")
+                }
             } else {
                 use image::ImageEncoder;
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY)

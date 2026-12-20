@@ -170,8 +170,17 @@ def images_tests(check) -> None:
     ANY = {"Accept": "*/*"}
     try:
         s, h, b = raw_get(port, "/img/photo.png?w=300", ANY)
-        check("images: w=300 snaps up to 384, PNG source stays PNG for */*",
+        check("images: w=300 snaps up to 384, flat-colour PNG stays PNG for */*",
               (s, h.get("content-type"), image_size(b), h.get("vary")), (200, "image/png", (384, 230), "Accept"))
+        s, h, b = raw_get(port, "/img/noise.png?w=256", ANY)
+        check("images: photo-like opaque PNG becomes JPEG for */*", (s, h.get("content-type"), image_size(b)),
+              (200, "image/jpeg", (256, 256)))
+        s, h, b = raw_get(port, "/img/photo.jpg?w=128", AVIF)
+        s, h, b = raw_get(port, "/img/photo.jpg?w=128", WEBP)
+        check("images: saved file name has the real extension",
+              h.get("content-disposition"), 'inline; filename="photo.webp"')
+        s, h, b = raw_get(port, "/img/sub/small.png", ANY)
+        check("images: file name kept for the original format", h.get("content-disposition"), 'inline; filename="small.png"')
         s, h, b = raw_get(port, "/img/photo.jpg?w=100", ANY)
         check("images: JPEG source, w=100 -> 128 wide JPEG", (s, h.get("content-type"), image_size(b)),
               (200, "image/jpeg", (128, 64)))

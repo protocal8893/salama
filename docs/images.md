@@ -50,7 +50,7 @@ Both write an `<img>` with:
 | | |
 |---|---|
 | Size | `?w=` is rounded up to 32, 64, 128, 256, 384, 512, 768, 1024, 1536 or 2048. Random widths cannot fill the cache. Images are never enlarged; without `w`, at most 2048 wide. |
-| Format | Picked from the browser's `Accept` header: AVIF, then WebP, then JPEG, or PNG for transparent images. Sent with `Vary: Accept`. |
+| Format | Picked from the browser's `Accept` header: AVIF, then WebP, then JPEG, or PNG for transparent images. Sent with `Vary: Accept`. An opaque PNG that compresses like a photo (less than half the size as JPEG) is sent as JPEG; drawings and screenshots stay PNG. `Content-Disposition` gives the real extension, so "Save image as" saves `poster.avif`, not an AVIF named `poster.jpg`. |
 | AVIF | Takes about 1 s per poster, so the first request gets WebP and the AVIF is made in the background. That WebP answer has `max-age=60`, so the browser asks again later and gets the AVIF. |
 | Quality | Chosen once for photos and artwork: AVIF 62, WebP 75, JPEG 78. |
 | Clean-up | EXIF rotation is applied and metadata is dropped. If the result is not smaller and nothing needed resizing, the original is sent. GIFs are sent as they are, to keep the animation. |

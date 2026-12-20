@@ -23,6 +23,26 @@ def png(width: int, height: int, rgba: bool = False, color=(200, 80, 40)) -> byt
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
+def noise_png(width: int, height: int) -> bytes:
+    """An opaque PNG with smooth gradients and noise: compresses like a photo, not like a drawing."""
+    import random
+
+    rnd = random.Random(1)
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            row += bytes(((x + rnd.randrange(40)) % 256, (y + rnd.randrange(40)) % 256, (x + y + rnd.randrange(40)) % 256))
+        rows.append(b"\x00" + bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
 def with_orientation(jpeg: bytes, orientation: int) -> bytes:
     """Insert an EXIF block with this orientation after the JPEG start marker."""
     ifd = struct.pack(">HHHIHH", 1, 0x0112, 3, 1, orientation, 0) + struct.pack(">I", 0)
@@ -35,6 +55,7 @@ def make_files() -> None:
     shutil.rmtree(ROOT, ignore_errors=True)
     (ROOT / "img" / "sub").mkdir(parents=True)
     (ROOT / "img" / "photo.png").write_bytes(png(1000, 600))
+    (ROOT / "img" / "noise.png").write_bytes(noise_png(512, 512))
     (ROOT / "img" / "alpha.png").write_bytes(png(300, 200, rgba=True))
     jpeg, _ = velo_core.image_transform(png(400, 200), None, "jpeg", 40_000_000)
     (ROOT / "img" / "photo.jpg").write_bytes(bytes(jpeg))
