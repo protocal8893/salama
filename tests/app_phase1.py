@@ -13,6 +13,12 @@ from pydantic import BaseModel, Field
 from veloapi import APIRouter, Depends, HTTPException, Query, Velo
 
 app = Velo(title="phase1")
+
+
+@app.get("/required")
+def required(q: str = Query(..., min_length=1)) -> dict:
+    """Query(...) is a required parameter, as in FastAPI."""
+    return {"q": q}
 app.add_gzip(minimum_size=500)
 app.mount_static("/", "static_site")
 

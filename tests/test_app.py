@@ -273,6 +273,8 @@ def phase1_tests(check) -> None:
               (200, {"id": 1, "title": "A", "status": "airing", "aired": "2020-01-02"}))
         s, b = call(port, "/api/anime/9")
         check("HTTPException in a dependency", (s, json.loads(b)), (404, {"detail": "Anime not found"}))
+        check("Query(...) is required: missing -> 422, given -> 200",
+              (call(port, "/required")[0], json.loads(call(port, "/required?q=hi")[1])), (422, {"q": "hi"}))
         s, b, h = call(port, "/api/anime-async/9", want_headers=True)
         check("HTTPException in async handler keeps headers", (s, json.loads(b), h.get("x-reason")),
               (404, {"detail": "Anime not found"}, "missing"))

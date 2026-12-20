@@ -244,7 +244,8 @@ class _Marker:
     def __init__(self, default: Any = inspect.Parameter.empty, *, ge: float | None = None, gt: float | None = None,
                  le: float | None = None, lt: float | None = None, min_length: int | None = None,
                  max_length: int | None = None, description: str | None = None):
-        self.default = default
+        # Query(...) / Path(...) mean "required", as in FastAPI
+        self.default = inspect.Parameter.empty if default is ... else default
         self.ge, self.gt, self.le, self.lt = ge, gt, le, lt
         self.min_length, self.max_length = min_length, max_length
         self.description = description
