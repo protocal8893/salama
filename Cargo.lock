@@ -1688,6 +1688,7 @@ dependencies = [
  "deadpool-postgres",
  "fast_image_resize",
  "flate2",
+ "futures-util",
  "http-body-util",
  "httpdate",
  "hyper",

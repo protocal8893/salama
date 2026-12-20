@@ -53,7 +53,7 @@ try:
 except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
-__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
 
 _REQ = "__velo_request__"  # hidden plan parameter used by middleware
@@ -596,18 +596,42 @@ class Postgres:
         return await db.fetch_json("SELECT ...", ...)    # rows encoded as JSON in Rust (RawJSON)
 
     Works in any asyncio code (also FastAPI). Statements are prepared once per connection.
-    Supported column types: bool, int2/4/8, float4/8, numeric (as float), text, varchar,
+    Supported column types: bool, int2/4/8, float4/8, numeric (float, or exact Decimal with
+    numeric="decimal"; Decimal parameters are always sent exactly), void (None), text, varchar,
     timestamptz/timestamp, date, json/jsonb, text[] and int[]; cast others in SQL (`::text`).
     Errors raise RuntimeError with the server's message and SQLSTATE."""
 
-    def __init__(self, url: str, max_size: int = 16):
-        self._pool = velo_core.pg_pool(url, max_size)
+    def __init__(self, url: str, max_size: int = 16, numeric: str = "float"):
+        """numeric="decimal": numeric columns come back as exact decimal.Decimal (and as exact
+        numbers in fetch_json), as asyncpg does; the default "float" gives Python floats."""
+        if numeric not in ("float", "decimal"):
+            raise ValueError("numeric must be 'float' or 'decimal'")
+        self._pool = velo_core.pg_pool(url, max_size, numeric == "decimal")
+
+    _conn = None  # set on a Transaction: its queries run on that one connection
 
     def _q(self, mode: int, sql: str, args: tuple):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        velo_core.pg_query(self._pool, mode, sql, args, loop, fut, _pg_resolve)
+        velo_core.pg_query(self._pool, mode, sql, args, loop, fut, _pg_resolve, self._conn)
         return fut
+
+    async def executemany(self, sql: str, rows) -> int:
+        """Runs one statement for each row of parameters, e.g.
+        `await db.executemany("INSERT INTO views(anime_id, at) VALUES ($1, $2)", [(1, t), (2, t)])`.
+        All rows go to the server at once (one round trip, not one per row) and are applied all or
+        none. Returns the number of rows changed."""
+        rows = [tuple(r) for r in rows]
+        if not rows:
+            return 0
+        return await self._q(6, sql, (rows,))
+
+    def transaction(self, isolation: str | None = None) -> "Transaction":
+        """`async with db.transaction() as tx:` runs the queries made through `tx` on one
+        connection, in one transaction: COMMIT at the end of the block, ROLLBACK if it raises.
+        isolation: None (the server default, read committed), "repeatable read" or "serializable".
+        Use `tx` inside the block, not `db`: `db` would take another connection."""
+        return Transaction(self, isolation)
 
     async def fetch(self, sql: str, *args) -> list[dict]:
         return await self._q(0, sql, args)
@@ -636,6 +660,50 @@ class Postgres:
 
     def close(self) -> None:
         self._pool.close()
+
+
+class Transaction(Postgres):
+    """See `Postgres.transaction()`. Has the same query methods as `Postgres`."""
+
+    _ISOLATION = {None: "BEGIN", "read committed": "BEGIN ISOLATION LEVEL READ COMMITTED",
+                  "repeatable read": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                  "serializable": "BEGIN ISOLATION LEVEL SERIALIZABLE"}
+
+    def __init__(self, db: Postgres, isolation: str | None = None):  # noqa: super().__init__ makes a pool
+        if isolation not in self._ISOLATION:
+            raise ValueError(f"isolation {isolation!r}: use None, 'read committed', 'repeatable read' or 'serializable'")
+        self._pool, self._begin, self._conn = db._pool, self._ISOLATION[isolation], None
+
+    async def __aenter__(self) -> "Transaction":
+        if self._conn is not None:
+            raise RuntimeError("this transaction is already open")
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        velo_core.pg_acquire(self._pool, loop, fut, _pg_resolve)
+        self._conn = await fut
+        try:
+            await self.execute(self._begin)
+        except BaseException:
+            velo_core.pg_release(self._conn, True)
+            self._conn = None
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        conn, clean = self._conn, False
+        try:
+            await self.execute("ROLLBACK" if exc_type else "COMMIT")
+            clean = True
+        finally:
+            self._conn = None
+            # a failed COMMIT/ROLLBACK or a cancellation leaves the connection in an unknown state
+            velo_core.pg_release(conn, not clean)
+
+    def transaction(self, isolation=None):
+        raise RuntimeError("nested transactions are not supported: use SAVEPOINT")
+
+    def close(self) -> None:
+        raise RuntimeError("close() the Postgres pool, not a transaction")
 
 
 class ResponseCache:

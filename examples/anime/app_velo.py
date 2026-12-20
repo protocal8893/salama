@@ -10,6 +10,7 @@ import sys
 import veloapi
 from veloapi import Velo
 
+import events
 import routes
 from db import DB
 
@@ -17,7 +18,9 @@ from db import DB
 async def lifespan(_app):
     # veloapi enters this on every event loop: one database pool per loop, closed at shutdown
     await DB.start()
+    events.SINK.start()  # one writer thread per process (start() is idempotent)
     yield
+    events.SINK.stop()  # writes the events still buffered before the process exits
     await DB.stop()
 
 

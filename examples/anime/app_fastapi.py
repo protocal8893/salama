@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
+import events
 import routes
 from db import DB
 
@@ -72,7 +73,9 @@ class SimpleCache:
 @asynccontextmanager
 async def lifespan(_app):
     await DB.start()
+    events.SINK.start()
     yield
+    events.SINK.stop()  # writes the events still buffered before the process exits
     await DB.stop()
 
 

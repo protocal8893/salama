@@ -53,6 +53,32 @@ async function api(path, { method = "GET", body } = {}) {
   return data;
 }
 
+// ---------- events (views, clicks, watch time) ----------
+// Collected here and sent together every 5 s (and when the page is closed), so a busy page
+// makes one small request instead of one per event. The server answers at once and writes them
+// in batches; "กำลังฮิตวันนี้" on the home page comes from these counts.
+const eventQueue = [];
+function track(type, animeId, extra = {}) {
+  if (!animeId) return;
+  eventQueue.push({ type, anime_id: +animeId, ...extra });
+  if (eventQueue.length >= 100) flushEvents();
+}
+function flushEvents() {
+  if (!eventQueue.length) return;
+  const events = eventQueue.splice(0, 100);
+  const headers = { "Content-Type": "application/json" };
+  if (session.token) headers.Authorization = `Bearer ${session.token}`;
+  // keepalive: the request survives the page being closed
+  fetch("/api/events", { method: "POST", headers, body: JSON.stringify({ events }), keepalive: true }).catch(() => {});
+}
+setInterval(flushEvents, 5000);
+addEventListener("pagehide", flushEvents);
+addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushEvents(); });
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.('a[href^="#/anime/"]');
+  if (a) track("click", a.getAttribute("href").split("/")[2]);
+});
+
 function toast(msg, ok = true) {
   const t = document.getElementById("toast");
   t.innerHTML = `<div class="px-4 py-2 rounded-lg shadow-lg text-sm ${ok ? "bg-emerald-600" : "bg-rose-600"}">${esc(msg)}</div>`;
@@ -146,6 +172,7 @@ async function pageHome() {
           <div class="min-w-0"><div class="text-sm font-semibold line-clamp-2">${esc(c.anime_title)}</div>
           <div class="text-xs text-slate-400">ตอนที่ ${c.number} · ${fmtTime(c.progress_sec)} / ${fmtTime(c.duration_sec)}</div></div></div>
           <div class="progress"><div style="width:${Math.min(100, (100 * c.progress_sec) / c.duration_sec)}%"></div></div></a>`).join("")}</div></section>` : ""}
+    ${row("กำลังฮิตวันนี้", home.today || [])}
     ${row("กำลังมาแรง", home.trending, "#/schedule")}
     <section class="mb-10"><h2 class="text-lg md:text-xl font-bold mb-3">ตอนล่าสุด</h2>
       <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">${home.latest_episodes.map((e) => `
@@ -233,6 +260,7 @@ async function pageBrowse(params) {
 async function pageAnime(id, params) {
   $view.innerHTML = `<div class="skeleton h-80 mb-6"></div>`;
   const reviewPage = +params.get("rp") || 1;
+  track("view", id);
   const [a, eps, related, reviews] = await Promise.all([api(`/anime/${id}`), api(`/anime/${id}/episodes`),
     api(`/anime/${id}/related`), api(`/anime/${id}/reviews?page=${reviewPage}&per_page=5`)]);
   const title = a.title_english || a.title;
@@ -406,7 +434,11 @@ async function pageWatch(id, params) {
       },
     },
   });
-  const timer = setInterval(() => { if (player.getPlayerState?.() === YT.PlayerState.PLAYING) save(); }, 15000);
+  const timer = setInterval(() => {
+    if (player.getPlayerState?.() !== YT.PlayerState.PLAYING) return;
+    save();
+    track("watch", ep.anime_id, { episode_id: ep.id, seconds: 15 });
+  }, 15000);
   cleanup.push(() => { clearInterval(timer); save(); player.destroy?.(); });
 
   // comments

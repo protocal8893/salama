@@ -2249,6 +2249,9 @@ fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(images::image_transform, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_pool, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_query, m)?)?;
+    m.add_function(wrap_pyfunction!(pg::pg_acquire, m)?)?;
+    m.add_function(wrap_pyfunction!(pg::pg_release, m)?)?;
+    m.add_class::<pg::PgConn>()?;
     m.add_class::<pg::PgPool>()?;
     m.add_class::<PyRequest>()?;
     Ok(())

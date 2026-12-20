@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 import auth
+import events
 import queries as Q
 from db import DB
 
@@ -95,6 +96,17 @@ class CommentIn(BaseModel):
     parent_id: int | None = None
 
 
+class EventIn(BaseModel):
+    type: Literal["view", "click", "watch"]
+    anime_id: int = Field(ge=1)
+    episode_id: int | None = Field(default=None, ge=1)
+    seconds: int = Field(default=0, ge=0, le=3600)
+
+
+class EventBatch(BaseModel):
+    events: list[EventIn] = Field(min_length=1, max_length=100)
+
+
 class ProgressIn(BaseModel):
     episode_id: int
     position_sec: int = Field(ge=0, le=86_400)
@@ -150,6 +162,7 @@ CACHE_TTL = {
     "/api/genres": 300,
     "/api/studios": 300,
     "/api/schedule": 300,
+    "/api/trending/today": 30,
     "/api/episodes/{episode_id}": 60,
     "/api/episodes/{episode_id}/comments": 10,
     "/api/users/{username}": 30,
@@ -190,6 +203,33 @@ def make_router(fw, cache: bool = False, invalidate=None):
             raise HTTPException(404, "Anime not found")
         return anime_id
 
+    # -- events (views, clicks, watch time): buffered, written in batches by events.py -------
+    anime_ids: set[int] = set()
+
+    @api.post("/events", status_code=202, tags=["events"])
+    async def post_events(batch: EventBatch, user: dict | None = Depends(optional_user)) -> dict:
+        """Up to 100 events per request. Answers at once (202); they are written within about a
+        second. 503 + Retry-After when the server is behind on writing."""
+        if not anime_ids:
+            anime_ids.update(r["id"] for r in await DB.fetch(Q.ANIME_IDS))
+        known = [e for e in batch.events if e.anime_id in anime_ids]
+        rows = events.parse([e.model_dump() for e in known], user["id"] if user else None)
+        if rows and not events.SINK.add(rows):
+            raise HTTPException(503, "Too many events right now, try again shortly", headers={"Retry-After": "2"})
+        return {"accepted": len(rows), "ignored": len(batch.events) - len(rows)}
+
+    @api.get("/trending/today", tags=["events"], **C("/trending/today"))
+    async def trending_today(limit: int = Query(12, ge=1, le=50)) -> list:
+        """Most viewed anime today (UTC), from the event counters."""
+        day = dt.datetime.now(dt.timezone.utc).date()
+        return [{**card(r), "views": r["views"], "watch_seconds": r["watch_seconds"]}
+                for r in await DB.fetch(Q.TRENDING_TODAY, day, limit)]
+
+    @api.get("/_events", tags=["meta"])
+    def event_stats() -> dict:
+        """This process's event counters (for the load test)."""
+        return {**events.SINK.stats, "pending": events.SINK.pending()}
+
     # -- catalogue ---------------------------------------------------------------------------
     @api.get("/health", tags=["meta"])
     async def health() -> dict:
@@ -203,11 +243,13 @@ def make_router(fw, cache: bool = False, invalidate=None):
     async def home() -> dict:
         """Everything the home page shows, in one call."""
         # five independent queries: with Postgres they run at the same time on separate connections
-        hero, trending, popular, top_rated, latest = await asyncio.gather(
+        hero, trending, popular, top_rated, latest, today = await asyncio.gather(
             DB.fetch(Q.HOME_HERO), DB.fetch(Q.HOME_TRENDING), DB.fetch(Q.HOME_POPULAR),
-            DB.fetch(Q.HOME_TOP_RATED), DB.fetch(Q.LATEST_EPISODES))
+            DB.fetch(Q.HOME_TOP_RATED), DB.fetch(Q.LATEST_EPISODES),
+            DB.fetch(Q.TRENDING_TODAY, dt.datetime.now(dt.timezone.utc).date(), 12))
         return {
             "hero": [card(r) for r in hero],
+            "today": [{**card(r), "views": r["views"]} for r in today],
             "trending": [card(r) for r in trending],
             "popular": [card(r) for r in popular],
             "top_rated": [card(r) for r in top_rated],

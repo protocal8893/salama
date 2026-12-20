@@ -85,6 +85,27 @@ INSERT_REVIEW = ("INSERT INTO reviews (user_id, anime_id, rating, text, created_
 # schema changes for databases made before them (run at startup; see migrate.py)
 ENSURE_SCHEMA = ["CREATE UNIQUE INDEX IF NOT EXISTS reviews_user_anime ON reviews (user_id, anime_id)"]
 
+# events (events.py): raw events, no foreign keys (written in bulk); per-day counters for "trending"
+EVENTS_SCHEMA_PG = [
+    "CREATE TABLE IF NOT EXISTS events (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at timestamptz NOT NULL, "
+    "kind smallint NOT NULL, anime_id int NOT NULL, episode_id int, user_id int, seconds int NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS events_at ON events (at)",
+    "CREATE TABLE IF NOT EXISTS anime_daily (day date NOT NULL, anime_id int NOT NULL, views bigint NOT NULL DEFAULT 0, "
+    "clicks bigint NOT NULL DEFAULT 0, watch_seconds bigint NOT NULL DEFAULT 0, PRIMARY KEY (day, anime_id))",
+    "CREATE INDEX IF NOT EXISTS anime_daily_top ON anime_daily (day, views DESC)",
+]
+EVENTS_SCHEMA_SQLITE = [
+    "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind INTEGER NOT NULL, "
+    "anime_id INTEGER NOT NULL, episode_id INTEGER, user_id INTEGER, seconds INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS events_at ON events (at)",
+    "CREATE TABLE IF NOT EXISTS anime_daily (day TEXT NOT NULL, anime_id INTEGER NOT NULL, views INTEGER NOT NULL DEFAULT 0, "
+    "clicks INTEGER NOT NULL DEFAULT 0, watch_seconds INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, anime_id))",
+    "CREATE INDEX IF NOT EXISTS anime_daily_top ON anime_daily (day, views DESC)",
+]
+TRENDING_TODAY = (f"SELECT {CARD}, d.views, d.clicks, d.watch_seconds FROM anime_daily d JOIN anime a ON a.id = d.anime_id "
+                  "WHERE d.day = $1 ORDER BY d.views DESC, d.watch_seconds DESC, a.popularity LIMIT $2")
+ANIME_IDS = "SELECT id FROM anime"
+
 EPISODE = ("SELECT e.id, e.anime_id, e.number, e.title, e.duration_sec, e.aired_at, e.youtube_id, e.views, "
            "a.title AS anime_title, a.title_english AS anime_title_english, a.poster_url, a.episodes_total "
            "FROM episodes e JOIN anime a ON a.id = e.anime_id WHERE e.id = $1")

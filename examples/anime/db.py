@@ -64,6 +64,12 @@ class PgDB:
     async def execute(self, sql: str, *args) -> None:
         await self._pool().execute(sql, *_pg_args(args))
 
+    async def write_events(self, insert: str, rows: list, upsert: str, daily: list) -> None:
+        """Both statements in one transaction (events.py)."""
+        async with self._pool().acquire() as c, c.transaction():
+            await c.executemany(insert, rows)
+            await c.executemany(upsert, daily)
+
 
 def _pg_args(args: tuple) -> tuple:
     """Postgres text cannot hold NUL characters (the query fails); drop them from text parameters."""
@@ -116,6 +122,12 @@ class RustPgDB:
 
     async def fetchrow_json(self, sql: str, *args):
         return await self.db.fetchrow_json(sql, *_pg_args(args))
+
+    async def write_events(self, insert: str, rows: list, upsert: str, daily: list) -> None:
+        """Both statements in one transaction (events.py); each executemany is one round trip."""
+        async with self.db.transaction() as tx:
+            await tx.executemany(insert, rows)
+            await tx.executemany(upsert, daily)
 
 
 _PARAM = re.compile(r"\$(\d+)")
@@ -176,6 +188,19 @@ class SqliteDB:
     async def execute(self, sql: str, *args) -> None:
         await asyncio.to_thread(lambda: self._conn().execute(_to_sqlite(sql), args))
 
+    async def write_events(self, insert: str, rows: list, upsert: str, daily: list) -> None:
+        def write():
+            c = self._conn()
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.executemany(_to_sqlite(insert), rows)
+                c.executemany(_to_sqlite(upsert), daily)
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+        await asyncio.to_thread(write)
+
 
 def _is_write(sql: str) -> bool:
     return sql.lstrip()[:6].upper() in ("INSERT", "UPDATE", "DELETE")
@@ -192,7 +217,7 @@ async def ensure_schema(db) -> None:
     with _schema_lock:  # several event loops start at once
         if _schema_done[0]:
             return
-        for sql in queries.ENSURE_SCHEMA:
+        for sql in queries.ENSURE_SCHEMA + (queries.EVENTS_SCHEMA_SQLITE if db.kind == "sqlite" else queries.EVENTS_SCHEMA_PG):
             try:
                 await db.execute(sql)
             except Exception as e:  # noqa: BLE001

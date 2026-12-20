@@ -103,7 +103,7 @@ def functional(label: str, port: int) -> None:
     check(f"{t} static index.html", (s, b"Hanabi" in b, h.get("content-type", "").startswith("text/html")), (200, True, True))
     s, b, h = req(port, "GET", "/api/home", headers={"Accept-Encoding": "gzip"})
     check(f"{t} home: sections + gzip", (s, sorted(b), h.get("content-encoding")),
-          (200, ["hero", "latest_episodes", "popular", "top_rated", "trending"], "gzip"))
+          (200, ["hero", "latest_episodes", "popular", "today", "top_rated", "trending"], "gzip"))
     check(f"{t} home: 12 popular, genres as list", (len(b["popular"]), isinstance(b["popular"][0]["genres"], list)), (12, True))
 
     s, b, _ = req(port, "GET", "/api/anime?q=titan&per_page=5")
@@ -148,6 +148,7 @@ def functional(label: str, port: int) -> None:
     s, b, _ = req(port, "POST", "/api/auth/login", {"username": "malee_senpai001", "password": "demo1234"})
     other = b["access_token"]
     check(f"{t} seeded user login (demo1234)", s, 200)
+    event_http_tests(t, port, token)
     s, b, _ = req(port, "POST", "/api/auth/login", {"username": "malee_senpai001", "password": "demo1234"})
     check(f"{t} seeded user login again (hash upgraded to scrypt)", (s, bool(b.get("access_token"))), (200, True))
     ghost = {"username": f"ghost_{tag}", "password": "wrong"}
@@ -225,6 +226,112 @@ GET_PATHS = [
 ]
 
 
+def event_http_tests(t: str, port: int, token: str | None) -> None:
+    """POST /api/events, the written counters, GET /api/trending/today."""
+    before = req(port, "GET", "/api/_events")[1]["written"]
+    evs = [{"type": "view", "anime_id": 16498}] * 3 + [{"type": "watch", "anime_id": 16498, "episode_id": 1, "seconds": 15},
+                                                      {"type": "click", "anime_id": 21}, {"type": "view", "anime_id": 999999999}]
+    s, b, _ = req(port, "POST", "/api/events", {"events": evs}, token=token)
+    check(f"{t} events: 202, unknown anime ignored", (s, b), (202, {"accepted": 5, "ignored": 1}))
+    bad = [{"events": []}, {"events": [{"type": "view", "anime_id": 1}] * 101}, {"events": [{"type": "like", "anime_id": 1}]},
+           {"events": [{"type": "watch", "anime_id": 1, "seconds": 99999}]}, {"events": [{"type": "view", "anime_id": 0}]}, {}]
+    check(f"{t} events: bad batches -> 422", [req(port, "POST", "/api/events", x)[0] for x in bad], [422] * len(bad))
+    for _ in range(40):  # written within about a second
+        time.sleep(0.25)
+        st = req(port, "GET", "/api/_events")[1]
+        if st["written"] - before >= 5 and st["pending"] == 0:
+            break
+    check(f"{t} events: written in a batch", (st["written"] - before >= 5, st["pending"], st["failures"]), (True, 0, 0))
+    s, top, _ = req(port, "GET", "/api/trending/today?limit=50")
+    aot = next((a for a in top if a["id"] == 16498), None)
+    check(f"{t} trending today counts the views", (s, aot is not None and aot["views"] >= 3, aot and aot["watch_seconds"] >= 15),
+          (200, True, True))
+
+
+def sink_tests() -> None:
+    """EventSink without a server: batching, retry while the database fails, backpressure, and
+    nothing lost at shutdown."""
+    import datetime as dt
+
+    import events
+
+    class FakeDB:
+        kind = "fake"
+
+        def __init__(self, fail_first=0, delay=0.0):
+            self.rows, self.daily, self.calls, self.fail_first, self.delay = [], [], 0, fail_first, delay
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def write_events(self, insert, rows, upsert, daily):
+            import asyncio
+
+            self.calls += 1
+            if self.calls <= self.fail_first:
+                raise ConnectionError("database down")
+            await asyncio.sleep(self.delay)
+            self.rows += rows
+            self.daily += daily
+
+    def rows(n, anime=1):
+        now = dt.datetime(2026, 12, 20, 12, tzinfo=dt.timezone.utc)
+        return [(now, 1, anime + i % 3, None, None, 0) for i in range(n)]
+
+    old = events.FLUSH_SECONDS, events.BATCH, events.MAX_BUFFER
+    events.FLUSH_SECONDS, events.BATCH, events.MAX_BUFFER = 0.1, 100, 1000
+    try:
+        db = FakeDB()
+        sink = events.EventSink(db)
+        sink.start()
+        for _ in range(10):
+            sink.add(rows(50))
+        time.sleep(0.6)
+        check("sink: 500 events written in batches of at most 100", (len(db.rows), db.calls <= 10, sink.pending()), (500, True, 0))
+        check("sink: daily totals add up", sum(r[2] for r in db.daily), 500)
+        sink.stop()
+
+        db = FakeDB(fail_first=3)
+        sink = events.EventSink(db)
+        sink.start()
+        sink.add(rows(200))
+        time.sleep(0.4)
+        mid = (len(db.rows), sink.pending())
+        for _ in range(40):
+            time.sleep(0.25)
+            if len(db.rows) == 200:
+                break
+        check("sink: database down -> events kept, then written after retries", (mid, len(db.rows), sink.stats["failures"]),
+              ((0, 200), 200, 3))
+        sink.stop()
+
+        db = FakeDB(fail_first=10**9)  # never recovers
+        sink = events.EventSink(db)
+        sink.start()
+        accepted = [sink.add(rows(100)) for _ in range(12)]
+        check("sink: full buffer refuses new events (-> 503)", (accepted.count(True), accepted.count(False), sink.stats["rejected"]),
+              (10, 2, 200))
+        events.SHUTDOWN_SECONDS, old_sd = 0.5, events.SHUTDOWN_SECONDS
+        t0 = time.time()
+        sink.stop()
+        events.SHUTDOWN_SECONDS = old_sd
+        check("sink: stop() gives up after the shutdown window when the database stays down", time.time() - t0 < 5, True)
+
+        db = FakeDB(delay=0.05)
+        sink = events.EventSink(db)
+        sink.start()
+        for _ in range(9):
+            sink.add(rows(100))
+        sink.stop()  # right away: most events are still buffered
+        check("sink: stop() writes everything still buffered", (len(db.rows), sink.pending()), (900, 0))
+        check("sink: no new events after stop()", sink.add(rows(1)), False)
+    finally:
+        events.FLUSH_SECONDS, events.BATCH, events.MAX_BUFFER = old
+
+
 def compare(port_a: int, port_b: int) -> None:
     for path in GET_PATHS:
         a, b = req(port_a, "GET", path)[:2], req(port_b, "GET", path)[:2]
@@ -245,6 +352,7 @@ def password_tests() -> None:
 
 def main() -> None:
     password_tests()
+    sink_tests()
     tmp = Path(tempfile.mkdtemp(prefix="anime-test-"))
     servers = []
     try:

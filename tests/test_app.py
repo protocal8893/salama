@@ -541,6 +541,117 @@ def pg_tests(check) -> None:
     for t in threads:
         t.join(60)
     check("pg: 8 threads x 200 concurrent queries, one pool", (results.count(True), failures), (8, []))
+
+    async def tx_tests():
+        await db.execute("CREATE TABLE IF NOT EXISTS velo_tx_test (id int PRIMARY KEY, note text)")
+        await db.execute("TRUNCATE velo_tx_test")
+        out = {}
+        # executemany: 2000 rows, all or nothing
+        n = await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(i, f"r{i}") for i in range(2000)])
+        out["many"] = (n, await db.fetchval("SELECT count(*) FROM velo_tx_test"))
+        try:
+            await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(5000, "a"), (5001, "b"), (1, "duplicate")])
+            out["many_fail"] = "no error"
+        except RuntimeError as e:
+            out["many_fail"] = ("23505" in str(e), await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 5000"))
+        out["many_empty"] = await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [])
+        # commit
+        async with db.transaction() as tx:
+            await tx.execute("INSERT INTO velo_tx_test VALUES (9001, 'c')")
+            inside = await tx.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001")
+            outside = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001")  # another connection
+        out["commit"] = (inside, outside, await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001"))
+        # rollback on exception
+        try:
+            async with db.transaction() as tx:
+                await tx.execute("INSERT INTO velo_tx_test VALUES (9002, 'r')")
+                raise ValueError("boom")
+        except ValueError:
+            pass
+        out["rollback"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9002")
+        # a failing statement inside: the block raises, nothing is kept
+        try:
+            async with db.transaction() as tx:
+                await tx.execute("INSERT INTO velo_tx_test VALUES (9003, 'x')")
+                await tx.execute("INSERT INTO velo_tx_test VALUES (9003, 'x')")
+        except RuntimeError:
+            pass
+        out["failed_stmt"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9003")
+        # executemany inside a transaction joins it
+        try:
+            async with db.transaction() as tx:
+                await tx.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(9100 + i, "m") for i in range(10)])
+                raise ValueError
+        except ValueError:
+            pass
+        out["many_in_tx"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 9100")
+        # isolation level, and the connections all came back to the pool
+        async with db.transaction("serializable") as tx:
+            out["isolation"] = await tx.fetchval("SHOW transaction_isolation")
+        # cancelled in the middle: connection discarded, pool still works
+        async def slow():
+            async with db.transaction() as tx:
+                await tx.execute("INSERT INTO velo_tx_test VALUES (9200, 's')")
+                await tx.fetchval("SELECT pg_sleep(5)")
+        task = asyncio.create_task(slow())
+        await asyncio.sleep(0.5)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.3)
+        out["cancelled"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9200")
+        # 20 transactions at once on a pool of 8 (they wait for a connection, no deadlock)
+        async def bump(i):
+            async with db.transaction() as tx:
+                await tx.execute("INSERT INTO velo_tx_test VALUES ($1, 'p')", 9300 + i)
+                await tx.fetchval("SELECT pg_sleep(0.05)")
+        await asyncio.wait_for(asyncio.gather(*(bump(i) for i in range(20))), 30)
+        out["parallel"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 9300")
+        try:
+            async with db.transaction("nonsense"):
+                pass
+        except ValueError:
+            out["bad_isolation"] = "ValueError"
+        await db.execute("DROP TABLE velo_tx_test")
+        return out
+
+    async def decimal_tests():
+        from decimal import Decimal
+
+        ddb = veloapi.Postgres(dsn, max_size=2, numeric="decimal")
+        try:
+            vals = ["0", "-0.00", "7.5000", "123456789012345678901234567890.123456789", "-0.000001", "10000", "1e3"]
+            got = [await ddb.fetchval("SELECT $1::numeric", Decimal(v)) for v in vals]
+            js = json.loads(bytes(await ddb.fetchrow_json("SELECT 0.1::numeric + 0.2::numeric AS s, 'NaN'::numeric AS n")))
+            row = await ddb.fetchrow("SELECT (1/3::numeric)::numeric(10,4) a, $1::numeric(10,2) b, $2::numeric c", 2.5, 7)
+            flt = await db.fetchval("SELECT $1::numeric", Decimal("2.25"))  # the default pool: floats
+            return got, js, row, flt
+        finally:
+            ddb.close()
+
+    got, js, row, flt = asyncio.run(decimal_tests())
+    from decimal import Decimal
+    check("pg: numeric='decimal' round-trips exactly", [str(x) for x in got],
+          ["0", "0.00", "7.5000", "123456789012345678901234567890.123456789", "-0.000001", "10000", "1000"])
+    check("pg: numeric in fetch_json is exact (0.1 + 0.2 = 0.3)", js, {"s": 0.3, "n": None})
+    check("pg: numeric(10,4) / float and int parameters", (row["a"], row["b"], row["c"]),
+          (Decimal("0.3333"), Decimal("2.50"), Decimal("7")))
+    check("pg: Decimal parameter with the default float pool", flt, 2.25)
+
+    out = asyncio.run(tx_tests())
+    check("pg: executemany 2000 rows", out["many"], (2000, 2000))
+    check("pg: executemany is all or nothing", out["many_fail"], (True, 0))
+    check("pg: executemany with no rows", out["many_empty"], 0)
+    check("pg: transaction commits; other connections see it only after", out["commit"], (1, 0, 1))
+    check("pg: transaction rolls back on exception", out["rollback"], 0)
+    check("pg: failing statement in a transaction keeps nothing", out["failed_stmt"], 0)
+    check("pg: executemany inside a transaction joins it", out["many_in_tx"], 0)
+    check("pg: isolation level", out["isolation"], "serializable")
+    check("pg: cancelled transaction is rolled back", out["cancelled"], 0)
+    check("pg: 20 transactions at once on 8 connections", out["parallel"], 20)
+    check("pg: unknown isolation level", out.get("bad_isolation"), "ValueError")
     db.close()
 
     port = 8313

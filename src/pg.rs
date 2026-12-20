@@ -43,11 +43,13 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 #[pyclass(frozen, module = "veloapi.velo_core")]
 pub struct PgPool {
     pool: Pool,
+    /// numeric columns as exact decimal text (Python Decimal) instead of float
+    decimal: bool,
 }
 
 #[pyfunction]
-#[pyo3(signature = (url, max_size = 16))]
-pub fn pg_pool(url: &str, max_size: usize) -> PyResult<PgPool> {
+#[pyo3(signature = (url, max_size = 16, decimal = false))]
+pub fn pg_pool(url: &str, max_size: usize, decimal: bool) -> PyResult<PgPool> {
     let cfg: tokio_postgres::Config = url.parse().map_err(|e| PyValueError::new_err(format!("Postgres URL: {e}")))?;
     let mgr = Manager::from_config(cfg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
     let _guard = RUNTIME.enter();
@@ -60,7 +62,7 @@ pub fn pg_pool(url: &str, max_size: usize) -> PyResult<PgPool> {
         .runtime(deadpool_postgres::Runtime::Tokio1)
         .build()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(PgPool { pool })
+    Ok(PgPool { pool, decimal })
 }
 
 #[pymethods]
@@ -89,6 +91,8 @@ enum Param {
     Date(NaiveDate),
     TextList(Vec<String>),
     IntList(Vec<i64>),
+    /// decimal.Decimal, as plain decimal text ("-12.50")
+    Numeric(String),
 }
 
 fn param_from_py(v: &Bound<'_, PyAny>) -> PyResult<Param> {
@@ -116,6 +120,10 @@ fn param_from_py(v: &Bound<'_, PyAny>) -> PyResult<Param> {
                 .map(|n| Param::DateTime(n.and_utc()))
                 .map_err(|e| PyValueError::new_err(format!("datetime {iso}: {e}"))),
         };
+    }
+    if v.get_type().name()? == "Decimal" && v.get_type().module()? == "decimal" {
+        let text: String = v.call_method1("__format__", ("f",))?.extract()?;
+        return Ok(Param::Numeric(text));
     }
     if v.cast::<PyDate>().is_ok() {
         let iso: String = v.call_method0("isoformat")?.extract()?;
@@ -186,6 +194,12 @@ fn bind(p: &Param, ty: &Type) -> Result<Boxed, String> {
         }
         (Param::IntList(v), &Type::INT8_ARRAY) => Box::new(v.clone()),
         (Param::IntList(v), &Type::TEXT_ARRAY) => Box::new(v.iter().map(|i| i.to_string()).collect::<Vec<_>>()),
+        (Param::Numeric(t), &Type::NUMERIC) => Box::new(NumericText::parse(t).ok_or_else(bad)?),
+        (Param::Int(i), &Type::NUMERIC) => Box::new(NumericText::parse(&i.to_string()).ok_or_else(bad)?),
+        (Param::Float(f), &Type::NUMERIC) if f.is_finite() => Box::new(NumericText::parse(&f.to_string()).ok_or_else(bad)?),
+        (Param::Text(t), &Type::NUMERIC) => Box::new(NumericText::parse(t.trim()).ok_or_else(bad)?),
+        (Param::Numeric(t), x) if is_text(x) => Box::new(t.clone()),
+        (Param::Numeric(t), &Type::FLOAT8) => Box::new(t.parse::<f64>().map_err(|_| bad())?),
         _ => return Err(bad()),
     })
 }
@@ -209,12 +223,58 @@ enum Cell {
     Json(serde_json::Value),
     TextList(Vec<Option<String>>),
     IntList(Vec<Option<i64>>),
+    /// exact decimal text (numeric columns with Postgres(..., numeric="decimal"))
+    Decimal(String),
 }
 
 /// NUMERIC decoded from its binary form to f64 (enough for averages and prices shown in pages).
 struct Numeric(f64);
 
 impl<'a> FromSql<'a> for Numeric {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let t = NumericText::from_sql(ty, raw)?;
+        if t.0 == "NaN" {
+            return Ok(Numeric(f64::NAN));
+        }
+        // the float parser rounds the exact decimal text once: the nearest f64
+        Ok(Numeric(t.0.parse().map_err(|e| format!("numeric {}: {e}", t.0))?))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
+/// NUMERIC as exact decimal text, both ways: decoded from Postgres' binary form (base-10000
+/// digit groups, weight, sign, display scale) and encoded back for parameters.
+#[derive(Debug)]
+struct NumericText(String);
+
+impl NumericText {
+    /// Plain decimal text ("-12.50", "3", ".5") -> canonical; None when it is not a number.
+    fn parse(t: &str) -> Option<NumericText> {
+        let (neg, body) = match t.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, t.strip_prefix('+').unwrap_or(t)),
+        };
+        if body.eq_ignore_ascii_case("nan") {
+            return Some(NumericText("NaN".into()));
+        }
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if int.len() + frac.len() > 1000 {
+            return None;
+        }
+        let int = int.trim_start_matches('0');
+        let int = if int.is_empty() { "0" } else { int };
+        let zero = int == "0" && frac.bytes().all(|b| b == b'0');
+        let sign = if neg && !zero { "-" } else { "" };
+        Some(NumericText(if frac.is_empty() { format!("{sign}{int}") } else { format!("{sign}{int}.{frac}") }))
+    }
+}
+
+impl<'a> FromSql<'a> for NumericText {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         if raw.len() < 8 {
             return Err("numeric: short value".into());
@@ -226,33 +286,90 @@ impl<'a> FromSql<'a> for Numeric {
         }
         let weight = rd(2) as i16 as i32;
         let sign = rd(4);
-        if sign == 0xC000 {
-            return Ok(Numeric(f64::NAN));
+        let dscale = rd(6) as usize;
+        match sign {
+            0xC000 => return Ok(NumericText("NaN".into())),
+            0xD000 => return Ok(NumericText("Infinity".into())),
+            0xF000 => return Ok(NumericText("-Infinity".into())),
+            _ => {}
         }
-        // write the digits out as decimal text and let the float parser round once (exact nearest)
-        let mut digits = String::with_capacity(4 * ndigits + 8);
+        let mut digits = String::with_capacity(4 * ndigits);
         for i in 0..ndigits {
             let _ = write!(digits, "{:04}", rd(8 + 2 * i));
         }
-        let point = 4 * (weight + 1); // digits before the decimal point
-        let text = if ndigits == 0 {
-            "0".to_owned()
-        } else if point <= 0 {
-            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        // digits before the point: 4 * (weight + 1), padding with zeros on either side as needed
+        let point = 4 * (weight + 1);
+        let (int, frac) = if point <= 0 {
+            (String::new(), format!("{}{digits}", "0".repeat((-point) as usize)))
         } else if point as usize >= digits.len() {
-            format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+            (format!("{digits}{}", "0".repeat(point as usize - digits.len())), String::new())
         } else {
-            format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+            (digits[..point as usize].to_owned(), digits[point as usize..].to_owned())
         };
-        let v: f64 = text.parse().map_err(|e| format!("numeric {text}: {e}"))?;
-        Ok(Numeric(if sign == 0x4000 { -v } else { v }))
+        let int = int.trim_start_matches('0');
+        let int = if int.is_empty() { "0" } else { int };
+        // exactly `dscale` digits after the point, as Postgres shows them
+        let mut frac = frac;
+        frac.truncate(dscale);
+        while frac.len() < dscale {
+            frac.push('0');
+        }
+        let neg = sign == 0x4000 && (int != "0" || frac.bytes().any(|b| b != b'0'));
+        let s = if neg { "-" } else { "" };
+        Ok(NumericText(if frac.is_empty() { format!("{s}{int}") } else { format!("{s}{int}.{frac}") }))
     }
     fn accepts(ty: &Type) -> bool {
         *ty == Type::NUMERIC
     }
 }
 
-fn decode(row: &tokio_postgres::Row, i: usize) -> Result<Cell, String> {
+impl ToSql for NumericText {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let put = |out: &mut BytesMut, v: u16| out.extend_from_slice(&v.to_be_bytes());
+        if self.0 == "NaN" {
+            for v in [0u16, 0, 0xC000, 0] {
+                put(out, v);
+            }
+            return Ok(IsNull::No);
+        }
+        let (neg, body) = match self.0.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, &self.0[..]),
+        };
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        let dscale = frac.len();
+        // group digits by 4 around the decimal point
+        let int_pad = (4 - int.len() % 4) % 4;
+        let frac_pad = (4 - frac.len() % 4) % 4;
+        let all = format!("{}{int}{frac}{}", "0".repeat(int_pad), "0".repeat(frac_pad));
+        let mut groups: Vec<u16> = all.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap().parse().unwrap()).collect();
+        let mut weight = ((int.len() + int_pad) / 4) as i32 - 1;
+        while groups.first() == Some(&0) {
+            groups.remove(0);
+            weight -= 1;
+        }
+        while groups.last() == Some(&0) {
+            groups.pop();
+        }
+        if groups.is_empty() {
+            weight = 0;
+        }
+        put(out, groups.len() as u16);
+        put(out, weight as i16 as u16);
+        put(out, if neg && !groups.is_empty() { 0x4000 } else { 0 });
+        put(out, dscale as u16);
+        for g in groups {
+            put(out, g);
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+    to_sql_checked!();
+}
+
+fn decode(row: &tokio_postgres::Row, i: usize, decimal: bool) -> Result<Cell, String> {
     let ty = row.columns()[i].type_();
     macro_rules! get {
         ($t:ty, $wrap:expr) => {
@@ -267,7 +384,9 @@ fn decode(row: &tokio_postgres::Row, i: usize) -> Result<Cell, String> {
         Type::OID => get!(u32, |v| Cell::Int(v as i64)),
         Type::FLOAT4 => get!(f32, |v| Cell::Float(v as f64)),
         Type::FLOAT8 => get!(f64, Cell::Float),
+        Type::NUMERIC if decimal => get!(NumericText, |n| Cell::Decimal(n.0)),
         Type::NUMERIC => get!(Numeric, |n| Cell::Float(n.0)),
+        Type::VOID => Cell::Null, // functions that return nothing, e.g. SELECT pg_sleep(1)
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => get!(String, Cell::Text),
         Type::TIMESTAMPTZ => get!(DateTime<Utc>, Cell::Ts),
         Type::TIMESTAMP => get!(NaiveDateTime, Cell::Naive),
@@ -307,6 +426,9 @@ fn write_cell(out: &mut Vec<u8>, c: &Cell) {
             let _ = serde_json::to_writer(&mut *out, f);
         }
         Cell::Float(_) => out.extend_from_slice(b"null"),
+        // exact: the digits as Postgres has them (JSON numbers have no size limit)
+        Cell::Decimal(d) if d.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') => out.extend_from_slice(d.as_bytes()),
+        Cell::Decimal(_) => out.extend_from_slice(b"null"),
         Cell::Text(s) => {
             let _ = serde_json::to_writer(&mut *out, s);
         }
@@ -367,6 +489,7 @@ fn cell_to_py<'py>(py: Python<'py>, c: &Cell) -> PyResult<Bound<'py, PyAny>> {
         Cell::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
         Cell::Int(i) => i.into_pyobject(py)?.into_any(),
         Cell::Float(f) => PyFloat::new(py, *f).into_any(),
+        Cell::Decimal(d) => py.import("decimal")?.getattr("Decimal")?.call1((d.as_str(),))?,
         Cell::Text(s) => PyString::new(py, s).into_any(),
         Cell::Ts(d) => {
             let n = d.naive_utc();
@@ -400,6 +523,8 @@ const FETCHVAL: u8 = 2;
 const EXECUTE: u8 = 3;
 const FETCH_JSON: u8 = 4;
 const FETCHROW_JSON: u8 = 5;
+/// one statement, many rows of parameters: sent pipelined on one connection, in one transaction
+const EXECUTEMANY: u8 = 6;
 
 enum Outcome {
     Rows(Rows),
@@ -441,25 +566,46 @@ async fn get_client(pool: &Pool) -> Result<deadpool_postgres::Client, Fail> {
     }
 }
 
-async fn run(pool: Pool, sql: String, params: Vec<Param>, mode: u8) -> Result<Outcome, Fail> {
-    let client = get_client(&pool).await?;
-    let stmt = client.prepare_cached(&sql).await.map_err(|e| query_fail(&e))?;
-    if stmt.params().len() != params.len() {
-        return Err(format!("the query has {} parameters but {} values were given", stmt.params().len(), params.len()).into());
-    }
-    let bound: Vec<Boxed> = params.iter().zip(stmt.params()).map(|(p, t)| bind(p, t)).collect::<Result<_, _>>()?;
-    let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-    if mode == EXECUTE {
-        return client.execute(&stmt, &refs).await.map(Outcome::Count).map_err(|e| query_fail(&e));
-    }
-    let rows = client.query(&stmt, &refs).await.map_err(|e| query_fail(&e))?;
-    drop(client); // back to the pool before the (possibly long) decoding
-    let names = stmt.columns().iter().map(|c| c.name().to_owned()).collect();
+/// A connection taken out of the pool for a transaction (`async with db.transaction()`): every
+/// query of the transaction runs on it, then `pg_release` gives it back.
+#[pyclass(frozen, module = "veloapi.velo_core")]
+pub struct PgConn {
+    client: Arc<tokio::sync::Mutex<Option<deadpool_postgres::Object>>>,
+}
+
+/// Where a query runs: any pooled connection, or the connection of a transaction.
+enum Target {
+    Pool(Pool),
+    Conn(Arc<tokio::sync::Mutex<Option<deadpool_postgres::Object>>>),
+}
+
+/// What came back from the server, before decoding (done after the connection is free again).
+enum Raw {
+    Count(u64),
+    Rows(Vec<tokio_postgres::Row>, Vec<String>),
+}
+
+async fn run(target: Target, sql: String, params: Vec<Vec<Param>>, mode: u8, decimal: bool) -> Result<Outcome, Fail> {
+    let raw = match target {
+        Target::Pool(pool) => {
+            let client = get_client(&pool).await?;
+            run_on(&client, &sql, &params, mode, true).await?
+        }
+        Target::Conn(conn) => {
+            let guard = conn.lock().await;
+            let client = guard.as_ref().ok_or_else(|| Fail::from("the transaction is over".to_owned()))?;
+            run_on(client, &sql, &params, mode, false).await?
+        }
+    };
+    let (rows, names) = match raw {
+        Raw::Count(n) => return Ok(Outcome::Count(n)),
+        Raw::Rows(rows, names) => (rows, names),
+    };
     let take = if matches!(mode, FETCHROW | FETCHVAL | FETCHROW_JSON) { rows.len().min(1) } else { rows.len() };
     let mut out = Vec::with_capacity(take);
     for row in rows.iter().take(take) {
         let cols = if mode == FETCHVAL { 1.min(row.len()) } else { row.len() };
-        out.push((0..cols).map(|i| decode(row, i)).collect::<Result<Vec<_>, _>>()?);
+        out.push((0..cols).map(|i| decode(row, i, decimal)).collect::<Result<Vec<_>, _>>()?);
     }
     let r = Rows { names, rows: out };
     Ok(match mode {
@@ -467,6 +613,91 @@ async fn run(pool: Pool, sql: String, params: Vec<Param>, mode: u8) -> Result<Ou
         FETCHROW_JSON => Outcome::Json(rows_json(&r, true)),
         _ => Outcome::Rows(r),
     })
+}
+
+fn bind_row(params: &[Param], stmt: &tokio_postgres::Statement) -> Result<Vec<Boxed>, Fail> {
+    if stmt.params().len() != params.len() {
+        return Err(format!("the query has {} parameters but {} values were given", stmt.params().len(), params.len()).into());
+    }
+    Ok(params.iter().zip(stmt.params()).map(|(p, t)| bind(p, t)).collect::<Result<_, _>>()?)
+}
+
+/// `own_transaction`: EXECUTEMANY on a pooled connection wraps its rows in BEGIN/COMMIT itself
+/// (inside `db.transaction()` the caller's transaction already covers them).
+async fn run_on(client: &deadpool_postgres::Client, sql: &str, params: &[Vec<Param>], mode: u8, own_transaction: bool) -> Result<Raw, Fail> {
+    let stmt = client.prepare_cached(sql).await.map_err(|e| query_fail(&e))?;
+    if mode == EXECUTEMANY {
+        let bound: Vec<Vec<Boxed>> = params.iter().map(|row| bind_row(row, &stmt)).collect::<Result<_, _>>()?;
+        let refs: Vec<Vec<&(dyn ToSql + Sync)>> =
+            bound.iter().map(|row| row.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect()).collect();
+        if own_transaction {
+            client.batch_execute("BEGIN").await.map_err(|e| query_fail(&e))?;
+        }
+        // every execute is sent before the first answer comes back: one round trip in all
+        let done = futures_util::future::try_join_all(refs.iter().map(|r| client.execute(&stmt, r))).await;
+        return match done {
+            Ok(counts) => {
+                if own_transaction {
+                    client.batch_execute("COMMIT").await.map_err(|e| query_fail(&e))?;
+                }
+                Ok(Raw::Count(counts.iter().sum()))
+            }
+            Err(e) => {
+                if own_transaction {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                }
+                Err(query_fail(&e))
+            }
+        };
+    }
+    let one = params.first().map(|v| &v[..]).unwrap_or(&[]);
+    let bound = bind_row(one, &stmt)?;
+    let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
+    if mode == EXECUTE {
+        return client.execute(&stmt, &refs).await.map(Raw::Count).map_err(|e| query_fail(&e));
+    }
+    let rows = client.query(&stmt, &refs).await.map_err(|e| query_fail(&e))?;
+    Ok(Raw::Rows(rows, stmt.columns().iter().map(|c| c.name().to_owned()).collect()))
+}
+
+/// pg_acquire(pool, loop, future, resolve): take a connection out of the pool for a transaction;
+/// the future gets a PgConn.
+#[pyfunction]
+pub fn pg_acquire(pool: &Bound<'_, PgPool>, event_loop: Py<PyAny>, future: Py<PyAny>, resolve: Py<PyAny>) -> PyResult<()> {
+    let pool = pool.get().pool.clone();
+    let job = Arc::new((event_loop, future, resolve));
+    RUNTIME.spawn(async move {
+        let got = get_client(&pool).await;
+        Python::attach(move |py| {
+            let (event_loop, future, resolve) = &*job;
+            let (ok, value): (u8, PyResult<Bound<'_, PyAny>>) = match got {
+                Ok(c) => (1, Bound::new(py, PgConn { client: Arc::new(tokio::sync::Mutex::new(Some(c))) }).map(|b| b.into_any())),
+                Err(f) => (2, f.msg.into_pyobject(py).map(|v| v.into_any()).map_err(Into::into)),
+            };
+            let (ok, value) = match value {
+                Ok(v) => (ok, v),
+                Err(e) => (0, e.into_value(py).into_bound(py).into_any()),
+            };
+            let _ = event_loop.bind(py).call_method1("call_soon_threadsafe", (resolve.bind(py), future.bind(py), ok, value));
+            drop(job);
+        });
+    });
+    Ok(())
+}
+
+/// pg_release(conn, discard): give the connection back to the pool, or close it (`discard`) when
+/// its state is unknown (a ROLLBACK that failed, a cancelled transaction).
+#[pyfunction]
+#[pyo3(signature = (conn, discard = false))]
+pub fn pg_release(conn: &Bound<'_, PgConn>, discard: bool) {
+    let client = conn.get().client.clone();
+    RUNTIME.spawn(async move {
+        if let Some(c) = client.lock().await.take() {
+            if discard {
+                drop(deadpool_postgres::Object::take(c)); // out of the pool, then closed
+            }
+        }
+    });
 }
 
 fn pg_error(e: &tokio_postgres::Error) -> String {
@@ -480,6 +711,7 @@ fn pg_error(e: &tokio_postgres::Error) -> String {
 /// then `loop.call_soon_threadsafe(resolve, future, ok, value)`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (pool, mode, sql, args, event_loop, future, resolve, conn = None))]
 pub fn pg_query(
     pool: &Bound<'_, PgPool>,
     mode: u8,
@@ -488,15 +720,28 @@ pub fn pg_query(
     event_loop: Py<PyAny>,
     future: Py<PyAny>,
     resolve: Py<PyAny>,
+    conn: Option<&Bound<'_, PgConn>>,
 ) -> PyResult<()> {
-    if mode > FETCHROW_JSON {
+    if mode > EXECUTEMANY {
         return Err(PyValueError::new_err("unknown query mode"));
     }
-    let params = args.iter().map(|a| param_from_py(&a)).collect::<PyResult<Vec<_>>>()?;
-    let pool = pool.get().pool.clone();
+    let params: Vec<Vec<Param>> = if mode == EXECUTEMANY {
+        // args = (rows,): an iterable of parameter sequences
+        let rows = args.get_item(0)?;
+        rows.try_iter()?
+            .map(|row| row?.try_iter()?.map(|a| param_from_py(&a?)).collect::<PyResult<Vec<_>>>())
+            .collect::<PyResult<_>>()?
+    } else {
+        vec![args.iter().map(|a| param_from_py(&a)).collect::<PyResult<Vec<_>>>()?]
+    };
+    let decimal = pool.get().decimal;
+    let target = match conn {
+        Some(c) => Target::Conn(c.get().client.clone()),
+        None => Target::Pool(pool.get().pool.clone()),
+    };
     let job = Arc::new((event_loop, future, resolve));
     RUNTIME.spawn(async move {
-        let outcome = run(pool, sql, params, mode).await;
+        let outcome = run(target, sql, params, mode, decimal).await;
         Python::attach(move |py| {
             let (event_loop, future, resolve) = &*job;
             // ok: 1 = result, 0 = exception, 2 = database unavailable (message)
