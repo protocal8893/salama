@@ -68,11 +68,20 @@ function requireLogin() {
 }
 
 // ---------- components ----------
+// Images go through veloapi's image mount when the server has one (/_velo/img.js defines veloImg):
+// right size for the screen, AVIF/WebP, lazy loading, width/height reserved. Otherwise plain <img>.
+function poster(src, o) {
+  if (window.veloImg) return window.veloImg(src, o);
+  const a = [`src="${esc(src)}"`, `alt="${esc(o.alt || "")}"`];
+  if (o.cls) a.push(`class="${esc(o.cls)}"`);
+  if (!o.priority) a.push('loading="lazy"');
+  return `<img ${a.join(" ")}>`;
+}
 function animeCard(a, extra = "") {
   const title = a.title_english || a.title;
   return `<a href="#/anime/${a.id}" class="group block">
     <div class="relative overflow-hidden rounded-xl">
-      <img class="card-poster group-hover:scale-105 transition duration-300" loading="lazy" src="${esc(a.poster_url)}" alt="">
+      ${poster(a.poster_url, { width: 180, height: 270, sizes: "(min-width: 768px) 180px, 45vw", cls: "card-poster group-hover:scale-105 transition duration-300" })}
       ${a.score ? `<span class="absolute top-2 left-2 text-xs font-bold bg-black/70 rounded px-1.5 py-0.5">★ ${a.score.toFixed(1)}</span>` : ""}
       ${a.status === "RELEASING" ? `<span class="absolute top-2 right-2 text-[10px] font-bold bg-pink-500 rounded px-1.5 py-0.5">ON AIR</span>` : ""}
     </div>
@@ -133,7 +142,7 @@ async function pageHome() {
     ${cont.length ? `<section class="mb-10"><h2 class="text-lg md:text-xl font-bold mb-3">ดูต่อ</h2>
       <div class="row-scroll" style="grid-auto-columns:minmax(220px,260px)">${cont.map((c) => `
         <a href="#/watch/${c.episode_id}" class="block rounded-xl overflow-hidden bg-white/5 hover:bg-white/10">
-          <div class="flex gap-3 p-3"><img src="${esc(c.poster_url)}" class="w-12 h-16 object-cover rounded" alt="">
+          <div class="flex gap-3 p-3">${poster(c.poster_url, { width: 48, height: 64, cls: "w-12 h-16 object-cover rounded" })}
           <div class="min-w-0"><div class="text-sm font-semibold line-clamp-2">${esc(c.anime_title)}</div>
           <div class="text-xs text-slate-400">ตอนที่ ${c.number} · ${fmtTime(c.progress_sec)} / ${fmtTime(c.duration_sec)}</div></div></div>
           <div class="progress"><div style="width:${Math.min(100, (100 * c.progress_sec) / c.duration_sec)}%"></div></div></a>`).join("")}</div></section>` : ""}
@@ -141,7 +150,7 @@ async function pageHome() {
     <section class="mb-10"><h2 class="text-lg md:text-xl font-bold mb-3">ตอนล่าสุด</h2>
       <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">${home.latest_episodes.map((e) => `
         <a href="#/watch/${e.id}" class="flex gap-3 p-2 rounded-xl bg-white/5 hover:bg-white/10">
-          <img src="${esc(e.poster_url)}" class="w-12 h-16 object-cover rounded" alt="">
+          ${poster(e.poster_url, { width: 48, height: 64, cls: "w-12 h-16 object-cover rounded" })}
           <div class="min-w-0"><div class="text-sm font-semibold truncate">${esc(e.anime_title)}</div>
           <div class="text-xs text-slate-400 truncate">ตอนที่ ${e.number} · ${esc(e.title)}</div>
           <div class="text-xs text-slate-500">${ago(e.aired_at)}</div></div></a>`).join("")}</div></section>
@@ -151,10 +160,10 @@ async function pageHome() {
   const showHero = () => {
     const h = home.hero[heroIdx % home.hero.length];
     heroEl.innerHTML = `
-      <img src="${esc(h.poster_url)}" class="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-40" alt="">
+      ${poster(h.poster_url, { width: 48, sizes: "64px", priority: true, cls: "absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-40" })}
       <div class="absolute inset-0 bg-gradient-to-r from-slate-950 via-slate-950/80 to-transparent"></div>
       <div class="relative flex gap-6 p-6 md:p-10 items-end w-full">
-        <img src="${esc(h.poster_url)}" class="hidden sm:block w-36 md:w-44 rounded-xl shadow-2xl" alt="">
+        ${poster(h.poster_url, { width: 176, height: 250, priority: true, cls: "hidden sm:block w-36 md:w-44 h-auto rounded-xl shadow-2xl" })}
         <div class="max-w-2xl">
           <div class="text-xs uppercase tracking-widest text-pink-300 mb-2">แนะนำ #${(heroIdx % home.hero.length) + 1}</div>
           <h1 class="text-2xl md:text-4xl font-extrabold mb-2">${esc(h.title_english || h.title)}</h1>
@@ -231,9 +240,9 @@ async function pageAnime(id, params) {
   const synopsis = (a.synopsis || "ไม่มีเรื่องย่อ").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "");
   $view.innerHTML = `
     <section class="relative rounded-2xl overflow-hidden mb-8">
-      <img src="${esc(a.poster_url)}" class="absolute inset-0 w-full h-full object-cover blur-3xl opacity-30 scale-110" alt="">
+      ${poster(a.poster_url, { width: 48, sizes: "64px", priority: true, cls: "absolute inset-0 w-full h-full object-cover blur-3xl opacity-30 scale-110" })}
       <div class="relative grid md:grid-cols-[220px_1fr] gap-6 p-6 md:p-8">
-        <img src="${esc(a.poster_url)}" class="w-40 md:w-full rounded-xl shadow-2xl" alt="">
+        ${poster(a.poster_url, { width: 220, height: 312, priority: true, sizes: "(min-width: 768px) 220px, 160px", cls: "w-40 md:w-full h-auto rounded-xl shadow-2xl" })}
         <div>
           <h1 class="text-2xl md:text-4xl font-extrabold">${esc(title)}</h1>
           <div class="text-slate-400 mt-1">${esc(a.title)}${a.title_japanese ? ` · ${esc(a.title_japanese)}` : ""}</div>
@@ -516,7 +525,7 @@ async function pageMy(params) {
     const h = await api(`/me/history?page=${page}&per_page=20`);
     body = `<div class="space-y-2">${h.items.map((x) => `
       <a href="#/watch/${x.episode_id}" class="flex gap-3 p-2 rounded-xl bg-white/5 hover:bg-white/10 items-center">
-        <img src="${esc(x.poster_url)}" class="w-10 h-14 object-cover rounded" alt="">
+        ${poster(x.poster_url, { width: 40, height: 56, cls: "w-10 h-14 object-cover rounded" })}
         <div class="min-w-0 flex-1"><div class="text-sm font-semibold truncate">${esc(x.anime_title)}</div>
         <div class="text-xs text-slate-400">ตอนที่ ${x.number} · ${x.completed ? "ดูจบแล้ว" : `${fmtTime(x.progress_sec)} / ${fmtTime(x.duration_sec)}`}</div>
         <div class="progress mt-1"><div style="width:${Math.min(100, (100 * x.progress_sec) / x.duration_sec)}%"></div></div></div>
@@ -526,7 +535,7 @@ async function pageMy(params) {
     const c = await api("/me/continue-watching");
     body = `<div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">${c.map((x) => `
       <a href="#/watch/${x.episode_id}" class="flex gap-3 p-2 rounded-xl bg-white/5 hover:bg-white/10">
-        <img src="${esc(x.poster_url)}" class="w-12 h-16 object-cover rounded" alt="">
+        ${poster(x.poster_url, { width: 48, height: 64, cls: "w-12 h-16 object-cover rounded" })}
         <div class="min-w-0"><div class="text-sm font-semibold truncate">${esc(x.anime_title)}</div>
         <div class="text-xs text-slate-400">ตอนที่ ${x.number} · ค้างที่ ${fmtTime(x.progress_sec)}</div></div></a>`).join("") || `<div class="text-slate-400">ไม่มีเรื่องที่ดูค้างไว้</div>`}</div>`;
   }

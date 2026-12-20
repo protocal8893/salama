@@ -21,3 +21,6 @@ examples/semantic/models/
 examples/semantic/*.npy
 examples/semantic/*.npz
 .env
+.velo-image-cache/
+examples/anime/.image-cache/
+tests/_images_tmp/

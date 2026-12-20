@@ -33,6 +33,10 @@ def cache_stats() -> dict:
     return {"pid": os.getpid(), **app.cache.stats()}
 
 
+# posters: fetched once from AniList's CDN, resized/converted per screen and browser, cached
+# (ANIME_IMAGES=0 sends the original AniList URLs instead, for comparison)
+if os.environ.get("ANIME_IMAGES", "1") != "0":
+    app.images("/img", sources=["s4.anilist.co"], cache_dir=".image-cache")
 app.mount_static("/", "web")
 app.add_gzip(minimum_size=1000)
 

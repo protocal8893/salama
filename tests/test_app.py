@@ -140,6 +140,117 @@ def raw_get(port: int, path: str, headers: dict | None = None, method: str = "GE
         c.close()
 
 
+def image_size(body: bytes) -> tuple[int, int] | None:
+    """(width, height) of a PNG or JPEG."""
+    import struct
+
+    if body[:8] == b"\x89PNG\r\n\x1a\n":
+        return struct.unpack(">II", body[16:24])
+    if body[:2] == b"\xff\xd8":
+        i = 2
+        while i < len(body) - 9:
+            marker, size = body[i + 1], struct.unpack(">H", body[i + 2:i + 4])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">HH", body[i + 5:i + 9])
+                return w, h
+            i += 2 + size
+    return None
+
+
+def images_tests(check) -> None:
+    """app.images(): formats, widths, limits, cache, paths, SSRF (tests/app_images.py)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from veloapi import images, img_tag
+
+    port = 8314
+    p = start(ROOT / "tests" / "app_images.py", port)
+    AVIF = {"Accept": "image/avif,image/webp,*/*"}
+    WEBP = {"Accept": "image/webp,*/*"}
+    ANY = {"Accept": "*/*"}
+    try:
+        s, h, b = raw_get(port, "/img/photo.png?w=300", ANY)
+        check("images: w=300 snaps up to 384, PNG source stays PNG for */*",
+              (s, h.get("content-type"), image_size(b), h.get("vary")), (200, "image/png", (384, 230), "Accept"))
+        s, h, b = raw_get(port, "/img/photo.jpg?w=100", ANY)
+        check("images: JPEG source, w=100 -> 128 wide JPEG", (s, h.get("content-type"), image_size(b)),
+              (200, "image/jpeg", (128, 64)))
+        s, h, b = raw_get(port, "/img/photo.jpg?w=5000", ANY)
+        check("images: never enlarges", (s, image_size(b)), (200, (400, 200)))
+        s, h, b = raw_get(port, "/img/photo.jpg?w=128", WEBP)
+        check("images: Accept image/webp -> WebP", (s, h.get("content-type"), b[:4], b[8:12]), (200, "image/webp", b"RIFF", b"WEBP"))
+        s, h, b = raw_get(port, "/img/photo.jpg?w=128", {"Accept": "image/avif;q=0,image/webp"})
+        check("images: avif;q=0 is not accepted", h.get("content-type"), "image/webp")
+        s, h, b = raw_get(port, "/img/photo.jpg?w=64", AVIF)
+        check("images: AVIF is made in the background, WebP meanwhile (short cache)",
+              (s, h.get("content-type"), h.get("cache-control")), (200, "image/webp", "public, max-age=60"))
+        for _ in range(100):
+            time.sleep(0.1)
+            s, h, b = raw_get(port, "/img/photo.jpg?w=64", AVIF)
+            if h.get("content-type") == "image/avif":
+                break
+        check("images: then AVIF", (s, h.get("content-type"), b[4:12]), (200, "image/avif", b"ftypavif"))
+        s, h, b = raw_get(port, "/img/alpha.png?w=128", ANY)
+        check("images: transparent PNG stays PNG with alpha for */*", (s, h.get("content-type"), b[25]), (200, "image/png", 6))
+        s, h, b = raw_get(port, "/img/rotated.jpg", ANY)
+        check("images: EXIF orientation applied (400x200 rotated -> 200x400)", (s, image_size(b)), (200, (200, 400)))
+        check("images: bad w -> 422", [raw_get(port, f"/img/photo.png?w={w}", ANY)[0] for w in ("0", "-5", "abc")], [422] * 3)
+        check("images: too many pixels -> 413", raw_get(port, "/img/bomb.png?w=64", ANY)[0], 413)
+        check("images: file over max_source_mb -> 413", raw_get(port, "/img/huge.png", ANY)[0], 413)
+        check("images: not an image -> 422", raw_get(port, "/img/fake.jpg", ANY)[0], 422)
+        bad = ["/img/../secret.png", "/img/%2e%2e/secret.png", "/img/sub/%2e%2e/%2e%2e/secret.png", "/img/.hidden.png",
+               "/img/sub%5c..%5c..%5csecret.png", "/img/C:/Windows/win.ini", "/img/nothere.png", "/img/sub"]
+        check("images: traversal, hidden and missing files -> 404", [raw_get(port, u, ANY)[0] for u in bad], [404] * len(bad))
+        s, h, _ = raw_get(port, "/img/localhost/x.png", ANY)
+        check("images: allowed host resolving to a private address is refused (SSRF)", s, 502)
+        check("images: host not in sources is not fetched", raw_get(port, "/img/example.com/x.png", ANY)[0], 404)
+        fetch = images.make_fetcher(["example.com"])
+        refused = []
+        for url in ("http://example.com/a.png", "https://evil.example/a.png", "https://example.com:8443/a.png",
+                    "https://user@example.com/a.png"):
+            try:
+                fetch(url, 1000)
+            except PermissionError:
+                refused.append(True)
+        check("images: fetcher refuses other schemes, hosts, ports and credentials", refused, [True] * 4)
+
+        s, h1, b1 = raw_get(port, "/img/sub/small.png?w=32", ANY)
+        s2, h2, b2 = raw_get(port, "/img/sub/small.png?w=32", ANY)
+        check("images: same bytes and strong ETag on repeat", (s, s2, b1 == b2, h1.get("etag") == h2.get("etag"),
+              h1["etag"].startswith('"')), (200, 200, True, True, True))
+        s, h, b = raw_get(port, "/img/sub/small.png?w=32", {**ANY, "If-None-Match": h1["etag"]})
+        check("images: If-None-Match -> 304 without body", (s, b), (304, b""))
+        s, h, b = raw_get(port, "/img/sub/small.png?w=32&v=abc", ANY)
+        check("images: ?v= -> immutable", h.get("cache-control"), "public, max-age=31536000, immutable")
+        s, h, b = raw_get(port, "/img/sub/small.png?w=32", ANY, method="HEAD")
+        check("images: HEAD", (s, b, h.get("content-length")), (200, b"", str(len(b1))))
+        before = json.loads(call(port, "/stats")[1])[0]["transforms"]
+        with ThreadPoolExecutor(20) as pool:
+            codes = list(pool.map(lambda _: raw_get(port, "/img/photo.png?w=500", ANY)[0], range(20)))
+        after = json.loads(call(port, "/stats")[1])[0]["transforms"]
+        check("images: 20 concurrent misses of one variant -> one transform", (codes, after - before), ([200] * 20, 1))
+        s, h, b = raw_get(port, "/_velo/img.js")
+        check("images: JS helper served", (s, b"veloImg" in b), (200, True))
+        tag = img_tag("https://s4.anilist.co/a/b.jpg", "Poster", width=180, height=270)
+        check("img_tag: srcset, sizes, size, lazy",
+              all(x in tag for x in ('src="/img/s4.anilist.co/a/b.jpg?w=256"', 'srcset="/img/s4.anilist.co/a/b.jpg?w=256 256w, /img/s4.anilist.co/a/b.jpg?w=384 384w"',
+                                     'sizes="180px"', 'width="180"', 'height="270"', 'loading="lazy"', 'decoding="async"')), True)
+        check("img_tag: priority image is not lazy", ('fetchpriority="high"' in img_tag("x.jpg", priority=True),
+              "lazy" in img_tag("x.jpg", priority=True)), (True, False))
+        try:
+            images.transform(b"nope")
+            err = None
+        except ValueError as e:
+            err = str(e)
+        check("images.transform() rejects broken data", err, "not a supported image")
+    finally:
+        p.terminate()
+        p.wait(5)
+        import shutil
+
+        shutil.rmtree(ROOT / "tests" / "_images_tmp", ignore_errors=True)
+
+
 def phase1_tests(check) -> None:
     """HTTPException, APIRouter, response_model, dates, Enum/Literal, constraints, list query,
     static files, gzip (tests/app_phase1.py)."""
@@ -772,6 +883,7 @@ def main() -> None:
     phase1_tests(check)
     cache_tests(check)
     audit_tests(check)
+    images_tests(check)
     if have_postgres():
         pg_tests(check)
     lifespan_tests(check)

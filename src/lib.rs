@@ -5,6 +5,7 @@
 //! happens here, in Rust: HTTP, routing, query/body parsing, validation (with a
 //! FastAPI-style 422 before Python is touched) and JSON encoding of the result.
 
+mod images;
 mod pg;
 
 use std::collections::HashMap;
@@ -1973,6 +1974,9 @@ async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, I
         }
         return Ok(Response::from_parts(parts, full(Bytes::new())));
     }
+    if let Some(m) = images::mount_for(req.uri().path()) {
+        return Ok(images::handle(m, req).await);
+    }
     let gzip = app.gzip.is_some() && accepts_gzip(req.headers());
     if let Some(ix) = cache_route(&app, &req) {
         return Ok(handle_cached(app, req, gzip, ix).await);
@@ -2240,6 +2244,9 @@ fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cache_configure, m)?)?;
     m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;
     m.add_function(wrap_pyfunction!(cache_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(images::images_configure, m)?)?;
+    m.add_function(wrap_pyfunction!(images::images_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(images::image_transform, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_pool, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_query, m)?)?;
     m.add_class::<pg::PgPool>()?;

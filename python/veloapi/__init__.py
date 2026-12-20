@@ -44,6 +44,7 @@ from typing import Any, Callable
 
 from . import velo_core
 from .velo_core import Request
+from .images import image_url, img_tag
 
 try:
     from importlib.metadata import version as _version
@@ -52,7 +53,7 @@ try:
 except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
-__all__ = ["Velo", "ResponseCache", "Postgres", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
 
 _REQ = "__velo_request__"  # hidden plan parameter used by middleware
@@ -733,6 +734,7 @@ class Velo:
         self._cors: tuple | None = None
         self._meta: dict[tuple[str, str], dict] = {}
         self._statics: list[tuple[str, str, str]] = []
+        self._images: list[tuple] = []
         self._gzip: tuple[int, int] | None = None
         self._module = sys._getframe(1).f_globals.get("__name__", "__main__")
 
@@ -846,6 +848,54 @@ class Velo:
                             f"create it or fix the path")
         prefix = "/" + path.strip("/")
         self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index))
+
+    def images(self, path: str = "/img", directory: str | None = None, sources: list[str] = (),
+               cache_dir: str | None = ".velo-image-cache", memory_mb: int = 64,
+               max_pixels: int = 40_000_000, max_source_mb: int = 20) -> None:
+        """Serve optimised images at `path`, made and cached in Rust.
+
+            app.images("/img", directory="images", sources=["s4.anilist.co"])
+
+        `/img/<file>?w=300` is a file under `directory`; `/img/<host>/<path>?w=300` is
+        `https://<host>/<path>` for a host in `sources` (fetched once, kept in `cache_dir`).
+        Width is rounded up to a fixed list and never enlarges; the format follows the
+        browser's Accept header; EXIF rotation applied; results cached in memory
+        (`memory_mb`) and on disk; ETag/304; `?v=...` in the URL makes it cacheable for a
+        year. Images over `max_pixels` or `max_source_mb` get 413.
+        Pages: `veloapi.img_tag(...)` in Python, or `<script src="/_velo/img.js">` and
+        `veloImg(src, {width, height, alt})` in JavaScript (srcset, sizes, lazy loading)."""
+        from . import images as _img
+
+        caller = sys._getframe(1).f_globals.get("__file__")
+        base = _FsPath(caller).resolve().parent if caller else _FsPath.cwd()
+
+        def resolve(d):
+            d = _FsPath(d)
+            return d if d.is_absolute() else base / d
+
+        folder = None
+        if directory is not None:
+            folder = resolve(directory)
+            if not folder.is_dir():
+                raise VeloError(f"images({path!r}, directory={directory!r}): folder {folder} does not exist")
+            folder = str(folder.resolve())
+        for h in sources:
+            if not h or "/" in h or ":" in h or h.lower() != h.strip().lower():
+                raise VeloError(f"images(sources=...): {h!r} must be a bare host name like 's4.anilist.co'")
+        if folder is None and not sources:
+            raise VeloError("images() needs directory= or sources=")
+        prefix = "/" + path.strip("/")
+        fetch = _img.make_fetcher(sources) if sources else None
+        self._images.append((prefix, folder, [h.lower() for h in sources],
+                             str(resolve(cache_dir)) if cache_dir else None, fetch,
+                             int(max_pixels), int(max_source_mb) * 1024 * 1024, int(memory_mb) * 1024 * 1024))
+        if not any(r[1] == "/_velo/img.js" for r in self._routes):
+            js = _img.JS_HELPER.replace("%PREFIX%", prefix)
+
+            @self.get("/_velo/img.js", cache=3600)
+            def _velo_img_js():
+                return Response(body=js, media_type="text/javascript; charset=utf-8",
+                                headers={"cache-control": "public, max-age=3600"})
 
     def add_gzip(self, minimum_size: int = 1000, compresslevel: int = 6) -> None:
         """Compress responses of at least `minimum_size` bytes (JSON, text, HTML, JS, CSS, SVG)
@@ -1224,6 +1274,7 @@ class Velo:
             if banner:
                 print(f"Velo serving {len(self._routes)} routes on http://{host}:{port} "
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
+            velo_core.images_configure(self._images)
             velo_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, fd,
                             self._statics, self._gzip, self._limits)
         finally:

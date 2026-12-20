@@ -58,6 +58,10 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 - `Response`, `JSONResponse`, `PlainTextResponse` สำหรับตั้ง status code และ header เอง
 - **cache คำตอบใน Rust** (`@app.get(..., cache=30, vary=[...])`, `app.cache.invalidate/clear/stats`): คำขอซ้ำตอบโดยไม่เรียก Python (ดู docs/migrate-from-fastapi.th.md ข้อ 4)
 - **driver Postgres ใน Rust** (`veloapi.Postgres`: `fetch/fetchrow/fetchval/execute` แบบ asyncpg และ `fetch_json` ที่แปลงแถวเป็น JSON ใน Rust) pool เดียวใช้ร่วมทุกเธรด
+- **รูปภาพเร็วอัตโนมัติ** (`app.images("/img", directory=..., sources=[...])` + `img_tag()` / `veloImg()`): ย่อตามจอ เลือก AVIF/WebP ตาม browser เก็บ cache ใน memory และบนดิสก์ ทำใน Rust ทั้งหมด ดู docs/images.th.md
+  - หน้าแรกเว็บอนิเมะ (39 รูป): 7.43 MB → 380 KB (AVIF) / 490 KB (WebP)
+  - รูปที่อยู่ใน cache แล้ว: ~40,000 req/s, p50 0.9 ms (1 process)
+  - แปลงครั้งแรก (โปสเตอร์ 460px, กว้าง 256): JPEG 9 ms, WebP 15 ms, AVIF 360 ms (กว้าง 512: AVIF 1.3 วิ จึงทำเบื้องหลังและส่ง WebP ไปก่อน)
 - **CORS ทำใน Rust** (`app.add_cors(...)`): ตอบ preflight และเติม header โดยไม่เรียก Python
 - `@app.middleware("http")` แบบ FastAPI (`request, call_next`) รันใน Python จึงเป็น "ทางช้า" และไม่ครอบ 404/422 ที่ Rust ตอบเอง
 - `app.run(workers=N)`: หลาย process ใช้ socket ที่ฟังอยู่ตัวเดียวกัน (ทำงานบน Linux และ Windows) worker จะปิดตัวเองถ้า process หลักตาย

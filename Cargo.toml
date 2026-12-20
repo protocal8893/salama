@@ -18,6 +18,11 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "macros", "s
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 deadpool-postgres = "0.14"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# image optimisation (app.images)
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+ravif = { version = "0.13", default-features = false }
+webp = { version = "0.3", default-features = false }
+fast_image_resize = "6.2"
 
 [lib]
 name = "velo_core"
