@@ -1,0 +1,24 @@
+{
+  "python": "3.14.6 free-threaded",
+  "cores": 2,
+  "conns": 64,
+  "duration": 10,
+  "results": [
+    {
+      "rps": 3834.626066742422,
+      "p50_ms": 12.5539,
+      "p99_ms": 84.1257,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 3234.8968231676563,
+      "p50_ms": 15.1129,
+      "p99_ms": 92.23259999999999,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-20-rows"
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "python": "3.14.6 free-threaded",
+  "cores": 2,
+  "conns": 64,
+  "duration": 8,
+  "results": [
+    {
+      "rps": 5256.979028405097,
+      "p50_ms": 11.209800000000001,
+      "p99_ms": 29.801000000000002,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 3864.8332691294186,
+      "p50_ms": 10.6713,
+      "p99_ms": 23.7039,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "json"
+    },
+    {
+      "rps": 4409.941374050761,
+      "p50_ms": 13.467,
+      "p99_ms": 27.1255,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 4393.072011055788,
+      "p50_ms": 14.3812,
+      "p99_ms": 27.3561,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 46696.82746679873,
+      "p50_ms": 0.8180999999999999,
+      "p99_ms": 4.319100000000001,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 46310.892469102255,
+      "p50_ms": 0.8223,
+      "p99_ms": 3.9801999999999995,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "json"
+    },
+    {
+      "rps": 41160.662550775116,
+      "p50_ms": 0.9481,
+      "p99_ms": 4.8542000000000005,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 26094.783225927426,
+      "p50_ms": 2.4246,
+      "p99_ms": 5.2697,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "body-validation"
+    }
+  ]
+}

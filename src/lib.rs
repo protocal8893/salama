@@ -1,0 +1,2248 @@
+//! velo_core: Rust core for the Velo prototype.
+//!
+//! Python declares routes plus a "request plan" (which params each handler needs,
+//! where they come from and their types). Everything except running the handler
+//! happens here, in Rust: HTTP, routing, query/body parsing, validation (with a
+//! FastAPI-style 422 before Python is touched) and JSON encoding of the result.
+
+mod pg;
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use std::io::Write;
+use std::time::UNIX_EPOCH;
+
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, COOKIE, PROXY_AUTHORIZATION,
+    SET_COOKIE, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, VARY,
+};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+// ---------------------------------------------------------------- request plan
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Path,
+    Query,
+    Header,
+    Body,
+    /// the whole request as a `velo.Request` object (slow path, used by middleware too)
+    Request,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Int,
+    Float,
+    Str,
+    Bool,
+    Any,
+    List(Box<Kind>),
+    Model(Arc<Model>),
+    /// ISO 8601 date (`date_only`) or datetime; `factory` (date/datetime.fromisoformat) builds the value
+    Iso(Arc<IsoKind>),
+    /// Enum or Literal: the allowed JSON values; `factory` (the Enum class) or None for Literal
+    Choice(Arc<ChoiceKind>),
+    /// ge/gt/le/lt and min/max length on top of another kind
+    Constrained(Box<Kind>, Arc<Constraints>),
+}
+
+struct IsoKind {
+    date_only: bool,
+    factory: Py<PyAny>,
+}
+
+struct ChoiceKind {
+    values: Vec<Value>,
+    factory: Option<Py<PyAny>>,
+}
+
+#[derive(Default)]
+struct Constraints {
+    ge: Option<f64>,
+    gt: Option<f64>,
+    le: Option<f64>,
+    lt: Option<f64>,
+    min_len: Option<usize>,
+    max_len: Option<usize>,
+}
+
+struct Field {
+    name: String,
+    kind: Kind,
+    required: bool,
+}
+
+struct Model {
+    fields: Vec<Field>,
+    /// Python callable that turns the validated dict into the user's type
+    /// (dataclass(**d), BaseModel.model_construct(**d)); None = plain dict.
+    factory: Option<Py<PyAny>>,
+}
+
+struct Param {
+    name: String,
+    source: Source,
+    kind: Kind,
+    required: bool,
+    default: Option<Py<PyAny>>,
+}
+
+struct Route {
+    handler: Py<PyAny>,
+    is_async: bool,
+    params: Vec<Param>,
+    needs_query: bool,
+    /// some query param is a list (`?tag=a&tag=b`): collect every value, not just the first
+    needs_query_multi: bool,
+    needs_body: bool,
+    needs_headers: bool,
+    needs_request: bool,
+    /// `cache=` seconds: GET responses kept in memory and served without Python
+    cache_ttl: Option<Duration>,
+    /// `vary=`: request headers that are part of the cache key
+    vary: Vec<HeaderName>,
+}
+
+struct App {
+    routers: HashMap<Method, matchit::Router<usize>>,
+    routes: Vec<Route>,
+    /// asyncio event loops (one per Python loop thread) and the Python helper
+    /// that schedules a coroutine on one of them.
+    loops: Vec<Py<PyAny>>,
+    submit: Option<Py<PyAny>>,
+    next_loop: std::sync::atomic::AtomicUsize,
+    cors: Option<Cors>,
+    statics: Vec<StaticMount>,
+    gzip: Option<Gzip>,
+    limits: Limits,
+}
+
+/// Request limits (`Velo(max_body_bytes=..., ...)`).
+#[derive(Clone, Copy)]
+struct Limits {
+    max_body: usize,
+    /// time to receive the request headers, and the whole body
+    header_timeout: Duration,
+    body_timeout: Duration,
+    max_connections: usize,
+}
+
+type LimitsSpec = (usize, f64, f64, usize);
+
+/// Most validation errors reported for one request (a huge invalid list must not use huge memory).
+const MAX_VALIDATION_ERRORS: usize = 100;
+/// Responses bigger than this are sent uncompressed (gzip runs on the request thread).
+const GZIP_MAX: usize = 8 * 1024 * 1024;
+
+// --------------------------------------------------------- response cache
+//
+// Routes with `cache=` keep their finished responses (after gzip, before CORS) here. A hit is
+// answered entirely in Rust: no GIL, no Python. One cache per process (workers have their own).
+
+struct CachedResp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    etag: HeaderValue,
+    stored: std::time::Instant,
+    expires: std::time::Instant,
+}
+
+impl CachedResp {
+    fn size(&self, key: &str) -> usize {
+        self.body.len() + key.len() + 256
+    }
+}
+
+#[derive(Default)]
+struct RespCacheInner {
+    /// path -> (rest of the key: query, vary values, encoding) -> response
+    paths: HashMap<String, HashMap<String, Arc<CachedResp>>>,
+    entries: usize,
+    bytes: usize,
+}
+
+struct RespCache {
+    inner: std::sync::RwLock<RespCacheInner>,
+    max_bytes: std::sync::atomic::AtomicUsize,
+    entry_max: std::sync::atomic::AtomicUsize,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    /// Bumped by invalidate(path=) for that path's slot, and by invalidate(prefix=)/clear in `all_gen`.
+    /// A miss stores its answer only if neither changed while the handler ran.
+    path_gen: [std::sync::atomic::AtomicU64; GEN_SLOTS],
+    all_gen: std::sync::atomic::AtomicU64,
+}
+
+static RESP_CACHE: std::sync::LazyLock<RespCache> = std::sync::LazyLock::new(|| RespCache {
+    inner: std::sync::RwLock::new(RespCacheInner::default()),
+    max_bytes: std::sync::atomic::AtomicUsize::new(64 * 1024 * 1024),
+    entry_max: std::sync::atomic::AtomicUsize::new(1024 * 1024),
+    hits: std::sync::atomic::AtomicU64::new(0),
+    misses: std::sync::atomic::AtomicU64::new(0),
+    path_gen: [const { std::sync::atomic::AtomicU64::new(0) }; GEN_SLOTS],
+    all_gen: std::sync::atomic::AtomicU64::new(0),
+});
+
+const GEN_SLOTS: usize = 256;
+
+fn gen_slot(path: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    (h.finish() as usize) % GEN_SLOTS
+}
+
+impl RespCache {
+    /// Generation seen by a miss on `path` (both counters packed: they only need to compare equal).
+    fn generation(&self, path: &str) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.path_gen[gen_slot(path)].load(Acquire), self.all_gen.load(Acquire))
+    }
+}
+
+const RESP_CACHE_MAX_ENTRIES: usize = 10_000;
+
+impl RespCache {
+    fn get(&self, path: &str, rest: &str) -> Option<Arc<CachedResp>> {
+        let hit = self.inner.read().unwrap().paths.get(path)?.get(rest).cloned()?;
+        (hit.expires > std::time::Instant::now()).then_some(hit)
+    }
+
+    fn put(&self, path: &str, rest: String, entry: CachedResp) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let size = entry.size(&rest) + path.len();
+        let max = self.max_bytes.load(Relaxed);
+        if entry.body.len() > self.entry_max.load(Relaxed) || size > max {
+            return;
+        }
+        let mut c = self.inner.write().unwrap();
+        if let Some(old) = c.paths.get_mut(path).and_then(|m| m.remove(&rest)) {
+            c.entries -= 1;
+            c.bytes -= old.size(&rest) + path.len();
+        }
+        if c.bytes + size > max || c.entries >= RESP_CACHE_MAX_ENTRIES {
+            // make room for a tenth more at once, so a full cache does not sort on every miss
+            c.evict(size + max / 10, max, RESP_CACHE_MAX_ENTRIES - RESP_CACHE_MAX_ENTRIES / 10);
+        }
+        c.paths.entry(path.to_owned()).or_default().insert(rest, Arc::new(entry));
+        c.entries += 1;
+        c.bytes += size;
+    }
+
+    fn remove_where(&self, exact: Option<&str>, mut f: impl FnMut(&str) -> bool) -> usize {
+        match exact {
+            Some(path) => self.path_gen[gen_slot(path)].fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+            None => self.all_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+        };
+        let mut c = self.inner.write().unwrap();
+        let gone: Vec<String> = c.paths.keys().filter(|p| f(p)).cloned().collect();
+        let mut n = 0;
+        for p in gone {
+            if let Some(m) = c.paths.remove(&p) {
+                n += m.len();
+                c.entries -= m.len();
+                c.bytes -= m.iter().map(|(k, e)| e.size(k) + p.len()).sum::<usize>();
+            }
+        }
+        n
+    }
+}
+
+impl RespCacheInner {
+    /// Make room for `need` bytes: drop expired entries, then those that expire soonest.
+    fn evict(&mut self, need: usize, max: usize, max_entries: usize) {
+        let now = std::time::Instant::now();
+        let mut all: Vec<(std::time::Instant, String, String, usize)> = Vec::with_capacity(self.entries);
+        for (p, m) in &self.paths {
+            for (k, e) in m {
+                all.push((if e.expires <= now { now - Duration::from_secs(3600) } else { e.expires }, p.clone(), k.clone(), e.size(k) + p.len()));
+            }
+        }
+        all.sort_by_key(|t| t.0);
+        for (exp, p, k, size) in all {
+            if self.bytes + need <= max && self.entries < max_entries && exp > now {
+                break;
+            }
+            if let Some(m) = self.paths.get_mut(&p) {
+                if m.remove(&k).is_some() {
+                    self.entries -= 1;
+                    self.bytes -= size;
+                }
+                if m.is_empty() {
+                    self.paths.remove(&p);
+                }
+            }
+        }
+    }
+}
+
+fn body_etag(body: &Bytes) -> HeaderValue {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    let a = h.finish();
+    body.len().hash(&mut h);
+    HeaderValue::from_str(&format!("\"{a:016x}{:08x}\"", h.finish() as u32)).unwrap()
+}
+
+fn etag_matches(if_none_match: &[HeaderValue], etag: &HeaderValue) -> bool {
+    let Ok(tag) = etag.to_str() else { return false };
+    if_none_match
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| t == "*" || t.trim_start_matches("W/") == tag)
+}
+
+/// The route's `cache=` time if this request may be answered from the cache.
+/// Requests carrying credentials are not, unless the route varies on that header.
+fn cache_route(app: &App, req: &Request<Incoming>) -> Option<usize> {
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return None;
+    }
+    let m = app.routers.get(&Method::GET)?.at(req.uri().path()).ok()?;
+    let ix = *m.value;
+    let route = &app.routes[ix];
+    route.cache_ttl?;
+    let h = req.headers();
+    for cred in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
+        if h.contains_key(&cred) && !route.vary.contains(&cred) {
+            return None;
+        }
+    }
+    Some(ix)
+}
+
+fn no_store(h: &HeaderMap) -> bool {
+    h.get_all(CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")))
+}
+
+async fn handle_cached(app: Arc<App>, req: Request<Incoming>, gzip: bool, route_ix: usize) -> Resp {
+    let route = &app.routes[route_ix];
+    let ttl = route.cache_ttl.unwrap();
+    let head = req.method() == Method::HEAD;
+    // decoded, so /items/%31 and /items/1 share an entry and invalidate(path=) finds both
+    let path = percent_decode(req.uri().path());
+    // rest of the key: sorted query, vary header values, encoding
+    // the query as sent: reordering it could mix up `?id=1&id=2` and `?id=2&id=1`, which the
+    // handler may read differently
+    let mut rest = String::from(req.uri().query().unwrap_or(""));
+    for name in &route.vary {
+        rest.push('\n');
+        for v in req.headers().get_all(name) {
+            rest.push_str(&String::from_utf8_lossy(v.as_bytes()));
+            rest.push('\x1f');
+        }
+    }
+    rest.push_str(if gzip { "\ngzip" } else { "\nidentity" });
+    let origin = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let if_none_match: Vec<HeaderValue> = req.headers().get_all(IF_NONE_MATCH).iter().cloned().collect();
+    let cache = &*RESP_CACHE;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let (mut resp, etag) = if let Some(hit) = cache.get(&path, &rest) {
+        cache.hits.fetch_add(1, Relaxed);
+        let mut r = Response::new(full(if head { Bytes::new() } else { hit.body.clone() }));
+        *r.status_mut() = hit.status;
+        *r.headers_mut() = hit.headers.clone();
+        let h = r.headers_mut();
+        h.insert("x-cache", HeaderValue::from_static("HIT"));
+        h.insert(AGE, HeaderValue::from(hit.stored.elapsed().as_secs()));
+        if head {
+            h.insert(CONTENT_LENGTH, HeaderValue::from(hit.body.len()));
+        }
+        (r, Some(hit.etag.clone()))
+    } else if head {
+        // HEAD is only answered from a GET entry; otherwise the normal path handles it
+        return match handle_with_cors(app.clone(), req).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+    } else {
+        cache.misses.fetch_add(1, Relaxed);
+        // an invalidate() while the handler runs must not be undone by storing its (older) answer
+        let generation = cache.generation(&path);
+        let r = match handle(app.clone(), req).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        let r = match (&app.gzip, gzip) {
+            (Some(g), true) => gzip_response(r, g).await,
+            _ => r,
+        };
+        if r.status() == StatusCode::OK && !r.headers().contains_key(SET_COOKIE) && !no_store(r.headers()) {
+            let (mut parts, body) = r.into_parts();
+            let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+            let etag = match parts.headers.get(ETAG) {
+                Some(v) => v.clone(),
+                None => {
+                    let v = body_etag(&bytes);
+                    parts.headers.insert(ETAG, v.clone());
+                    v
+                }
+            };
+            if !route.vary.is_empty() {
+                for name in &route.vary {
+                    if let Ok(v) = HeaderValue::from_str(name.as_str()) {
+                        parts.headers.append(VARY, v);
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            if cache.generation(&path) == generation {
+                cache.put(
+                &path,
+                rest,
+                CachedResp {
+                    status: parts.status,
+                    headers: parts.headers.clone(),
+                    body: bytes.clone(),
+                    etag: etag.clone(),
+                    stored: now,
+                    expires: now + ttl,
+                },
+                );
+            }
+            parts.headers.insert("x-cache", HeaderValue::from_static("MISS"));
+            (Response::from_parts(parts, full(bytes)), Some(etag))
+        } else {
+            (r, None)
+        }
+    };
+    if let Some(etag) = etag {
+        if etag_matches(&if_none_match, &etag) {
+            let (mut parts, _) = resp.into_parts();
+            parts.status = StatusCode::NOT_MODIFIED;
+            parts.headers.remove(CONTENT_LENGTH);
+            parts.headers.remove(CONTENT_TYPE);
+            resp = Response::from_parts(parts, full(Bytes::new()));
+        }
+    }
+    if let (Some(cors), Some(origin)) = (&app.cors, origin) {
+        cors.decorate(&origin, &mut resp);
+    }
+    resp
+}
+
+/// cache_configure(max_bytes, entry_max_bytes): limits of this process's response cache
+#[pyfunction]
+fn cache_configure(max_bytes: usize, entry_max_bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    RESP_CACHE.max_bytes.store(max_bytes, Relaxed);
+    RESP_CACHE.entry_max.store(entry_max_bytes, Relaxed);
+}
+
+/// cache_invalidate(path=None, prefix=None) -> number of entries removed (this process only)
+#[pyfunction]
+#[pyo3(signature = (path = None, prefix = None))]
+fn cache_invalidate(py: Python<'_>, path: Option<String>, prefix: Option<String>) -> usize {
+    py.detach(|| match (path, prefix) {
+        (None, None) => RESP_CACHE.remove_where(None, |_| true),
+        (Some(path), None) => RESP_CACHE.remove_where(Some(&path), |p| p == path),
+        (path, prefix) => RESP_CACHE.remove_where(None, |p| {
+            path.as_deref().is_some_and(|x| x == p) || prefix.as_deref().is_some_and(|x| p.starts_with(x))
+        }),
+    })
+}
+
+/// cache_stats() -> (hits, misses, entries, bytes)
+#[pyfunction]
+fn cache_stats() -> (u64, u64, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = RESP_CACHE.inner.read().unwrap();
+    (RESP_CACHE.hits.load(Relaxed), RESP_CACHE.misses.load(Relaxed), c.entries, c.bytes)
+}
+
+/// `app.mount_static(prefix, directory)`: files served from Rust when no route matches.
+struct StaticMount {
+    prefix: String,
+    dir: std::path::PathBuf,
+    /// canonical form of `dir`, computed once (None: folder missing)
+    root: Option<std::path::PathBuf>,
+    index: String,
+    /// request path -> file, like nginx's open_file_cache: re-checked on disk at most once a second
+    cache: std::sync::RwLock<HashMap<String, Arc<CachedFile>>>,
+}
+
+struct CachedFile {
+    path: std::path::PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    etag: String,
+    last_modified: Option<HeaderValue>,
+    content_type: &'static str,
+    /// contents for files up to STATIC_CACHE_MAX bytes; bigger files are read per request
+    body: Option<Bytes>,
+    checked: std::time::Instant,
+}
+
+const STATIC_CACHE_MAX: u64 = 2 * 1024 * 1024;
+/// contents kept in memory per mount, in total; past it files are read from disk per request
+const STATIC_CACHE_TOTAL: u64 = 64 * 1024 * 1024;
+const STATIC_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl StaticMount {
+    /// The file for a cleaned relative path, from the cache or the disk.
+    fn lookup(&self, key: &str, clean: &std::path::Path) -> Option<Arc<CachedFile>> {
+        let cached = self.cache.read().unwrap().get(key).cloned();
+        if let Some(c) = &cached {
+            if c.checked.elapsed() < STATIC_RECHECK {
+                return cached;
+            }
+        }
+        let root = self.root.as_ref()?;
+        let mut file = self.dir.join(clean);
+        let meta = match std::fs::metadata(&file) {
+            Ok(md) if md.is_dir() => {
+                file = file.join(&self.index);
+                std::fs::metadata(&file).ok().filter(|m| m.is_file())?
+            }
+            Ok(md) if md.is_file() => md,
+            _ => {
+                if cached.is_some() {
+                    self.cache.write().unwrap().remove(key);
+                }
+                return None;
+            }
+        };
+        let mtime = meta.modified().ok();
+        if let Some(c) = &cached {
+            if c.len == meta.len() && c.mtime == mtime && c.path == file {
+                let fresh = Arc::new(CachedFile { checked: std::time::Instant::now(), ..clone_entry(c) });
+                self.cache.write().unwrap().insert(key.to_owned(), fresh.clone());
+                return Some(fresh);
+            }
+        }
+        // A symlink inside the folder must not lead outside it.
+        let real = std::fs::canonicalize(&file).ok()?;
+        if !real.starts_with(root) {
+            return None;
+        }
+        let nanos = mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        let used: u64 = {
+            let cache = self.cache.read().unwrap();
+            cache.iter().filter(|(k, _)| k.as_str() != key).filter_map(|(_, c)| c.body.as_ref()).map(|b| b.len() as u64).sum()
+        };
+        let body = if meta.len() <= STATIC_CACHE_MAX && used + meta.len() <= STATIC_CACHE_TOTAL {
+            std::fs::read(&file).ok().map(Bytes::from)
+        } else {
+            None
+        };
+        let entry = Arc::new(CachedFile {
+            content_type: content_type_for(&file),
+            path: file,
+            len: meta.len(),
+            mtime,
+            etag: format!("\"{:x}-{:x}\"", meta.len(), nanos),
+            last_modified: mtime.and_then(|t| HeaderValue::from_str(&httpdate::fmt_http_date(t)).ok()),
+            body,
+            checked: std::time::Instant::now(),
+        });
+        let mut cache = self.cache.write().unwrap();
+        if cache.len() > 10_000 {
+            cache.clear();
+        }
+        cache.insert(key.to_owned(), entry.clone());
+        Some(entry)
+    }
+}
+
+fn clone_entry(c: &CachedFile) -> CachedFile {
+    CachedFile {
+        path: c.path.clone(),
+        len: c.len,
+        mtime: c.mtime,
+        etag: c.etag.clone(),
+        last_modified: c.last_modified.clone(),
+        content_type: c.content_type,
+        body: c.body.clone(),
+        checked: c.checked,
+    }
+}
+
+/// `app.add_gzip(minimum_size, compresslevel)`
+struct Gzip {
+    min_size: usize,
+    level: u32,
+}
+
+/// CORS handled natively: preflight requests never reach Python.
+struct Cors {
+    origins: Vec<String>,
+    any_origin: bool,
+    methods: HeaderValue,
+    headers: Option<HeaderValue>, // None = echo the requested headers ("*")
+    credentials: bool,
+    max_age: HeaderValue,
+}
+
+impl Cors {
+    fn allowed(&self, origin: &str) -> bool {
+        self.any_origin || self.origins.iter().any(|o| o == origin)
+    }
+
+    fn allow_origin_value(&self, origin: &str) -> HeaderValue {
+        if self.any_origin && !self.credentials {
+            HeaderValue::from_static("*")
+        } else {
+            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("null"))
+        }
+    }
+
+    fn preflight(&self, origin: &str, req_headers: Option<&HeaderValue>) -> Resp {
+        if !self.allowed(origin) {
+            return respond(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "Disallowed CORS origin");
+        }
+        let mut r = respond(StatusCode::OK, "text/plain; charset=utf-8", "OK");
+        let h = r.headers_mut();
+        h.insert("access-control-allow-origin", self.allow_origin_value(origin));
+        h.insert("access-control-allow-methods", self.methods.clone());
+        match (&self.headers, req_headers) {
+            (Some(v), _) => {
+                h.insert("access-control-allow-headers", v.clone());
+            }
+            (None, Some(v)) => {
+                h.insert("access-control-allow-headers", v.clone());
+            }
+            _ => {}
+        }
+        h.insert("access-control-max-age", self.max_age.clone());
+        if self.credentials {
+            h.insert("access-control-allow-credentials", HeaderValue::from_static("true"));
+        }
+        if !(self.any_origin && !self.credentials) {
+            h.insert(VARY, HeaderValue::from_static("Origin"));
+        }
+        r
+    }
+
+    fn decorate(&self, origin: &str, r: &mut Resp) {
+        if !self.allowed(origin) {
+            return;
+        }
+        let h = r.headers_mut();
+        h.insert("access-control-allow-origin", self.allow_origin_value(origin));
+        if self.credentials {
+            h.insert("access-control-allow-credentials", HeaderValue::from_static("true"));
+        }
+        if !(self.any_origin && !self.credentials) {
+            h.append(VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+}
+
+fn parse_kind(spec: &Bound<'_, PyAny>) -> PyResult<Kind> {
+    // spec is either a str ("int", "str", ...) or a tuple ("list", inner) / ("model", fields, factory)
+    if let Ok(s) = spec.cast::<PyString>() {
+        return Ok(match s.to_str()? {
+            "int" => Kind::Int,
+            "float" => Kind::Float,
+            "str" => Kind::Str,
+            "bool" => Kind::Bool,
+            "any" => Kind::Any,
+            other => return Err(PyValueError::new_err(format!("unknown kind {other}"))),
+        });
+    }
+    let t = spec.cast::<PyTuple>()?;
+    let tag: String = t.get_item(0)?.extract()?;
+    match tag.as_str() {
+        "list" => Ok(Kind::List(Box::new(parse_kind(&t.get_item(1)?)?))),
+        "model" => {
+            let mut fields = Vec::new();
+            for f in t.get_item(1)?.cast::<PyList>()?.iter() {
+                let ft = f.cast::<PyTuple>()?;
+                fields.push(Field {
+                    name: ft.get_item(0)?.extract()?,
+                    kind: parse_kind(&ft.get_item(1)?)?,
+                    required: ft.get_item(2)?.extract()?,
+                });
+            }
+            let factory = t.get_item(2)?;
+            let factory = if factory.is_none() { None } else { Some(factory.unbind()) };
+            Ok(Kind::Model(Arc::new(Model { fields, factory })))
+        }
+        "iso" => Ok(Kind::Iso(Arc::new(IsoKind {
+            date_only: t.get_item(1)?.extract::<String>()? == "date",
+            factory: t.get_item(2)?.unbind(),
+        }))),
+        "choice" => {
+            let mut values = Vec::new();
+            for v in t.get_item(1)?.cast::<PyList>()?.iter() {
+                values.push(py_to_json(&v)?);
+            }
+            let factory = t.get_item(2)?;
+            let factory = if factory.is_none() { None } else { Some(factory.unbind()) };
+            Ok(Kind::Choice(Arc::new(ChoiceKind { values, factory })))
+        }
+        "constrained" => {
+            let inner = parse_kind(&t.get_item(1)?)?;
+            let d = t.get_item(2)?;
+            let d = d.cast::<PyDict>()?;
+            let num = |k: &str| -> PyResult<Option<f64>> {
+                match d.get_item(k)? {
+                    Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
+                    _ => Ok(None),
+                }
+            };
+            let len = |k: &str| -> PyResult<Option<usize>> {
+                match d.get_item(k)? {
+                    Some(v) if !v.is_none() => Ok(Some(v.extract()?)),
+                    _ => Ok(None),
+                }
+            };
+            Ok(Kind::Constrained(
+                Box::new(inner),
+                Arc::new(Constraints {
+                    ge: num("ge")?,
+                    gt: num("gt")?,
+                    le: num("le")?,
+                    lt: num("lt")?,
+                    min_len: len("min_length")?,
+                    max_len: len("max_length")?,
+                }),
+            ))
+        }
+        other => Err(PyValueError::new_err(format!("unknown kind {other}"))),
+    }
+}
+
+/// A plain Python value (str/int/float/bool/None) as JSON, for Literal/Enum values.
+fn py_to_json(v: &Bound<'_, PyAny>) -> PyResult<Value> {
+    if v.is_none() {
+        Ok(Value::Null)
+    } else if let Ok(b) = v.cast::<PyBool>() {
+        Ok(Value::Bool(b.is_true()))
+    } else if let Ok(i) = v.cast::<PyInt>() {
+        Ok(Value::from(i.extract::<i64>()?))
+    } else if let Ok(f) = v.cast::<PyFloat>() {
+        Ok(serde_json::Number::from_f64(f.value()).map(Value::Number).unwrap_or(Value::Null))
+    } else {
+        Ok(Value::String(v.str()?.to_str()?.to_owned()))
+    }
+}
+
+type StaticSpec = (String, String, String);
+type GzipSpec = (usize, u32);
+
+type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32);
+
+fn build_app(
+    routes: &Bound<'_, PyList>,
+    loops: Vec<Py<PyAny>>,
+    submit: Option<Py<PyAny>>,
+    cors: Option<CorsSpec>,
+    statics: Vec<StaticSpec>,
+    gzip: Option<GzipSpec>,
+    limits: LimitsSpec,
+) -> PyResult<App> {
+    if !loops.is_empty() && submit.is_none() {
+        return Err(PyValueError::new_err("event loops given without a submit function"));
+    }
+    if let Some((origins, _, _, true, _)) = &cors {
+        if origins.iter().any(|o| o == "*") {
+            return Err(PyValueError::new_err(
+                "CORS: allow_origins=['*'] with allow_credentials=True would let any website read \
+                 logged-in responses; list the allowed origins instead",
+            ));
+        }
+    }
+    let secs = |v: f64, name: &str| {
+        if v.is_finite() && v > 0.0 {
+            Ok(Duration::from_secs_f64(v))
+        } else {
+            Err(PyValueError::new_err(format!("{name} must be a number of seconds > 0")))
+        }
+    };
+    let limits = Limits {
+        max_body: limits.0,
+        header_timeout: secs(limits.1, "header_timeout")?,
+        body_timeout: secs(limits.2, "body_timeout")?,
+        max_connections: limits.3.max(1),
+    };
+    let cors = match cors {
+        None => None,
+        Some((origins, methods, headers, credentials, max_age)) => {
+            let hv = |v: String| HeaderValue::from_str(&v).map_err(|e| PyValueError::new_err(e.to_string()));
+            Some(Cors {
+                any_origin: origins.iter().any(|o| o == "*"),
+                origins,
+                methods: hv(methods.join(", "))?,
+                headers: if headers.iter().any(|h| h == "*") { None } else { Some(hv(headers.join(", "))?) },
+                credentials,
+                max_age: hv(max_age.to_string())?,
+            })
+        }
+    };
+    let mut app = App {
+        routers: HashMap::new(),
+        routes: Vec::new(),
+        loops,
+        submit,
+        next_loop: std::sync::atomic::AtomicUsize::new(0),
+        cors,
+        statics: statics
+            .into_iter()
+            .map(|(prefix, dir, index)| {
+                let dir = std::path::PathBuf::from(dir);
+                let root = std::fs::canonicalize(&dir).ok();
+                StaticMount { prefix, dir, root, index, cache: std::sync::RwLock::new(HashMap::new()) }
+            })
+            .collect(),
+        gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
+        limits,
+    };
+    for r in routes.iter() {
+        // (method, path, handler, [(name, source, kind, required, default), ...], is_async)
+        let t = r.cast::<PyTuple>()?;
+        let method: String = t.get_item(0)?.extract()?;
+        let path: String = t.get_item(1)?.extract()?;
+        let handler = t.get_item(2)?.unbind();
+        let mut params = Vec::new();
+        for p in t.get_item(3)?.cast::<PyList>()?.iter() {
+            let pt = p.cast::<PyTuple>()?;
+            let source = match pt.get_item(1)?.extract::<String>()?.as_str() {
+                "path" => Source::Path,
+                "query" => Source::Query,
+                "header" => Source::Header,
+                "body" => Source::Body,
+                "request" => Source::Request,
+                other => return Err(PyValueError::new_err(format!("unknown source {other}"))),
+            };
+            let default = pt.get_item(4)?;
+            params.push(Param {
+                name: pt.get_item(0)?.extract()?,
+                source,
+                kind: parse_kind(&pt.get_item(2)?)?,
+                required: pt.get_item(3)?.extract()?,
+                default: if default.is_none() { None } else { Some(default.unbind()) },
+            });
+        }
+        let has = |s: Source| params.iter().any(|p| p.source == s);
+        let is_async: bool = t.get_item(4)?.extract()?;
+        // optional: (.., cache seconds (0 = none), [vary header names])
+        let cache_secs: f64 = if t.len() > 5 { t.get_item(5)?.extract()? } else { 0.0 };
+        let cache_ttl = (cache_secs > 0.0 && method == "GET").then(|| Duration::from_secs_f64(cache_secs));
+        let vary_names: Vec<String> = if t.len() > 6 { t.get_item(6)?.extract()? } else { Vec::new() };
+        let vary = vary_names
+            .iter()
+            .map(|n| HeaderName::from_bytes(n.to_ascii_lowercase().as_bytes()).map_err(|e| PyValueError::new_err(format!("vary {n:?}: {e}"))))
+            .collect::<PyResult<Vec<_>>>()?;
+        if is_async && app.loops.is_empty() {
+            return Err(PyValueError::new_err("async handler registered but no event loops given"));
+        }
+        let route = Route {
+            is_async,
+            needs_query: has(Source::Query),
+            needs_query_multi: params.iter().any(|p| p.source == Source::Query && is_list(&p.kind)),
+            needs_body: has(Source::Body),
+            needs_headers: has(Source::Header),
+            needs_request: has(Source::Request),
+            cache_ttl,
+            vary,
+            handler,
+            params,
+        };
+        let m = Method::from_bytes(method.as_bytes())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        app.routers
+            .entry(m)
+            .or_default()
+            .insert(path.clone(), app.routes.len())
+            .map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
+        app.routes.push(route);
+    }
+    Ok(app)
+}
+
+// ------------------------------------------------------- validation (no GIL)
+
+/// A param value after validation, still in Rust.
+enum Val {
+    Json(Value),
+    Request,
+    Missing,
+}
+
+/// Everything about the request a `velo.Request` object can expose.
+struct ReqData {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    path_params: Vec<(String, String)>,
+    body: Bytes,
+}
+
+#[pyclass(frozen, name = "Request", module = "velo")]
+struct PyRequest {
+    d: Arc<ReqData>,
+}
+
+#[pymethods]
+impl PyRequest {
+    #[getter]
+    fn method(&self) -> &str {
+        &self.d.method
+    }
+    #[getter]
+    fn path(&self) -> &str {
+        &self.d.path
+    }
+    #[getter]
+    fn query_string(&self) -> &str {
+        &self.d.query
+    }
+    /// Header names are lower-case.
+    #[getter]
+    fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in &self.d.headers {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+    #[getter]
+    fn query_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in parse_query(&self.d.query) {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+    #[getter]
+    fn path_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in &self.d.path_params {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+    #[getter]
+    fn body<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.d.body)
+    }
+    /// Parse the body as JSON (in Rust).
+    fn json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let v: Value = serde_json::from_slice(&self.d.body).map_err(to_pyerr)?;
+        json_to_py(py, &v)
+    }
+    fn __repr__(&self) -> String {
+        format!("<Request {} {}>", self.d.method, self.d.path)
+    }
+}
+
+struct ValidationError {
+    loc: Vec<String>,
+    msg: String,
+}
+
+fn coerce_str(kind: &Kind, raw: &str) -> Result<Value, String> {
+    match kind {
+        Kind::Int => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| "Input should be a valid integer".into()),
+        Kind::Float => raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .ok_or_else(|| "Input should be a valid number".into()),
+        Kind::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
+            _ => Err("Input should be a valid boolean".into()),
+        },
+        Kind::Iso(k) => {
+            if valid_iso(raw, k.date_only) {
+                Ok(Value::String(raw.to_owned()))
+            } else {
+                Err(iso_msg(k))
+            }
+        }
+        Kind::Choice(c) => c
+            .values
+            .iter()
+            .find(|v| match v {
+                Value::String(s) => s == raw,
+                Value::Number(n) => n.as_i64().is_some_and(|n| raw.parse::<i64>() == Ok(n)),
+                Value::Bool(b) => raw.eq_ignore_ascii_case(if *b { "true" } else { "false" }),
+                _ => false,
+            })
+            .cloned()
+            .ok_or_else(|| choice_msg(c)),
+        Kind::Constrained(inner, c) => {
+            let v = coerce_str(inner, raw)?;
+            match check_constraints(&v, c) {
+                Some(msg) => Err(msg),
+                None => Ok(v),
+            }
+        }
+        _ => Ok(Value::String(raw.to_owned())),
+    }
+}
+
+/// `?tag=a&tag=b` for a `list[...]` query param; item errors go to `errs` with their index.
+fn coerce_query_list(kind: &Kind, vals: &[String], name: &str, errs: &mut Vec<ValidationError>) -> Result<Value, String> {
+    let (inner, cons) = match kind {
+        Kind::Constrained(k, c) => (k.as_ref(), Some(c)),
+        k => (k, None),
+    };
+    let Kind::List(item_kind) = inner else {
+        return Err("Input should be a valid list".into());
+    };
+    let mut out = Vec::with_capacity(vals.len());
+    let mut bad = false;
+    for (i, raw) in vals.iter().enumerate() {
+        match coerce_str(item_kind, raw) {
+            Ok(v) => out.push(v),
+            Err(msg) => {
+                bad = true;
+                if errs.len() < MAX_VALIDATION_ERRORS {
+                    errs.push(ValidationError { loc: vec!["query".into(), name.into(), i.to_string()], msg });
+                }
+            }
+        }
+    }
+    if bad {
+        return Err(String::new());
+    }
+    let v = Value::Array(out);
+    match cons.and_then(|c| check_constraints(&v, c)) {
+        Some(msg) => Err(msg),
+        None => Ok(v),
+    }
+}
+
+fn is_list(k: &Kind) -> bool {
+    match k {
+        Kind::List(_) => true,
+        Kind::Constrained(inner, _) => is_list(inner),
+        _ => false,
+    }
+}
+
+fn fmt_num(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
+}
+
+/// Pydantic-style messages for ge/gt/le/lt and min/max length.
+fn check_constraints(v: &Value, c: &Constraints) -> Option<String> {
+    if let Some(n) = v.as_f64().filter(|_| v.is_number()) {
+        if let Some(b) = c.ge.filter(|b| !(n >= *b)) {
+            return Some(format!("Input should be greater than or equal to {}", fmt_num(b)));
+        }
+        if let Some(b) = c.gt.filter(|b| !(n > *b)) {
+            return Some(format!("Input should be greater than {}", fmt_num(b)));
+        }
+        if let Some(b) = c.le.filter(|b| !(n <= *b)) {
+            return Some(format!("Input should be less than or equal to {}", fmt_num(b)));
+        }
+        if let Some(b) = c.lt.filter(|b| !(n < *b)) {
+            return Some(format!("Input should be less than {}", fmt_num(b)));
+        }
+    }
+    let (len, is_str) = match v {
+        Value::String(s) => (s.chars().count(), true),
+        Value::Array(a) => (a.len(), false),
+        _ => return None,
+    };
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    if let Some(m) = c.min_len.filter(|m| len < *m) {
+        return Some(if is_str {
+            format!("String should have at least {m} character{}", s(m))
+        } else {
+            format!("List should have at least {m} item{} after validation", s(m))
+        });
+    }
+    if let Some(m) = c.max_len.filter(|m| len > *m) {
+        return Some(if is_str {
+            format!("String should have at most {m} character{}", s(m))
+        } else {
+            format!("List should have at most {m} item{} after validation", s(m))
+        });
+    }
+    None
+}
+
+fn choice_msg(c: &ChoiceKind) -> String {
+    let items: Vec<String> = c
+        .values
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => format!("'{s}'"),
+            other => other.to_string(),
+        })
+        .collect();
+    match items.len() {
+        0 => "Input should be one of no values".into(),
+        1 => format!("Input should be {}", items[0]),
+        n => format!("Input should be {} or {}", items[..n - 1].join(", "), items[n - 1]),
+    }
+}
+
+fn iso_msg(k: &IsoKind) -> String {
+    if k.date_only {
+        "Input should be a valid date in the format YYYY-MM-DD".into()
+    } else {
+        "Input should be a valid datetime (ISO 8601, e.g. 2026-12-19T09:30:00Z)".into()
+    }
+}
+
+fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn num2(b: &[u8]) -> Option<u32> {
+    (b.len() == 2 && b.iter().all(u8::is_ascii_digit)).then(|| ((b[0] - b'0') * 10 + (b[1] - b'0')) as u32)
+}
+
+/// ISO 8601 as accepted by Python's date/datetime.fromisoformat (the common forms):
+/// YYYY-MM-DD, optionally followed (datetime only) by T|space HH:MM[:SS[.ffffff]] [Z|+HH:MM|+HHMM].
+fn valid_iso(s: &str, date_only: bool) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 10 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let y: u32 = s[..4].parse().unwrap_or(0);
+    let (Some(m), Some(d)) = (num2(&b[5..7]), num2(&b[8..10])) else { return false };
+    if y == 0 || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    if date_only || !matches!(b[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    let t = &b[11..];
+    if t.len() < 5 || t[2] != b':' {
+        return false;
+    }
+    let (Some(hh), Some(mm)) = (num2(&t[..2]), num2(&t[3..5])) else { return false };
+    if hh > 23 || mm > 59 {
+        return false;
+    }
+    let mut i = 5;
+    if i < t.len() && t[i] == b':' {
+        match t.get(i + 1..i + 3).and_then(num2) {
+            Some(ss) if ss <= 59 => i += 3,
+            _ => return false,
+        }
+        if i < t.len() && (t[i] == b'.' || t[i] == b',') {
+            let digits = t[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if !(1..=6).contains(&digits) {
+                return false;
+            }
+            i += 1 + digits;
+        }
+    }
+    let tz = &t[i..];
+    match tz.first() {
+        None => true,
+        Some(b'Z' | b'z') => tz.len() == 1,
+        Some(b'+' | b'-') => {
+            let z = &tz[1..];
+            let (h, m) = match z.len() {
+                5 if z[2] == b':' => (num2(&z[..2]), num2(&z[3..5])),
+                4 => (num2(&z[..2]), num2(&z[2..4])),
+                _ => (None, None),
+            };
+            matches!((h, m), (Some(h), Some(m)) if h <= 23 && m <= 59)
+        }
+        _ => false,
+    }
+}
+
+fn validate_json(kind: &Kind, v: &Value, loc: &mut Vec<String>, errs: &mut Vec<ValidationError>) {
+    if errs.len() >= MAX_VALIDATION_ERRORS {
+        return;
+    }
+    let err = |loc: &Vec<String>, msg: &str, errs: &mut Vec<ValidationError>| {
+        if errs.len() < MAX_VALIDATION_ERRORS {
+            errs.push(ValidationError { loc: loc.clone(), msg: msg.into() })
+        }
+    };
+    match kind {
+        Kind::Any => {}
+        Kind::Int => {
+            if !(v.is_i64() || v.is_u64()) {
+                err(loc, "Input should be a valid integer", errs)
+            }
+        }
+        Kind::Float => {
+            if !v.is_number() {
+                err(loc, "Input should be a valid number", errs)
+            }
+        }
+        Kind::Str => {
+            if !v.is_string() {
+                err(loc, "Input should be a valid string", errs)
+            }
+        }
+        Kind::Bool => {
+            if !v.is_boolean() {
+                err(loc, "Input should be a valid boolean", errs)
+            }
+        }
+        Kind::List(inner) => match v.as_array() {
+            Some(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    loc.push(i.to_string());
+                    validate_json(inner, item, loc, errs);
+                    loc.pop();
+                }
+            }
+            None => err(loc, "Input should be a valid list", errs),
+        },
+        Kind::Iso(k) => match v.as_str() {
+            Some(s) if valid_iso(s, k.date_only) => {}
+            _ => err(loc, &iso_msg(k), errs),
+        },
+        Kind::Choice(c) => {
+            if !c.values.iter().any(|x| x == v) {
+                err(loc, &choice_msg(c), errs)
+            }
+        }
+        Kind::Constrained(inner, c) => {
+            let before = errs.len();
+            validate_json(inner, v, loc, errs);
+            if errs.len() == before {
+                if let Some(msg) = check_constraints(v, c) {
+                    err(loc, &msg, errs)
+                }
+            }
+        }
+        Kind::Model(m) => match v.as_object() {
+            Some(obj) => {
+                for f in &m.fields {
+                    loc.push(f.name.clone());
+                    match obj.get(&f.name) {
+                        Some(fv) if !(fv.is_null() && !f.required) => validate_json(&f.kind, fv, loc, errs),
+                        Some(_) => {}
+                        None if f.required => err(loc, "Field required", errs),
+                        None => {}
+                    }
+                    loc.pop();
+                }
+            }
+            None => err(loc, "Input should be a valid object", errs),
+        },
+    }
+}
+
+fn parse_query_multi(q: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for pair in q.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.entry(percent_decode(k)).or_default().push(percent_decode(v));
+    }
+    out
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in q.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.entry(percent_decode(k)).or_insert_with(|| percent_decode(v));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or(()) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ----------------------------------------------------- Rust <-> Python values
+
+fn json_to_py<'py>(py: Python<'py>, v: &Value) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match v {
+        Value::Null => py.None().into_bound(py),
+        Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.into_pyobject(py)?.into_any()
+            } else if let Some(u) = n.as_u64() {
+                u.into_pyobject(py)?.into_any()
+            } else {
+                PyFloat::new(py, n.as_f64().unwrap_or(f64::NAN)).into_any()
+            }
+        }
+        Value::String(s) => PyString::new(py, s).into_any(),
+        Value::Array(a) => {
+            let l = PyList::empty(py);
+            for item in a {
+                l.append(json_to_py(py, item)?)?;
+            }
+            l.into_any()
+        }
+        Value::Object(o) => {
+            let d = PyDict::new(py);
+            for (k, item) in o {
+                d.set_item(k, json_to_py(py, item)?)?;
+            }
+            d.into_any()
+        }
+    })
+}
+
+/// Convert validated JSON into the Python value the handler asked for
+/// (builds nested dataclass / pydantic instances through their factories).
+fn typed_to_py<'py>(py: Python<'py>, kind: &Kind, v: &Value) -> PyResult<Bound<'py, PyAny>> {
+    match (kind, v) {
+        (Kind::Model(m), Value::Object(o)) => {
+            let d = PyDict::new(py);
+            for f in &m.fields {
+                if let Some(fv) = o.get(&f.name) {
+                    d.set_item(&f.name, typed_to_py(py, &f.kind, fv)?)?;
+                }
+            }
+            match &m.factory {
+                Some(factory) => factory.bind(py).call((), Some(&d)),
+                None => Ok(d.into_any()),
+            }
+        }
+        (Kind::List(inner), Value::Array(items)) => {
+            let l = PyList::empty(py);
+            for item in items {
+                l.append(typed_to_py(py, inner, item)?)?;
+            }
+            Ok(l.into_any())
+        }
+        (Kind::Float, Value::Number(n)) => Ok(PyFloat::new(py, n.as_f64().unwrap_or(0.0)).into_any()),
+        (Kind::Iso(k), Value::String(s)) => k.factory.bind(py).call1((s.as_str(),)),
+        (Kind::Choice(c), _) => match &c.factory {
+            Some(f) => f.bind(py).call1((json_to_py(py, v)?,)),
+            None => json_to_py(py, v),
+        },
+        (Kind::Constrained(inner, _), _) => typed_to_py(py, inner, v),
+        _ => json_to_py(py, v),
+    }
+}
+
+/// Encode a Python return value straight into JSON bytes.
+fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult<()> {
+    if depth > 64 {
+        return Err(PyValueError::new_err("response nesting too deep"));
+    }
+    if obj.is_none() {
+        out.extend_from_slice(b"null");
+    } else if let Ok(b) = obj.cast::<PyBool>() {
+        out.extend_from_slice(if b.is_true() { b"true" } else { b"false" });
+    } else if let Ok(i) = obj.cast::<PyInt>() {
+        match i.extract::<i64>() {
+            Ok(v) => out.extend_from_slice(itoa_fmt(v).as_bytes()),
+            Err(_) => out.extend_from_slice(i.str()?.to_str()?.as_bytes()),
+        }
+    } else if let Ok(f) = obj.cast::<PyFloat>() {
+        let v = f.value();
+        if v.is_finite() {
+            serde_json::to_writer(&mut *out, &v).map_err(to_pyerr)?;
+        } else {
+            out.extend_from_slice(b"null");
+        }
+    } else if let Ok(s) = obj.cast::<PyString>() {
+        serde_json::to_writer(&mut *out, s.to_str()?).map_err(to_pyerr)?;
+    } else if let Ok(d) = obj.cast::<PyDict>() {
+        out.push(b'{');
+        for (n, (k, v)) in d.iter().enumerate() {
+            if n > 0 {
+                out.push(b',');
+            }
+            let key = k.str()?;
+            serde_json::to_writer(&mut *out, key.to_str()?).map_err(to_pyerr)?;
+            out.push(b':');
+            write_json(&v, out, depth + 1)?;
+        }
+        out.push(b'}');
+    } else if let Ok(l) = obj.cast::<PyList>() {
+        out.push(b'[');
+        for (n, v) in l.iter().enumerate() {
+            if n > 0 {
+                out.push(b',');
+            }
+            write_json(&v, out, depth + 1)?;
+        }
+        out.push(b']');
+    } else if let Ok(t) = obj.cast::<PyTuple>() {
+        out.push(b'[');
+        for (n, v) in t.iter().enumerate() {
+            if n > 0 {
+                out.push(b',');
+            }
+            write_json(&v, out, depth + 1)?;
+        }
+        out.push(b']');
+    } else if let Ok(raw) = obj.getattr("__velo_raw_json__") {
+        // veloapi.RawJSON: JSON text made elsewhere (e.g. Postgres.fetch_json), written as is
+        out.extend_from_slice(raw.cast::<PyBytes>()?.as_bytes());
+    } else if let Ok(d) = obj.getattr("__dict__") {
+        // dataclass / pydantic model / plain object: encode its public fields
+        let d = d.cast::<PyDict>()?;
+        if let Some(v) = d.get_item("_value_")? {
+            return write_json(&v, out, depth + 1); // Enum member: its value
+        }
+        out.push(b'{');
+        let mut first = true;
+        for (k, v) in d.iter() {
+            let key = k.str()?;
+            let key = key.to_str()?;
+            if key.starts_with('_') {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, key).map_err(to_pyerr)?;
+            out.push(b':');
+            write_json(&v, out, depth + 1)?;
+        }
+        out.push(b'}');
+    } else if let Ok(iso) = obj.getattr("isoformat") {
+        // datetime / date / time; UTC as "Z" like pydantic (FastAPI) writes it
+        let s = iso.call0()?;
+        let text = s.cast::<PyString>()?.to_str()?;
+        let text = match text.strip_suffix("+00:00") {
+            Some(base) => std::borrow::Cow::Owned(format!("{base}Z")),
+            None => std::borrow::Cow::Borrowed(text),
+        };
+        serde_json::to_writer(&mut *out, text.as_ref()).map_err(to_pyerr)?;
+    } else {
+        return Err(PyValueError::new_err(format!(
+            "cannot encode {} as JSON",
+            obj.get_type().name()?
+        )));
+    }
+    Ok(())
+}
+
+fn itoa_fmt(v: i64) -> String {
+    v.to_string()
+}
+
+fn to_pyerr(e: serde_json::Error) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+// ------------------------------------------------------------------ handling
+
+type RespBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+type Resp = Response<RespBody>;
+
+/// A response body that is already in memory.
+fn full(b: impl Into<Bytes>) -> RespBody {
+    Full::new(b.into()).map_err(|never: Infallible| match never {}).boxed_unsync()
+}
+
+/// A file sent in 64 KiB chunks as the client reads it (big static files are not loaded whole).
+struct FileBody {
+    file: tokio::fs::File,
+    left: u64,
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        use tokio::io::AsyncRead;
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        let mut buf = vec![0u8; self.left.min(64 * 1024) as usize];
+        let mut rb = tokio::io::ReadBuf::new(&mut buf);
+        match std::pin::Pin::new(&mut self.file).poll_read(cx, &mut rb) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) => {
+                let n = rb.filled().len();
+                if n == 0 {
+                    // the file got shorter after Content-Length was sent: end the connection
+                    return Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())));
+                }
+                self.left -= n as u64;
+                buf.truncate(n);
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(buf)))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.left)
+    }
+}
+
+fn respond(status: StatusCode, ctype: &'static str, body: impl Into<Bytes>) -> Resp {
+    let mut r = Response::new(full(body.into()));
+    *r.status_mut() = status;
+    r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ctype));
+    r
+}
+
+fn json_error(status: StatusCode, detail: &str) -> Resp {
+    let body = serde_json::json!({ "detail": detail }).to_string();
+    respond(status, "application/json", body)
+}
+
+fn validation_response(errs: Vec<ValidationError>) -> Resp {
+    let detail: Vec<Value> = errs
+        .into_iter()
+        .map(|e| serde_json::json!({ "type": "validation_error", "loc": e.loc, "msg": e.msg }))
+        .collect();
+    respond(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "application/json",
+        serde_json::json!({ "detail": detail }).to_string(),
+    )
+}
+
+async fn handle_with_cors(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallible> {
+    let Some(cors) = &app.cors else {
+        return handle(app.clone(), req).await;
+    };
+    let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned) else {
+        return handle(app.clone(), req).await;
+    };
+    if req.method() == Method::OPTIONS && req.headers().contains_key("access-control-request-method") {
+        return Ok(cors.preflight(&origin, req.headers().get("access-control-request-headers")));
+    }
+    let mut resp = handle(app.clone(), req).await?;
+    cors.decorate(&origin, &mut resp);
+    Ok(resp)
+}
+
+async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallible> {
+    let Some(router) = app.routers.get(req.method()) else {
+        return Ok(not_found(&app, &req).await);
+    };
+    let path = req.uri().path().to_owned();
+    let Ok(matched) = router.at(&path) else {
+        return Ok(not_found(&app, &req).await);
+    };
+    let route = &app.routes[*matched.value];
+    let path_params: Vec<(String, String)> =
+        matched.params.iter().map(|(k, v)| (k.to_owned(), percent_decode(v))).collect();
+
+    // Only parse what this route's plan says the handler uses.
+    let query = if route.needs_query {
+        parse_query(req.uri().query().unwrap_or(""))
+    } else {
+        HashMap::new()
+    };
+    let query_multi = if route.needs_query_multi {
+        parse_query_multi(req.uri().query().unwrap_or(""))
+    } else {
+        HashMap::new()
+    };
+    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request {
+        req.headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let headers: HashMap<String, String> = if route.needs_headers {
+        raw_headers.iter().map(|(k, v)| (k.replace('-', "_"), v.clone())).collect()
+    } else {
+        HashMap::new()
+    };
+    let (method, query_string) = if route.needs_request {
+        (req.method().as_str().to_owned(), req.uri().query().unwrap_or("").to_owned())
+    } else {
+        (String::new(), String::new())
+    };
+    let bytes = if route.needs_body || route.needs_request {
+        let lim = app.limits;
+        let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > lim.max_body as u64) {
+            return Ok(json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"));
+        }
+        let body = http_body_util::Limited::new(req.into_body(), lim.max_body);
+        match tokio::time::timeout(lim.body_timeout, body.collect()).await {
+            Ok(Ok(b)) => b.to_bytes(),
+            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+                return Ok(json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"))
+            }
+            Ok(Err(_)) => return Ok(json_error(StatusCode::BAD_REQUEST, "Could not read body")),
+            Err(_) => return Ok(json_error(StatusCode::REQUEST_TIMEOUT, "Request body not received in time")),
+        }
+    } else {
+        Bytes::new()
+    };
+    let body: Option<Value> = if route.needs_body {
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return Ok(validation_response(vec![ValidationError {
+                    loc: vec!["body".into()],
+                    msg: format!("JSON decode error: {e}"),
+                }]))
+            }
+        }
+    } else {
+        None
+    };
+
+    // Validate everything before touching Python.
+    let mut errs = Vec::new();
+    let mut values = Vec::with_capacity(route.params.len());
+    let body_params = route.params.iter().filter(|p| p.source == Source::Body).count();
+    for p in &route.params {
+        let raw: Option<Result<Value, String>> = match p.source {
+            Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| coerce_str(&p.kind, v)),
+            Source::Query if route.needs_query_multi && is_list(&p.kind) => {
+                query_multi.get(&p.name).map(|vals| coerce_query_list(&p.kind, vals, &p.name, &mut errs))
+            }
+            Source::Query => query.get(&p.name).map(|v| coerce_str(&p.kind, v)),
+            Source::Header => headers.get(&p.name).map(|v| coerce_str(&p.kind, v)),
+            Source::Request => {
+                values.push(Val::Request);
+                continue;
+            }
+            Source::Body => {
+                let b = body.as_ref().unwrap();
+                // single body param = whole body (FastAPI default); several = embedded by name
+                let v = if body_params == 1 { Some(b) } else { b.get(&p.name) };
+                v.map(|v| {
+                    let mut loc = vec!["body".to_owned()];
+                    if body_params > 1 {
+                        loc.push(p.name.clone());
+                    }
+                    let before = errs.len();
+                    validate_json(&p.kind, v, &mut loc, &mut errs);
+                    if errs.len() == before { Ok(v.clone()) } else { Err(String::new()) }
+                })
+            }
+        };
+        let src = match p.source {
+            Source::Path => "path",
+            Source::Query => "query",
+            Source::Header => "header",
+            Source::Body => "body",
+            Source::Request => "request",
+        };
+        match raw {
+            Some(Ok(v)) => values.push(Val::Json(v)),
+            Some(Err(msg)) => {
+                if !msg.is_empty() {
+                    errs.push(ValidationError { loc: vec![src.into(), p.name.clone()], msg });
+                }
+                values.push(Val::Missing);
+            }
+            None if p.required => {
+                errs.push(ValidationError { loc: vec![src.into(), p.name.clone()], msg: "Field required".into() });
+                values.push(Val::Missing);
+            }
+            None => values.push(Val::Missing),
+        }
+    }
+    if !errs.is_empty() {
+        return Ok(validation_response(errs));
+    }
+
+    let req_data = if route.needs_request {
+        Some(Arc::new(ReqData {
+            method,
+            path,
+            query: query_string,
+            headers: raw_headers,
+            path_params,
+            body: bytes,
+        }))
+    } else {
+        None
+    };
+    let req_data = req_data.as_ref();
+
+    // Python only runs the handler and hands back its result.
+    if route.is_async {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
+        let submitted = Python::attach(|py| -> PyResult<()> {
+            let kwargs = build_kwargs(py, route, &values, req_data)?;
+            let coro = route.handler.bind(py).call((), Some(&kwargs))?;
+            let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
+            let responder = Py::new(py, Responder { tx: std::sync::Mutex::new(Some(tx)) })?;
+            app.submit.as_ref().unwrap().bind(py).call1((app.loops[i].bind(py), coro, responder))?;
+            Ok(())
+        });
+        if let Err(e) = submitted {
+            return Ok(Python::attach(|py| error_response(py, e)));
+        }
+        return Ok(rx
+            .await
+            .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")));
+    }
+    let run = |values: &[_], req_data: Option<&Arc<ReqData>>| {
+        Python::attach(|py| -> PyResult<Resp> {
+            let kwargs = build_kwargs(py, route, values, req_data)?;
+            let out = route.handler.bind(py).call((), Some(&kwargs))?;
+            encode_result(&out)
+        })
+    };
+    let result = match *SYNC_MODE {
+        SyncMode::Inline => run(&values, req_data),
+        SyncMode::BlockInPlace => tokio::task::block_in_place(|| run(&values, req_data)),
+    };
+    Ok(match result {
+        Ok(r) => r,
+        Err(e) => Python::attach(|py| error_response(py, e)),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SyncMode {
+    /// run `def` handlers on the tokio worker thread (fastest; a slow handler stalls that thread)
+    Inline,
+    /// tell tokio first, so the worker's other connections move to another thread meanwhile
+    BlockInPlace,
+}
+
+static SYNC_MODE: std::sync::LazyLock<SyncMode> = std::sync::LazyLock::new(|| {
+    match std::env::var("VELO_SYNC_MODE").as_deref() {
+        Ok("inline") => SyncMode::Inline,
+        _ => SyncMode::BlockInPlace,
+    }
+});
+
+/// An exception from a handler: `HTTPException` becomes its response, anything else a logged 500.
+fn error_response(py: Python<'_>, e: PyErr) -> Resp {
+    if let Ok(as_response) = e.value(py).getattr("_velo_as_response") {
+        match as_response.call0().and_then(|r| encode_response(&r)) {
+            Ok(r) => return r,
+            Err(e2) => e2.print(py),
+        }
+    } else {
+        e.print(py);
+    }
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+}
+
+// ------------------------------------------------------------- static files
+
+async fn not_found(app: &App, req: &Request<Incoming>) -> Resp {
+    if !app.statics.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
+        if let Some(r) = serve_static(app, req).await {
+            return r;
+        }
+    }
+    json_error(StatusCode::NOT_FOUND, "Not Found")
+}
+
+/// Percent-decoding for URL paths ('+' stays '+').
+fn path_decode(s: &str) -> String {
+    percent_decode(&s.replace('+', "%2B"))
+}
+
+fn content_type_for(path: &std::path::Path) -> &'static str {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_static(app: &App, req: &Request<Incoming>) -> Option<Resp> {
+    let path = req.uri().path();
+    for m in &app.statics {
+        let Some(rest) = path.strip_prefix(m.prefix.as_str()) else { continue };
+        if !(m.prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')) {
+            continue; // "/static" must not match "/staticfoo"
+        }
+        // Only plain path segments: no "..", no drive letters / streams (':'), no backslashes.
+        let rel = path_decode(rest);
+        let mut clean = std::path::PathBuf::new();
+        for part in rel.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.contains(['\\', ':', '\0']) {
+                return Some(json_error(StatusCode::NOT_FOUND, "Not Found"));
+            }
+            // hidden files (.env, .git/...) are never served, except /.well-known/
+            // and no names that Windows silently changes ("index.html." / "index.html ")
+            if (part.starts_with('.') && part != ".well-known") || part.ends_with(['.', ' ']) {
+                return Some(json_error(StatusCode::NOT_FOUND, "Not Found"));
+            }
+            clean.push(part);
+        }
+        let key = clean.to_string_lossy().into_owned();
+        let Some(f) = m.lookup(&key, &clean) else { continue };
+        let etag = f.etag.as_str();
+        let secs = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let not_modified = match req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            Some(v) => v.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == etag),
+            None => {
+                let since = req
+                    .headers()
+                    .get(IF_MODIFIED_SINCE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| httpdate::parse_http_date(v).ok());
+                matches!((since, f.mtime), (Some(since), Some(mt)) if secs(mt) <= secs(since))
+            }
+        };
+        let mut r = if not_modified {
+            let mut r = Response::new(full(Bytes::new()));
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            r
+        } else {
+            let head = req.method() == Method::HEAD;
+            let body = if head || f.body.is_some() {
+                full(if head { Bytes::new() } else { f.body.clone().unwrap_or_default() }) // cached: no disk access
+            } else {
+                // big file: streamed from disk in chunks, never loaded whole
+                let Ok(file) = tokio::fs::File::open(&f.path).await else { continue };
+                let Ok(len) = file.metadata().await.map(|m| m.len()) else { continue };
+                FileBody { file, left: len }.boxed_unsync()
+            };
+            let len = if head { Some(f.len) } else { hyper::body::Body::size_hint(&body).exact() };
+            let mut r = Response::new(body);
+            r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(f.content_type));
+            if let Some(len) = len {
+                r.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            r
+        };
+        let h = r.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(etag) {
+            h.insert(ETAG, v);
+        }
+        if let Some(v) = &f.last_modified {
+            h.insert(LAST_MODIFIED, v.clone());
+        }
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Some(r);
+    }
+    None
+}
+
+// ------------------------------------------------------------------- gzip
+
+fn accepts_gzip(h: &HeaderMap) -> bool {
+    h.get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            let enc = parts.next().unwrap_or("").trim();
+            (enc.eq_ignore_ascii_case("gzip") || enc == "*")
+                && !parts.any(|p| {
+                    let p = p.trim().replace(' ', "");
+                    p.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0)
+                })
+        })
+}
+
+fn is_compressible(ctype: &str) -> bool {
+    let c = ctype.split(';').next().unwrap_or("").trim();
+    c.starts_with("text/")
+        || matches!(
+            c,
+            "application/json" | "application/javascript" | "application/xml" | "image/svg+xml" | "application/wasm"
+        )
+        || c.ends_with("+json")
+        || c.ends_with("+xml")
+}
+
+async fn gzip_response(resp: Resp, g: &Gzip) -> Resp {
+    let compressible = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(is_compressible);
+    if !compressible || resp.headers().contains_key(CONTENT_ENCODING) {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let hint = hyper::body::Body::size_hint(&body);
+    if hint.upper().is_none_or(|n| n > GZIP_MAX as u64) {
+        // streamed or too big to compress on the request thread: send as is
+        parts.headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+        return Response::from_parts(parts, body);
+    }
+    let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    if bytes.len() < g.min_size || bytes.len() > GZIP_MAX {
+        // the answer depends on Accept-Encoding for this content type: tell shared caches
+        parts.headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+        return Response::from_parts(parts, full(bytes));
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(bytes.len() / 3 + 64), flate2::Compression::new(g.level));
+    let out = match enc.write_all(&bytes).and_then(|_| enc.finish()) {
+        Ok(out) => out,
+        Err(_) => return Response::from_parts(parts, full(bytes)),
+    };
+    let h = &mut parts.headers;
+    h.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    h.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    h.remove(CONTENT_LENGTH);
+    if let Some(et) = h.get(ETAG).and_then(|v| v.to_str().ok()).filter(|e| !e.starts_with("W/")).map(str::to_owned) {
+        if let Ok(v) = HeaderValue::from_str(&format!("W/{et}")) {
+            h.insert(ETAG, v);
+        }
+    }
+    Response::from_parts(parts, full(Bytes::from(out)))
+}
+
+/// Outermost layer: CORS, then gzip when the client accepts it.
+async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
+    // HEAD on a GET route: run it as GET and drop the body (like FastAPI/Starlette)
+    if req.method() == Method::HEAD && !app.routers.contains_key(&Method::HEAD) {
+        *req.method_mut() = Method::GET;
+        let resp = Box::pin(handle_top(app, req)).await?;
+        let (mut parts, body) = resp.into_parts();
+        let len = match hyper::body::Body::size_hint(&body).exact() {
+            Some(n) => n as usize, // a streamed file is not read just to count it
+            None => body.collect().await.map(|c| c.to_bytes().len()).unwrap_or(0),
+        };
+        if !parts.headers.contains_key(CONTENT_LENGTH) {
+            parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        return Ok(Response::from_parts(parts, full(Bytes::new())));
+    }
+    let gzip = app.gzip.is_some() && accepts_gzip(req.headers());
+    if let Some(ix) = cache_route(&app, &req) {
+        return Ok(handle_cached(app, req, gzip, ix).await);
+    }
+    let resp = handle_with_cors(app.clone(), req).await?;
+    Ok(match (&app.gzip, gzip) {
+        (Some(g), true) => gzip_response(resp, g).await,
+        _ => resp,
+    })
+}
+
+fn build_kwargs<'py>(
+    py: Python<'py>,
+    route: &Route,
+    values: &[Val],
+    req: Option<&Arc<ReqData>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kwargs = PyDict::new(py);
+    for (p, v) in route.params.iter().zip(values) {
+        match v {
+            Val::Request => kwargs.set_item(&p.name, Py::new(py, PyRequest { d: req.unwrap().clone() })?)?,
+            Val::Json(j) => kwargs.set_item(&p.name, typed_to_py(py, &p.kind, j)?)?,
+            Val::Missing => match &p.default {
+                Some(d) => kwargs.set_item(&p.name, d.bind(py))?,
+                None => kwargs.set_item(&p.name, py.None())?,
+            },
+        }
+    }
+    Ok(kwargs)
+}
+
+fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
+    if let Ok(s) = out.cast::<PyString>() {
+        return Ok(respond(StatusCode::OK, "text/plain; charset=utf-8", s.to_str()?.to_owned()));
+    }
+    if let Ok(b) = out.cast::<PyBytes>() {
+        return Ok(respond(StatusCode::OK, "application/octet-stream", b.as_bytes().to_vec()));
+    }
+    if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>()) && out.hasattr("__velo_response__")? {
+        return encode_response(out);
+    }
+    let mut buf = Vec::with_capacity(128);
+    write_json(out, &mut buf, 0)?;
+    Ok(respond(StatusCode::OK, "application/json", buf))
+}
+
+/// velo.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
+fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
+    let status = StatusCode::from_u16(out.getattr("status_code")?.extract()?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let body = out.getattr("body")?;
+    let (bytes, default_type): (Vec<u8>, &'static str) = if !body.is_none() {
+        if let Ok(b) = body.cast::<PyBytes>() {
+            (b.as_bytes().to_vec(), "application/octet-stream")
+        } else {
+            (body.str()?.to_str()?.as_bytes().to_vec(), "text/plain; charset=utf-8")
+        }
+    } else {
+        let content = out.getattr("content")?;
+        if let Ok(s) = content.cast::<PyString>() {
+            (s.to_str()?.as_bytes().to_vec(), "text/plain; charset=utf-8")
+        } else if content.is_none() && status == StatusCode::NO_CONTENT {
+            (Vec::new(), "text/plain; charset=utf-8")
+        } else {
+            let mut buf = Vec::with_capacity(128);
+            write_json(&content, &mut buf, 0)?;
+            (buf, "application/json")
+        }
+    };
+    let mut r = respond(status, default_type, bytes);
+    let media_type = out.getattr("media_type")?;
+    if !media_type.is_none() {
+        let mt: String = media_type.extract()?;
+        r.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(&mt).map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+    }
+    let headers = out.getattr("headers")?;
+    if let Ok(h) = headers.cast::<PyDict>() {
+        for (k, v) in h.iter() {
+            let name = HeaderName::from_bytes(k.str()?.to_str()?.as_bytes())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let value = HeaderValue::from_str(v.str()?.to_str()?)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            r.headers_mut().insert(name, value);
+        }
+    }
+    Ok(r)
+}
+
+/// Called by asyncio (task.add_done_callback) on the loop thread when an async
+/// handler finishes: encodes the result and wakes the waiting Rust request.
+#[pyclass(frozen)]
+struct Responder {
+    tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Resp>>>,
+}
+
+#[pymethods]
+impl Responder {
+    fn __call__(&self, py: Python<'_>, task: &Bound<'_, PyAny>) {
+        let resp = match task.call_method0("result").and_then(|out| encode_result(&out)) {
+            Ok(r) => r,
+            Err(e) => error_response(py, e),
+        };
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(resp);
+        }
+    }
+}
+
+enum Acceptor {
+    Tokio(TcpListener),
+    /// connections accepted by a blocking thread (see serve_loop)
+    Thread(tokio::sync::mpsc::Receiver<std::io::Result<std::net::TcpStream>>),
+}
+
+impl Acceptor {
+    fn thread(l: std::net::TcpListener) -> std::io::Result<Acceptor> {
+        l.set_nonblocking(false)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        std::thread::Builder::new().name("veloapi-accept".into()).spawn(move || loop {
+            let r = l.accept().map(|(s, _)| s).and_then(|s| s.set_nonblocking(true).map(|_| s));
+            let failed = r.is_err();
+            if tx.blocking_send(r).is_err() {
+                return; // server stopped
+            }
+            if failed {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })?;
+        Ok(Acceptor::Thread(rx))
+    }
+
+    async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream> {
+        match self {
+            Acceptor::Tokio(l) => l.accept().await.map(|(s, _)| s),
+            Acceptor::Thread(rx) => match rx.recv().await {
+                Some(r) => tokio::net::TcpStream::from_std(r?),
+                None => Err(std::io::Error::other("accept thread stopped")),
+            },
+        }
+    }
+}
+
+async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net::TcpListener>) -> std::io::Result<()> {
+    let mut listener = match inherited {
+        // Windows, several processes on one socket: registering the shared socket with the
+        // async runtime in each process loses the read wake-up of some accepted connections
+        // (seen as ~1 request in 1,600 hanging while workers start). A plain blocking accept in a
+        // thread of its own avoids it.
+        // (VELO_ACCEPT_THREAD=0 turns it off.)
+        Some(l) if cfg!(windows) && std::env::var("VELO_ACCEPT_THREAD").as_deref() != Ok("0") => Acceptor::thread(l)?,
+        // multi-process mode: every worker accepts on the same socket (made by the parent)
+        Some(l) => Acceptor::Tokio(TcpListener::from_std(l)?),
+        None => Acceptor::Tokio(TcpListener::bind(addr).await?),
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(app.limits.max_connections));
+    loop {
+        // at most max_connections at once: further clients wait in the listen backlog
+        let Ok(slot) = slots.clone().acquire_owned().await else { return Ok(()) };
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                // out of file handles, connection reset before accept, ...: keep serving
+                eprintln!("veloapi: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let timeout = app.limits.header_timeout;
+            let svc = service_fn(move |req| handle_top(app.clone(), req));
+            let _ = http1::Builder::new()
+                .keep_alive(true)
+                .timer(hyper_util::rt::TokioTimer::new())
+                // also closes idle keep-alive connections that send nothing for this long
+                .header_read_timeout(timeout)
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
+
+/// serve(routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
+#[pyfunction]
+#[pyo3(signature = (routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000)))]
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    py: Python<'_>,
+    routes: &Bound<'_, PyList>,
+    host: String,
+    port: u16,
+    threads: usize,
+    loops: Vec<Py<PyAny>>,
+    submit: Option<Py<PyAny>>,
+    cors: Option<CorsSpec>,
+    fd: Option<i64>,
+    statics: Vec<StaticSpec>,
+    gzip: Option<GzipSpec>,
+    limits: LimitsSpec,
+) -> PyResult<()> {
+    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits)?);
+    // Takes ownership of an already listening socket (the caller must detach() it).
+    let inherited = match fd {
+        None => None,
+        Some(fd) => {
+            #[cfg(unix)]
+            let l = unsafe { <std::net::TcpListener as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) };
+            #[cfg(windows)]
+            let l = unsafe { <std::net::TcpListener as std::os::windows::io::FromRawSocket>::from_raw_socket(fd as u64) };
+            l.set_nonblocking(true).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Some(l)
+        }
+    };
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e: std::net::AddrParseError| PyValueError::new_err(e.to_string()))?;
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    rt.enable_all();
+    // Give every runtime thread a permanent Python thread state. Without this,
+    // each request would create and destroy a thread state (PyGILState_Ensure /
+    // Release), which dominated the cost per request in the first measurements.
+    rt.on_thread_start(|| unsafe {
+        pyo3::ffi::PyGILState_Ensure();
+        pyo3::ffi::PyEval_SaveThread();
+    });
+    if threads > 0 {
+        rt.worker_threads(threads);
+    }
+    let rt = rt.build().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    // Release the GIL while serving; wake up periodically so Ctrl+C reaches Python.
+    // The runtime is also shut down here, without the GIL: its threads may be waiting to run
+    // Python, and dropping it while holding the GIL would wait for them forever.
+    py.detach(move || {
+        let result = rt.block_on(async move {
+            let server = tokio::spawn(serve_loop(app, addr, inherited));
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if server.is_finished() {
+                    return match server.await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(PyRuntimeError::new_err(e.to_string())),
+                        Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
+                    };
+                }
+                if let Err(e) = Python::attach(|py| py.check_signals()) {
+                    server.abort();
+                    return Err(e);
+                }
+            }
+        });
+        rt.shutdown_timeout(Duration::from_secs(5));
+        result
+    })
+}
+
+#[pymodule(gil_used = false)]
+fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(serve, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_configure, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(pg::pg_pool, m)?)?;
+    m.add_function(wrap_pyfunction!(pg::pg_query, m)?)?;
+    m.add_class::<pg::PgPool>()?;
+    m.add_class::<PyRequest>()?;
+    Ok(())
+}

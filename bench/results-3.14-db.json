@@ -1,0 +1,56 @@
+{
+  "python": "3.14.6 GIL",
+  "cores": 2,
+  "conns": 64,
+  "duration": 10,
+  "results": [
+    {
+      "rps": 7503.386307636274,
+      "p50_ms": 8.490203,
+      "p99_ms": 10.405114,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 6195.0249878454015,
+      "p50_ms": 10.298134000000001,
+      "p99_ms": 12.354522999999999,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "db-20-rows"
+    },
+    {
+      "rps": 8374.790577255088,
+      "p50_ms": 7.553132,
+      "p99_ms": 12.94514,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 7060.578362230702,
+      "p50_ms": 8.750354,
+      "p99_ms": 16.279807,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "db-20-rows"
+    },
+    {
+      "rps": 7476.779637352264,
+      "p50_ms": 4.372474,
+      "p99_ms": 78.803014,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 6823.086564744614,
+      "p50_ms": 4.697724,
+      "p99_ms": 59.443987,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-20-rows"
+    }
+  ]
+}

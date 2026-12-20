@@ -1,0 +1,104 @@
+{
+  "python": "3.14.6 GIL",
+  "cores": 2,
+  "conns": 64,
+  "duration": 10,
+  "results": [
+    {
+      "rps": 27219.675018338792,
+      "p50_ms": 2.329949,
+      "p99_ms": 2.816696,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 26462.77116281009,
+      "p50_ms": 2.3859150000000002,
+      "p99_ms": 3.127109,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "json"
+    },
+    {
+      "rps": 21064.466720465014,
+      "p50_ms": 2.990664,
+      "p99_ms": 4.099134,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 19372.307830474772,
+      "p50_ms": 3.2448669999999997,
+      "p99_ms": 4.402972,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 32768.29000021709,
+      "p50_ms": 1.652701,
+      "p99_ms": 4.1071550000000006,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 31774.59742258345,
+      "p50_ms": 1.924451,
+      "p99_ms": 4.776183,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "json"
+    },
+    {
+      "rps": 23188.558380833303,
+      "p50_ms": 2.428135,
+      "p99_ms": 5.346644,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 16650.70597544788,
+      "p50_ms": 3.651865,
+      "p99_ms": 6.001548,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 212658.02632009183,
+      "p50_ms": 0.290738,
+      "p99_ms": 0.554303,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 181092.47025814815,
+      "p50_ms": 0.34738,
+      "p99_ms": 0.615021,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "json"
+    },
+    {
+      "rps": 104208.84649410033,
+      "p50_ms": 0.61545,
+      "p99_ms": 1.008354,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 55771.179002418234,
+      "p50_ms": 1.160499,
+      "p99_ms": 1.836705,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "body-validation"
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "python": "3.14.6 free-threaded",
+  "cores": 2,
+  "conns": 64,
+  "duration": 10,
+  "results": [
+    {
+      "rps": 24322.20019987311,
+      "p50_ms": 2.610525,
+      "p99_ms": 3.0158490000000002,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 23361.125062505344,
+      "p50_ms": 2.7049890000000003,
+      "p99_ms": 3.489692,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "json"
+    },
+    {
+      "rps": 19302.16542820264,
+      "p50_ms": 3.2600789999999997,
+      "p99_ms": 3.8825600000000002,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 18230.515675989835,
+      "p50_ms": 3.47174,
+      "p99_ms": 4.1912709999999995,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 23041.37731561232,
+      "p50_ms": 2.552239,
+      "p99_ms": 5.883615,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 22336.20289444171,
+      "p50_ms": 2.595506,
+      "p99_ms": 6.307944,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "json"
+    },
+    {
+      "rps": 16209.581939988206,
+      "p50_ms": 3.9079680000000003,
+      "p99_ms": 7.840145,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 14102.266562210416,
+      "p50_ms": 4.4737409999999995,
+      "p99_ms": 7.033793,
+      "ok_ratio": 1.0,
+      "server": "fastapi-granian",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 238757.5644445212,
+      "p50_ms": 0.257654,
+      "p99_ms": 0.524272,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 241130.0272242585,
+      "p50_ms": 0.25513,
+      "p99_ms": 0.516295,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "json"
+    },
+    {
+      "rps": 204274.0460697838,
+      "p50_ms": 0.306415,
+      "p99_ms": 0.5572450000000001,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 89007.91846298054,
+      "p50_ms": 0.717863,
+      "p99_ms": 1.233742,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "body-validation"
+    }
+  ]
+}

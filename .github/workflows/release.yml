@@ -1,0 +1,115 @@
+# Build veloapi wheels for every platform, test them, and publish to PyPI on version tags.
+#
+# Based on `maturin generate-ci github` (maturin 1.16), changed to:
+#   - build for CPython 3.14 and 3.14t (free-threaded). No abi3: it does not support free-threaded builds.
+#   - platforms: Linux x86_64 + aarch64 (manylinux), Windows x64, macOS x86_64 + arm64, plus an sdist.
+#   - run tests/test_app.py against the installed wheel (not the source tree) on every platform
+#     and both Pythons; the database test is skipped (VELO_SKIP_DB=1).
+#   - publish with PyPI trusted publishing (no API token) when a tag like v0.1.0 is pushed.
+#
+# One-time setup on pypi.org: add a "trusted publisher" for this GitHub repository with
+# workflow `release.yml` and environment `pypi` (works before the project exists on PyPI).
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheels ${{ matrix.os }} ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-24.04, target: x86_64 }
+          - { os: linux, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { os: windows, runner: windows-latest, target: x64 }
+          - { os: macos, runner: macos-15-intel, target: x86_64 }
+          - { os: macos, runner: macos-latest, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        if: matrix.os != 'linux'  # on Linux the manylinux container brings its own Pythons
+        with:
+          python-version: |
+            3.14
+            3.14t
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --interpreter 3.14 3.14t
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: ${{ matrix.os == 'linux' && 'auto' || '' }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist
+
+      # Test what users get: install the built wheel into a clean venv, then run the tests.
+      - uses: astral-sh/setup-uv@v7
+      - name: Test the wheel (3.14 and 3.14t)
+        shell: bash
+        env:
+          VELO_SKIP_DB: "1"
+          PYTHONUTF8: "1"
+        run: |
+          set -e
+          for py in 3.14 3.14t; do
+            echo "::group::tests on Python $py"
+            rm -rf .venv-test
+            uv venv -p "$py" .venv-test
+            if [ -f .venv-test/Scripts/python.exe ]; then PY=.venv-test/Scripts/python.exe; else PY=.venv-test/bin/python; fi
+            uv pip install -p "$PY" --no-index --find-links dist veloapi
+            uv pip install -p "$PY" pydantic asyncpg
+            # run from another folder so `import veloapi` cannot pick up the source tree
+            (cd tests && "../$PY" test_app.py)
+            "$PY" -m veloapi --version
+            echo "::endgroup::"
+          done
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-sdist
+          path: dist
+
+  publish:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/veloapi/
+    permissions:
+      id-token: write      # trusted publishing
+      attestations: write  # build provenance
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

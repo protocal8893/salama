@@ -1,0 +1,52 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "veloapi"
+version = "0.0.1"
+description = "FastAPI-style Python web APIs with a Rust core (hyper + tokio): routing, validation and JSON in Rust"
+readme = "README.md"
+license = "MIT"  # TODO: confirm the license before the first public release
+license-files = ["LICENSE"]
+authors = [{ name = "TODO" }]
+requires-python = ">=3.14"
+dependencies = []
+keywords = ["web", "api", "framework", "fastapi", "rust", "free-threading", "http"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: Pydantic :: 2",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+pydantic = ["pydantic>=2"]
+
+[project.urls]
+Homepage = "TODO"
+Documentation = "TODO"
+Repository = "TODO"
+Issues = "TODO"
+
+[project.scripts]
+veloapi = "veloapi.cli:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "veloapi.velo_core"
+features = ["pyo3/extension-module"]
+exclude = [
+    { path = "python/veloapi/*.pdb", format = "sdist" },
+    { path = "bench/results-*.json", format = "sdist" },
+]

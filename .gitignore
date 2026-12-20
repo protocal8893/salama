@@ -1,0 +1,23 @@
+target/
+.venv*/
+__pycache__/
+*.so
+*.pyd
+*.pdb
+dist/
+examples/anime/seed/anime.json
+examples/anime/seed/generated.json
+examples/anime/seed/.cache/
+examples/anime/*.db
+examples/anime/*.db-wal
+examples/anime/*.db-shm
+examples/anime/screenshots/
+examples/anime/.pg/
+*.in-use-old
+*.pyc
+examples/anime/loadtest/*.tmp
+# semantic example: model weights and computed embeddings (internal data)
+examples/semantic/models/
+examples/semantic/*.npy
+examples/semantic/*.npz
+.env

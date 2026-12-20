@@ -1,0 +1,104 @@
+{
+  "python": "3.14.6 GIL",
+  "cores": 2,
+  "conns": 64,
+  "duration": 8,
+  "results": [
+    {
+      "rps": 24292.840210082173,
+      "p50_ms": 2.594962,
+      "p99_ms": 3.7535469999999997,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 23856.13073781651,
+      "p50_ms": 2.627625,
+      "p99_ms": 4.648513,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "json"
+    },
+    {
+      "rps": 19593.449671172963,
+      "p50_ms": 3.247952,
+      "p99_ms": 4.236431,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 18506.1756796131,
+      "p50_ms": 3.4211419999999997,
+      "p99_ms": 4.9407239999999994,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 189108.5841561974,
+      "p50_ms": 0.32672799999999996,
+      "p99_ms": 0.636919,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 229385.97522696634,
+      "p50_ms": 0.27181900000000003,
+      "p99_ms": 0.503454,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "json"
+    },
+    {
+      "rps": 102416.35759646566,
+      "p50_ms": 0.624741,
+      "p99_ms": 1.044576,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 44435.89824721364,
+      "p50_ms": 1.433835,
+      "p99_ms": 2.350606,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "body-validation"
+    },
+    {
+      "rps": 207986.9730028981,
+      "p50_ms": 0.146183,
+      "p99_ms": 4.246451,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "plaintext"
+    },
+    {
+      "rps": 251014.15105818436,
+      "p50_ms": 0.12383500000000001,
+      "p99_ms": 4.205609,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "json"
+    },
+    {
+      "rps": 240892.3058961747,
+      "p50_ms": 0.12208400000000001,
+      "p99_ms": 4.143232,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "path+query"
+    },
+    {
+      "rps": 93293.4506977888,
+      "p50_ms": 0.9990159999999999,
+      "p99_ms": 1.320641,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "body-validation"
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "python": "3.14.6 GIL",
+  "cores": 2,
+  "conns": 64,
+  "duration": 10,
+  "results": [
+    {
+      "rps": 1865.1455248889781,
+      "p50_ms": 31.9495,
+      "p99_ms": 103.8893,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 1657.637076744682,
+      "p50_ms": 34.4371,
+      "p99_ms": 93.4982,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "db-20-rows"
+    },
+    {
+      "rps": 1619.584158590192,
+      "p50_ms": 24.398300000000003,
+      "p99_ms": 301.88710000000003,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 1551.9929277749739,
+      "p50_ms": 22.2995,
+      "p99_ms": 376.2069,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-20-rows"
+    },
+    {
+      "rps": 4282.264306322508,
+      "p50_ms": 13.4608,
+      "p99_ms": 34.1003,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 3449.072228617212,
+      "p50_ms": 15.252099999999999,
+      "p99_ms": 66.2571,
+      "ok_ratio": 1.0,
+      "server": "velo-workers",
+      "scenario": "db-20-rows"
+    }
+  ]
+}

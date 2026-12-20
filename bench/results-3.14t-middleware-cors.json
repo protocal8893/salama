@@ -1,0 +1,40 @@
+{
+  "python": "3.14.6 free-threaded",
+  "cores": 2,
+  "conns": 64,
+  "duration": 6,
+  "results": [
+    {
+      "rps": 19858.85487977328,
+      "p50_ms": 3.16681,
+      "p99_ms": 5.142269,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "json"
+    },
+    {
+      "rps": 3962.156649410154,
+      "p50_ms": 15.978924,
+      "p99_ms": 37.963943,
+      "ok_ratio": 1.0,
+      "server": "fastapi-uvicorn",
+      "scenario": "db-single-row"
+    },
+    {
+      "rps": 222676.81788770482,
+      "p50_ms": 0.27634699999999995,
+      "p99_ms": 0.5800379999999999,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "json"
+    },
+    {
+      "rps": 14576.174280993933,
+      "p50_ms": 3.9318010000000005,
+      "p99_ms": 11.941051,
+      "ok_ratio": 1.0,
+      "server": "velo",
+      "scenario": "db-single-row"
+    }
+  ]
+}

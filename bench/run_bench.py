@@ -1,0 +1,191 @@
+"""Benchmark Velo against FastAPI with oha.
+
+Usage:
+    python bench/run_bench.py --python .venv/bin/python [--cores 2] [--duration 10] [--conns 64]
+
+Each server is pinned to the first N CPU cores (Linux, via taskset) and oha to the
+remaining cores, so the load generator does not steal CPU from the server.
+On other systems pinning is skipped; results are then noisier.
+
+Servers compared:
+  fastapi-uvicorn : FastAPI + uvicorn (uvloop, httptools), N worker processes
+  fastapi-granian : FastAPI + Granian (Rust server), N worker processes
+  velo            : Velo, 1 process, N Rust threads
+  velo-workers    : Velo, N processes x 1 Rust thread (for Python with the GIL)
+
+Set BENCH_MIDDLEWARE=cors|python to measure middleware cost (both frameworks).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import tempfile
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+SCENARIOS = [
+    ("plaintext", "GET", "/plaintext", None),
+    ("json", "GET", "/json", None),
+    ("path+query", "GET", "/users/42?verbose=true", None),
+    ("body-validation", "POST", "/items", '{"name":"pen","price":2.5,"quantity":4,"tags":["a","b","c"]}'),
+    # Postgres via asyncpg, `async def` handlers + Depends (needs the bench database, see README)
+    ("db-single-row", "GET", "/db/4242", None),
+    ("db-20-rows", "GET", "/db-top?limit=20", None),
+]
+
+
+def wait_port(port: int, timeout: float = 40.0) -> None:  # cold starts on Windows can exceed 15 s
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"server on port {port} did not start")
+
+
+def wait_http(port: int, timeout: float = 30.0) -> None:
+    import urllib.request
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1) as r:
+                if r.status == 200:
+                    return
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f"server on port {port} did not answer")
+
+
+def pin(cmd: list[str], cpus: str | None) -> list[str]:
+    if cpus and shutil.which("taskset"):
+        return ["taskset", "-c", cpus, *cmd]
+    return cmd
+
+
+def server_cmd(name: str, py: str, port: int, workers: int, py_ver: str = "") -> tuple[list[str], dict]:
+    env = dict(os.environ, PYTHONPATH=str(HERE))
+    if name == "fastapi-uvicorn":
+        return [py, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--workers", str(workers),
+                "--log-level", "warning", "--no-access-log", "--http", "httptools",
+                "--loop", "asyncio" if platform.system() == "Windows" else "uvloop"], env
+    if name == "fastapi-granian":
+        return [py, "-m", "granian", "--interface", "asgi", "--port", str(port), "--workers", str(workers),
+                "--log-level", "warning", "--no-ws", "app_fastapi:app"], env
+    if name == "velo-workers":
+        env["VELO_WORKERS"] = str(workers)
+        env["VELO_THREADS"] = "1"
+        return [py, str(HERE / "app_velo.py"), str(port)], env
+    if name == "velo":
+        env["VELO_THREADS"] = str(workers)
+        if "free-threaded" in py_ver:
+            env.setdefault("VELO_LOOPS", str(workers))
+        return [py, str(HERE / "app_velo.py"), str(port)], env
+    raise ValueError(name)
+
+
+def run_oha(method: str, url: str, body: str | None, duration: int, conns: int, cpus: str | None) -> dict:
+    cmd = ["oha", "--no-tui", "--output-format", "json", "-z", f"{duration}s", "-c", str(conns), "-m", method]
+    if body:
+        cmd += ["-d", body, "-T", "application/json"]
+    out = subprocess.run(pin(cmd + [url], cpus), capture_output=True, text=True, check=True).stdout
+    data = json.loads(out)
+    codes = data.get("statusCodeDistribution", {})
+    ok = sum(v for k, v in codes.items() if k.startswith("2"))
+    total = sum(codes.values()) or 1
+    return {
+        "rps": data["summary"]["requestsPerSec"],
+        "p50_ms": data["latencyPercentiles"]["p50"] * 1000,
+        "p99_ms": data["latencyPercentiles"]["p99"] * 1000,
+        "ok_ratio": ok / total,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--cores", type=int, default=2, help="CPU cores (and workers/threads) for the server")
+    ap.add_argument("--duration", type=int, default=10)
+    ap.add_argument("--conns", type=int, default=64)
+    ap.add_argument("--servers", default="fastapi-uvicorn,fastapi-granian,velo")
+    ap.add_argument("--scenarios", default="", help="comma-separated subset of scenario names")
+    ap.add_argument("--client-cpus", default=None, help="override CPU list for oha, e.g. '2'")
+    ap.add_argument("--out", default=str(HERE / "results.json"))
+    args = ap.parse_args()
+    args.python = str(Path(args.python).absolute())
+
+    ncpu = os.cpu_count() or 1
+    linux = platform.system() == "Linux"
+    server_cpus = f"0-{args.cores - 1}" if linux and args.cores < ncpu else None
+    client_cpus = args.client_cpus or (f"{args.cores}-{ncpu - 1}" if server_cpus else None)
+    scenarios = [sc for sc in SCENARIOS if not args.scenarios or sc[0] in args.scenarios.split(",")]
+    py_ver = subprocess.run([args.python, "-c", "import sys;print(sys.version.split()[0], 'free-threaded' if not getattr(sys, '_is_gil_enabled', lambda: True)() else 'GIL')"],
+                            capture_output=True, text=True).stdout.strip()
+    print(f"middleware={os.environ.get('BENCH_MIDDLEWARE', 'none')} python={py_ver} cores={args.cores} client_cpus={client_cpus} conns={args.conns} duration={args.duration}s pinned={bool(server_cpus)}")
+
+    results = []
+    for i, name in enumerate(args.servers.split(",")):
+        port = 8100 + i
+        cmd, env = server_cmd(name, args.python, port, args.cores, py_ver)
+        # server output goes to a file: an unread pipe can fill up and block the server
+        log = tempfile.TemporaryFile()
+        proc = subprocess.Popen(pin(cmd, server_cpus), env=env, cwd=HERE, start_new_session=linux,
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            try:
+                wait_port(port)
+                wait_http(port)  # velo-workers: the master listens before its workers can answer
+            except RuntimeError:
+                log.seek(0)
+                print(f"--- {name} output ---\n{log.read().decode(errors='replace')[-3000:]}", file=sys.stderr)
+                raise
+            time.sleep(1.0)
+            for scen, method, path, body in scenarios:
+                url = f"http://127.0.0.1:{port}{path}"
+                run_oha(method, url, body, 2, args.conns, client_cpus)  # warm-up
+                r = run_oha(method, url, body, args.duration, args.conns, client_cpus)
+                r.update(server=name, scenario=scen)
+                results.append(r)
+                print(f"  {name:16} {scen:16} {r['rps']:>10,.0f} req/s  p50 {r['p50_ms']:6.2f} ms  "
+                      f"p99 {r['p99_ms']:6.2f} ms  ok {r['ok_ratio']:.0%}")
+        finally:
+            if platform.system() == "Windows":
+                # terminate() is TerminateProcess there: it skips the master's cleanup and
+                # leaves uvicorn/granian workers running on the port. Kill the whole tree.
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            else:
+                proc.terminate()  # velo-workers master also stops its workers on SIGTERM
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    Path(args.out).write_text(json.dumps({"python": py_ver, "cores": args.cores, "conns": args.conns,
+                                          "duration": args.duration, "results": results}, indent=2))
+
+    # Summary table relative to FastAPI + uvicorn
+    print("\n| scenario | " + " | ".join(args.servers.split(",")) + " |")
+    print("|---|" + "---|" * len(args.servers.split(",")))
+    for scen, *_ in scenarios:
+        row = {r["server"]: r["rps"] for r in results if r["scenario"] == scen}
+        base = row.get("fastapi-uvicorn")
+        cells = []
+        for s in args.servers.split(","):
+            v = row.get(s)
+            cells.append(f"{v:,.0f}" + (f" ({v / base:.1f}x)" if base else "") if v else "-")
+        print(f"| {scen} | " + " | ".join(cells) + " |")
+
+
+if __name__ == "__main__":
+    main()

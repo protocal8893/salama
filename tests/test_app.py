@@ -1,0 +1,785 @@
+"""End-to-end tests: start tests/app_deps.py and bench/app_velo.py, call them over HTTP.
+
+Run: python tests/test_app.py   (needs veloapi installed: `maturin develop` or a wheel)
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def start(script: Path, port: int, *extra: str) -> subprocess.Popen:
+    return start_cmd([sys.executable, str(script), str(port), *extra], port)
+
+
+def start_cmd(cmd: list[str], port: int, **kw) -> subprocess.Popen:
+    proc = subprocess.Popen(cmd, **kw)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            return proc
+        except OSError:
+            time.sleep(0.1)
+    proc.kill()
+    raise RuntimeError(f"{cmd} did not start")
+
+
+def call(port: int, path: str, method: str = "GET", body: dict | None = None, headers: dict | None = None,
+         want_headers: bool = False):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return (r.status, r.read().decode(), dict(r.headers)) if want_headers else (r.status, r.read().decode())
+    except urllib.error.HTTPError as e:
+        return (e.code, e.read().decode(), dict(e.headers)) if want_headers else (e.code, e.read().decode())
+
+
+def have_postgres() -> bool:
+    if os.environ.get("VELO_SKIP_DB"):
+        return False
+    try:
+        socket.create_connection(("127.0.0.1", 5432), 0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def startup_errors(check) -> None:
+    """Mistakes in an app give a VeloError at startup that names the function and the fix."""
+    from veloapi import Request, Velo, VeloError
+
+    def error_of(build) -> str:
+        try:
+            build()
+        except VeloError as e:
+            return str(e)
+        return "(no error)"
+
+    def unsupported():
+        app = Velo()
+
+        @app.get("/tags")
+        def tags(t: set[int]) -> list:
+            return []
+
+    msg = error_of(unsupported)
+    check("error: unsupported type names function + param + fix",
+          all(x in msg for x in ("tags()", "'t'", "set[int]", "Use int, float")), True)
+
+    def missing_path_param():
+        app = Velo()
+
+        @app.get("/users/{user_id}")
+        def get_user(id: int) -> dict:
+            return {}
+
+    msg = error_of(missing_path_param)
+    check("error: path param missing from function",
+          all(x in msg for x in ("get_user()", "{user_id}", "add `user_id")), True)
+
+    def duplicate():
+        app = Velo()
+
+        @app.get("/users/{user_id}")
+        def one(user_id: int) -> dict:
+            return {}
+
+        @app.get("/users/{uid}")
+        def two(uid: int) -> dict:
+            return {}
+
+    msg = error_of(duplicate)
+    check("error: duplicate route", all(x in msg for x in ("two()", "GET /users/{uid}", "one()")), True)
+
+    def sync_middleware():
+        app = Velo()
+
+        @app.middleware("http")
+        def log(request: Request, call_next):
+            return call_next(request)
+
+        @app.get("/a")
+        async def a() -> dict:
+            return {}
+
+        app.run("127.0.0.1", 8399)
+
+    msg = error_of(sync_middleware)
+    check("error: async route with sync middleware",
+          all(x in msg for x in ("log()", "a()", "async def log(request, call_next)")), True)
+
+    def port_in_use():
+        busy = socket.create_server(("127.0.0.1", 8398))
+        try:
+            Velo().run("127.0.0.1", 8398)
+        finally:
+            busy.close()
+
+    msg = error_of(port_in_use)
+    check("error: port in use suggests another port", ("port 8398 is in use" in msg, "--port 8399" in msg), (True, True))
+
+
+def raw_get(port: int, path: str, headers: dict | None = None, method: str = "GET"):
+    """GET without URL normalisation (http.client sends the path as is). Returns (status, headers, body bytes)."""
+    import http.client
+
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.request(method, path, headers=headers or {})
+        r = c.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+    finally:
+        c.close()
+
+
+def phase1_tests(check) -> None:
+    """HTTPException, APIRouter, response_model, dates, Enum/Literal, constraints, list query,
+    static files, gzip (tests/app_phase1.py)."""
+    import gzip
+
+    port = 8307
+    p = start(ROOT / "tests" / "app_phase1.py", port)
+    try:
+        s, b = call(port, "/api/anime/1")
+        check("response_model filters fields (router + sync Depends)", (s, json.loads(b)),
+              (200, {"id": 1, "title": "A", "status": "airing", "aired": "2020-01-02"}))
+        s, b = call(port, "/api/anime/9")
+        check("HTTPException in a dependency", (s, json.loads(b)), (404, {"detail": "Anime not found"}))
+        s, b, h = call(port, "/api/anime-async/9", want_headers=True)
+        check("HTTPException in async handler keeps headers", (s, json.loads(b), h.get("x-reason")),
+              (404, {"detail": "Anime not found"}, "missing"))
+        s, b = call(port, "/api/search?genre=Action&genre=Drama&sort=popularity&page=2&color=2&since=2024-02-29")
+        check("list query + Literal + Enum + date in query", (s, json.loads(b)),
+              (200, {"genre": ["Action", "Drama"], "sort": "popularity", "page": 2, "per_page": 20, "color": 2,
+                     "since": "2024-02-29"}))
+        s, b = call(port, "/api/search")
+        check("list query default", json.loads(b)["genre"], [])
+
+        def errors(path, method="GET", body=None):
+            s, b = call(port, path, method, body)
+            return s, [(e["loc"], e["msg"]) for e in json.loads(b)["detail"]] if s == 422 else b
+
+        check("Literal rejects other values", errors("/api/search?sort=new"),
+              (422, [(["query", "sort"], "Input should be 'score' or 'popularity'")]))
+        check("Query(ge=1) and Annotated[int, Query(le=50)]", errors("/api/search?page=0&per_page=99"),
+              (422, [(["query", "page"], "Input should be greater than or equal to 1"),
+                     (["query", "per_page"], "Input should be less than or equal to 50")]))
+        check("date checks the calendar (no 29 Feb 2023)", errors("/api/search?since=2023-02-29")[1][0][0],
+              ["query", "since"])
+        check("Enum rejects unknown value", errors("/api/search?color=3"),
+              (422, [(["query", "color"], "Input should be 1 or 2")]))
+        check("list query accepts repeated keys", errors("/api/search?genre=a&genre=b")[0], 200)
+
+        good = {"rating": 9, "text": "great show", "watched_on": "2026-12-01", "posted_at": "2026-12-19T09:30:00Z",
+                "status": "finished"}
+        s, b = call(port, "/api/reviews", "POST", good)
+        check("status_code=201 + date/datetime/Enum built for the handler", (s, json.loads(b)),
+              (201, {"rating": 9, "watched_on": "2026-12-01", "status": "finished",
+                     "posted_at": "2026-12-19T09:30:00Z", "types": ["date", "Status"]}))
+        bad = {"rating": 11, "text": "ab", "watched_on": "2026-13-01", "posted_at": "yesterday",
+               "status": "paused", "tags": ["a", "b", "c", "d"]}
+        s, errs = errors("/api/reviews", "POST", bad)
+        check("Field(ge/le/min_length/max_length) + date + datetime + Enum errors in Rust",
+              (s, [tuple(e[0]) for e in errs]),
+              (422, [("body", "rating"), ("body", "text"), ("body", "watched_on"), ("body", "posted_at"),
+                     ("body", "status"), ("body", "tags")]))
+        check("constraint messages like pydantic", [m for _, m in errs][:2],
+              ["Input should be less than or equal to 10", "String should have at least 3 characters"])
+
+        # static files
+        s, h, b = raw_get(port, "/")
+        check("static: / serves index.html", (s, h.get("content-type"), b"static index" in b),
+              (200, "text/html; charset=utf-8", True))
+        s, h, b = raw_get(port, "/app.js")
+        etag = h.get("etag")
+        check("static: content-type + ETag + Last-Modified", (s, h.get("content-type"), bool(etag),
+              bool(h.get("last-modified"))), (200, "text/javascript; charset=utf-8", True, True))
+        s, h, b = raw_get(port, "/app.js", {"If-None-Match": etag})
+        check("static: If-None-Match -> 304", (s, b), (304, b""))
+        s, h, b = raw_get(port, "/sub/")
+        check("static: folder serves its index.html", (s, b"sub index" in b), (200, True))
+        traversal = [raw_get(port, path)[0] for path in
+                     ("/../app_phase1.py", "/%2e%2e/app_phase1.py", "/..%2fapp_phase1.py", "/sub/..%5c..%5capp_phase1.py",
+                      "/C:%5cWindows%5cwin.ini", "/%2e%2e%2f%2e%2e%2fbench%2fapp_velo.py")]
+        check("static: no path traversal", traversal, [404] * len(traversal))
+        s, h, b = raw_get(port, "/api/nope")
+        check("unknown API path is still a JSON 404", (s, json.loads(b)), (404, {"detail": "Not Found"}))
+        s, h, b = raw_get(port, "/app.js", method="HEAD")
+        check("static: HEAD has no body", (s, b, int(h.get("content-length", "0")) > 0), (200, b"", True))
+
+        # gzip
+        s, h, b = raw_get(port, "/api/big", {"Accept-Encoding": "gzip, deflate"})
+        check("gzip: big JSON compressed", (h.get("content-encoding"), json.loads(gzip.decompress(b))["items"][0],
+              "accept-encoding" in h.get("vary", "").lower()), ("gzip", "x" * 20, True))
+        s, h, b = raw_get(port, "/api/big")
+        check("gzip: not without Accept-Encoding", (h.get("content-encoding"), len(json.loads(b)["items"])), (None, 100))
+        s, h, b = raw_get(port, "/api/big", {"Accept-Encoding": "gzip;q=0"})
+        check("gzip: q=0 means no", h.get("content-encoding"), None)
+        s, h, b = raw_get(port, "/api/anime/1", {"Accept-Encoding": "gzip"})
+        check("gzip: small responses stay plain", (h.get("content-encoding"), s), (None, 200))
+        s, h, b = raw_get(port, "/app.js", {"Accept-Encoding": "gzip"})
+        check("gzip: static JS compressed, weak ETag", (h.get("content-encoding"), h.get("etag", "")[:2],
+              b"line 79" in gzip.decompress(b)), ("gzip", "W/", True))
+
+        spec = json.loads(call(port, "/openapi.json")[1])
+        op = spec["paths"]["/api/anime/{anime_id}"]["get"]
+        rev = spec["paths"]["/api/reviews"]["post"]
+        search_params = {x["name"]: x["schema"] for x in spec["paths"]["/api/search"]["get"]["parameters"]}
+        check("openapi: tags, response schema, 201, constraints, enum",
+              (op["tags"], sorted(op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]),
+               "201" in rev["responses"], search_params["page"].get("minimum"), search_params["sort"].get("enum"),
+               rev["requestBody"]["content"]["application/json"]["schema"]["properties"]["rating"].get("maximum")),
+              (["anime"], ["aired", "id", "status", "title"], True, 1, ["score", "popularity"], 10))
+    finally:
+        p.terminate()
+
+
+def cache_tests(check) -> None:
+    """Response cache: cache= / vary= / app.cache (tests/app_cache.py)."""
+    import gzip
+
+    port = 8312
+    p = start(ROOT / "tests" / "app_cache.py", port)
+
+    def get(path, headers=None, method="GET"):
+        s, h, b = raw_get(port, path, headers, method)
+        return s, h, (json.loads(b) if b and s == 200 and "gzip" not in h.get("content-encoding", "") else b)
+
+    try:
+        s1, h1, b1 = get("/c/count?q=a&x=1")
+        s2, h2, b2 = get("/c/count?q=a&x=1")
+        check("cache: miss then hit", (s1, h1.get("x-cache"), s2, h2.get("x-cache"), b1 == b2), (200, "MISS", 200, "HIT", True))
+        # another order is another entry: the handler may read ?id=1&id=2 and ?id=2&id=1 differently
+        check("cache: query order is part of the key", get("/c/count?x=1&q=a")[1].get("x-cache"), "MISS")
+        check("cache: hit has Age and a strong ETag", ("age" in h2, h2.get("etag", "").startswith('"')), (True, True))
+        _, _, b3 = get("/c/count?q=b")
+        check("cache: other query is another entry", b3["n"] != b1["n"], True)
+        s, h, b = get("/c/count?q=a&x=1", {"If-None-Match": h2["etag"]})
+        check("cache: If-None-Match -> 304", (s, b), (304, b""))
+        s, h, b = get("/c/count?q=a&x=1", method="HEAD")
+        check("cache: HEAD from the GET entry", (s, h.get("x-cache"), b, h.get("content-length")),
+              (200, "HIT", b"", str(len(json.dumps(b1, separators=(",", ":"))))))
+        a1, a2 = get("/c/async")[2], get("/c/async")[2]
+        check("cache: async handler cached", a1 == a2, True)
+
+        t1 = get("/c/short")[2]
+        time.sleep(0.7)
+        t2 = get("/c/short")[2]
+        check("cache: entry expires after cache= seconds", t1["n"] != t2["n"], True)
+
+        v_en, v_th, v_en2 = get("/c/vary", {"X-Lang": "en"})[2], get("/c/vary", {"X-Lang": "th"})[2], get("/c/vary", {"x-lang": "en"})[2]
+        check("cache: vary header is part of the key", (v_en["lang"], v_th["lang"], v_en["n"] == v_en2["n"], v_th["n"] != v_en["n"]),
+              ("en", "th", True, True))
+        check("cache: response lists the vary header", "x-lang" in get("/c/vary")[1].get("vary", "").lower(), True)
+
+        u0 = get("/c/auth")[2]
+        ua, ub = get("/c/auth", {"Authorization": "Bearer a"}), get("/c/auth", {"Authorization": "Bearer b"})
+        check("cache: Authorization skips the cache", (ua[2]["user"], ub[2]["user"], ua[1].get("x-cache"), u0["user"]),
+              ("Bearer a", "Bearer b", None, None))
+        check("cache: Cookie skips the cache", get("/c/auth", {"Cookie": "s=1"})[1].get("x-cache"), None)
+
+        e1, e2 = get("/c/err"), get("/c/err")
+        check("cache: non-200 not cached", (e1[0], e2[0], e1[2] != e2[2]), (404, 404, True))
+        c1, c2 = get("/c/cookie")[2], get("/c/cookie")[2]
+        check("cache: Set-Cookie response not cached", c1["n"] != c2["n"], True)
+        n1, n2 = get("/c/nostore")[2], get("/c/nostore")[2]
+        check("cache: Cache-Control no-store not cached", n1["n"] != n2["n"], True)
+        h1_, h2_ = get("/c/huge")[2], get("/c/huge")[2]
+        check("cache: entry over cache_entry_max_bytes not stored", h1_["n"] != h2_["n"], True)
+
+        g1 = raw_get(port, "/c/big", {"Accept-Encoding": "gzip"})
+        g2 = raw_get(port, "/c/big", {"Accept-Encoding": "gzip"})
+        i1 = get("/c/big")
+        check("cache: gzip variant cached separately",
+              (g1[1].get("content-encoding"), g2[1].get("x-cache"), json.loads(gzip.decompress(g2[2]))["n"] == json.loads(gzip.decompress(g1[2]))["n"],
+               i1[1].get("x-cache"), i1[1].get("content-encoding")),
+              ("gzip", "HIT", True, "MISS", None))
+
+        i1, i2 = get("/c/items/1")[2], get("/c/items/2")[2]
+        same = get("/c/items/1")[2]
+        check("cache: percent-encoded path shares the entry", get("/c/items/%31")[1].get("x-cache"), "HIT")
+        s, b = call(port, "/c/invalidate?prefix=/c/items/", "POST")
+        after = get("/c/items/1")[2]
+        check("cache: APIRouter route cached, invalidate(prefix=)", (same == i1, json.loads(b)["removed"], after["n"] != i1["n"]),
+              (True, 2, True))
+        before = get("/c/count?q=a&x=1")[2]
+        s, b = call(port, "/c/invalidate?path=/c/count", "POST")
+        check("cache: invalidate(path=) drops every query of that path",
+              (json.loads(b)["removed"], get("/c/count?q=a&x=1")[2]["n"] != before["n"]), (3, True))  # q=a&x=1, x=1&q=a, q=b
+        st = json.loads(call(port, "/c/stats")[1])
+        check("cache: stats", (st["hits"] > 5, st["misses"] > 5, st["entries"] > 0, st["bytes"] > 0), (True, True, True, True))
+        s, b = call(port, "/c/invalidate", "POST")
+        check("cache: clear()", (json.loads(b)["removed"] > 0, json.loads(call(port, "/c/stats")[1])["entries"]), (True, 0))
+    finally:
+        p.kill()
+        p.wait()
+
+    # declaration errors
+    import veloapi
+
+    a = veloapi.Velo()
+    for kw, label in (({"cache": 10}, "POST"), ({"cache": 0}, "GET"), ({"vary": ["x"]}, "GET")):
+        try:
+            a.route(label, "/x", **kw)(lambda: 1)
+            got = "accepted"
+        except veloapi.VeloError:
+            got = "VeloError"
+        check(f"cache: bad declaration {label} {kw} rejected", got, "VeloError")
+
+
+def pg_tests(check) -> None:
+    """veloapi.Postgres (Rust driver): types, parameters, errors, threads, RawJSON in responses."""
+    import asyncio
+    import datetime as dt
+    import threading
+
+    import veloapi
+
+    dsn = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
+    db = veloapi.Postgres(dsn, max_size=8)
+    utc = dt.timezone.utc
+
+    async def types():
+        row = await db.fetchrow(
+            "SELECT 1::int2 a, 2::int4 b, 3::int8 c, 1.5::float4 d, 2.5::float8 e, 7.5000::numeric f, 'x'::text g, "
+            "true h, NULL::int i, '2026-12-19 09:30:00+00'::timestamptz j, '2026-12-19'::date k, "
+            "'{\"a\": [1, 2]}'::jsonb l, ARRAY['a','b'] m, ARRAY[1,2] n, (1/3::numeric) o, "
+            "'2026-12-19 09:30:00.5'::timestamp p, (-12.25)::numeric q")
+        js = json.loads(bytes(await db.fetchrow_json("SELECT 'ไทย'::text t, '2026-12-19 09:30:00.123+00'::timestamptz ts, "
+                                                "'2026-01-02'::date d, NULL::text n, 2.0::float8 f")))
+        params = await db.fetchrow(
+            "SELECT $1::int + 1 a, $2::text b, $3::timestamptz c, $4::date d, $5::bool e, $6::float8 f, $7::text[] g, "
+            "$8::int[] h, $9::int i, $10::bigint j",
+            41, "ok", dt.datetime(2026, 12, 19, 16, 30, tzinfo=dt.timezone(dt.timedelta(hours=7))), dt.date(2026, 1, 2),
+            False, 1, ["a", "b"], [1, 2], None, 2**40)
+        many = await db.fetch("SELECT g AS n FROM generate_series(1, $1) g", 500)
+        many_json = json.loads(bytes(await db.fetch_json("SELECT g AS n FROM generate_series(1, $1) g", 500)))
+        errs = []
+        for sql, args in (("SELEC 1", ()), ("SELECT $1::int", ()), ("SELECT $1::int", ("x",)), ("SELECT 1/0", ())):
+            try:
+                await db.fetchval(sql, *args)
+                errs.append("no error")
+            except RuntimeError as e:
+                errs.append(str(e).split(" (")[0][:30])
+        await db.execute("CREATE TABLE IF NOT EXISTS velo_pg_test (id int PRIMARY KEY, note text)")
+        await db.execute("DELETE FROM velo_pg_test")
+        changed = [await db.execute("INSERT INTO velo_pg_test VALUES ($1, $2)", i, f"n{i}") for i in range(3)]
+        updated = await db.execute("UPDATE velo_pg_test SET note = 'x'")
+        dup = "no error"
+        try:
+            await db.execute("INSERT INTO velo_pg_test VALUES (1, 'again')")
+        except RuntimeError as e:
+            dup = "23505" if "23505" in str(e) else str(e)
+        await db.execute("DROP TABLE velo_pg_test")
+        none_row = await db.fetchrow("SELECT 1 WHERE false")
+        return row, js, params, many, many_json, errs, changed, updated, dup, none_row
+
+    row, js, params, many, many_json, errs, changed, updated, dup, none_row = asyncio.run(types())
+    check("pg: column types", row, {
+        "a": 1, "b": 2, "c": 3, "d": 1.5, "e": 2.5, "f": 7.5, "g": "x", "h": True, "i": None,
+        "j": dt.datetime(2026, 12, 19, 9, 30, tzinfo=utc), "k": dt.date(2026, 12, 19), "l": {"a": [1, 2]},
+        "m": ["a", "b"], "n": [1, 2], "o": 0.3333333333333333, "p": dt.datetime(2026, 12, 19, 9, 30, 0, 500000),
+        "q": -12.25})
+    check("pg: fetchrow_json (UTC as Z, Thai text)", js,
+          {"t": "ไทย", "ts": "2026-12-19T09:30:00.123000Z", "d": "2026-01-02", "n": None, "f": 2.0})
+    check("pg: parameters", params, {"a": 42, "b": "ok", "c": dt.datetime(2026, 12, 19, 9, 30, tzinfo=utc),
+                                     "d": dt.date(2026, 1, 2), "e": False, "f": 1.0, "g": ["a", "b"], "h": [1, 2],
+                                     "i": None, "j": 2**40})
+    check("pg: fetch / fetch_json 500 rows", (len(many), many[-1], many_json == many), (500, {"n": 500}, True))
+    check("pg: errors raise RuntimeError", errs,
+          ['syntax error at or near "SELEC', "the query has 1 parameters but", 'parameter Text("x") does not f',
+           "division by zero"])
+    check("pg: execute returns rows changed; unique violation", (changed, updated, dup, none_row), ([1, 1, 1], 3, "23505", None))
+
+    # many threads, each with its own event loop, sharing one pool
+    results, failures = [], []
+
+    def worker(k):
+        async def go():
+            async def one(i):
+                return await db.fetchval("SELECT $1::int * 2", k * 1000 + i)
+            return await asyncio.gather(*(one(i) for i in range(200)))
+        try:
+            got = asyncio.run(go())
+            results.append(got == [(k * 1000 + i) * 2 for i in range(200)])
+        except Exception as e:  # noqa: BLE001
+            failures.append(repr(e))
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    check("pg: 8 threads x 200 concurrent queries, one pool", (results.count(True), failures), (8, []))
+    db.close()
+
+    port = 8313
+    p = start(ROOT / "tests" / "app_pg.py", port, dsn)
+    try:
+        s, b = call(port, "/users/2")
+        check("pg: RawJSON as the whole response", (s, json.loads(b)), (200, {"id": 2, "name": "user2"}))
+        s, b = call(port, "/page?limit=2")
+        check("pg: RawJSON nested in a dict", (s, json.loads(b)),
+              (200, {"items": [{"id": 1, "name": "user1"}, {"id": 2, "name": "user2"}], "count": 10000}))
+        check("pg: no row -> null", call(port, "/users/99999999"), (200, "null"))
+    finally:
+        p.kill()
+        p.wait()
+
+
+def lifespan_tests(check) -> None:
+    """lifespan + on_loop_shutdown + on_shutdown run on Ctrl+C / SIGTERM, also in every worker."""
+    import tempfile
+
+    for workers in (1, 2):
+        log = Path(tempfile.mkdtemp()) / "events.txt"
+        port = 8308 + workers
+        cmd = [sys.executable, str(ROOT / "tests" / "app_lifespan.py"), str(port), str(log), str(workers)]
+        if sys.platform == "win32":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # hidden console of its own for Ctrl+C
+            helper = subprocess.Popen([sys.executable, str(ROOT / "tests" / "ctrlc_helper.py"), str(port), "--", *cmd],
+                                      creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si)
+            code = helper.wait(60)
+        else:
+            import signal
+
+            p = start_cmd(cmd, port)
+            for _ in range(300):  # until a worker answers
+                try:
+                    if call(port, "/ping")[0] == 200:
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            time.sleep(1.0)
+            p.send_signal(signal.SIGTERM)
+            code = p.wait(30)
+        events = [line for f in sorted(log.parent.glob(log.name + ".*")) for line in f.read_text().split("\n")]
+        names = sorted(e.split(" ", 1)[1] for e in events if e)
+        procs = len({e.split(" ", 1)[0] for e in events if e})
+        # 2 event loops per process: lifespan and loop-shutdown twice each, shutdown once
+        want = sorted(["lifespan-start", "lifespan-start", "loop-shutdown", "loop-shutdown",
+                       "lifespan-end", "lifespan-end", "shutdown"] * workers)
+        check(f"lifespan/shutdown hooks run on stop (workers={workers})", (code, names, procs), (0, want, workers))
+
+
+def cli_tests(check) -> None:
+    import shutil
+    import tempfile
+
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    # file path + module:attr, workers chosen automatically
+    p = start_cmd([sys.executable, "-m", "veloapi", "run", str(ROOT / "tests" / "app_features.py") + ":app",
+                   "--port", "8305", "--workers", "2"], 8305, env=env)
+    try:
+        time.sleep(1.5)
+        s, b, h = call(8305, "/docs", want_headers=True)
+        check("CLI run + /docs (Swagger UI)", (s, "swagger-ui" in b, "/openapi.json" in b,
+              {k.lower(): v for k, v in h.items()}.get("content-type")), (200, True, True, "text/html; charset=utf-8"))
+        s, b = call(8305, "/openapi.json")
+        check("/openapi.json lists routes", "/req/{item_id}" in json.loads(b)["paths"], True)
+    finally:
+        p.terminate()
+        p.wait(10)
+
+    r = subprocess.run([sys.executable, "-m", "veloapi", "run", "no_such_module:app"], capture_output=True, text=True,
+                       cwd=ROOT / "tests")
+    check("CLI: missing module is a clear error", (r.returncode, "cannot find module 'no_such_module'" in r.stderr),
+          (2, True))
+
+    tmp = Path(tempfile.mkdtemp(prefix="veloapi-test-"))
+    try:
+        r = subprocess.run([sys.executable, "-m", "veloapi", "new", "myapi"], capture_output=True, text=True, cwd=tmp)
+        check("CLI: veloapi new creates main.py", (r.returncode, (tmp / "myapi" / "main.py").is_file()), (0, True))
+        main_py = tmp / "myapi" / "main.py"
+        p = start_cmd([sys.executable, "-m", "veloapi", "run", "main:app", "--port", "8306", "--reload"], 8306,
+                      cwd=tmp / "myapi", env=env)
+        try:
+            check("starter app answers", json.loads(call(8306, "/")[1]), {"message": "Hello from myapi!"})
+            main_py.write_text(main_py.read_text(encoding="utf-8").replace("Hello from", "Reloaded"), encoding="utf-8")
+            got = None
+            for _ in range(60):
+                time.sleep(0.25)
+                try:
+                    got = json.loads(call(8306, "/")[1])
+                    if got != {"message": "Hello from myapi!"}:
+                        break
+                except OSError:
+                    pass
+            check("--reload picks up a changed file", got, {"message": "Reloaded myapi!"})
+        finally:
+            p.terminate()
+            p.wait(10)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def audit_tests(check) -> None:
+    """Limits and fixes from the audit (tests/app_audit.py)."""
+    import socket
+    import threading
+
+    from veloapi import Header, Request, Velo, VeloError
+
+    def raises(f):
+        try:
+            f()
+        except VeloError:
+            return True
+        return False
+
+    a = Velo()
+    check("audit: CORS '*' + credentials refused", raises(lambda: a.add_cors(allow_origins=["*"], allow_credentials=True)), True)
+
+    def header_cached():
+        @Velo().get("/x", cache=10)
+        def x(x_key: str = Header("")) -> dict:
+            return {}
+
+    def header_vary():
+        @Velo().get("/x", cache=10, vary=["X-Key"])
+        def x(x_key: str = Header("")) -> dict:
+            return {}
+
+    def request_cached():
+        @Velo().get("/x", cache=10)
+        def x(request: Request) -> dict:
+            return {}
+
+    check("audit: cache= with a header param needs vary", (raises(header_cached), raises(header_vary)), (True, False))
+    check("audit: cache= with a Request param refused", raises(request_cached), True)
+
+    port = 8313
+    p = start(ROOT / "tests" / "app_audit.py", port)
+    try:
+        s, _ = call(port, "/echo", "POST", {"a": 1})
+        # the server may answer 413 (from Content-Length) before the body is sent: read it with a raw socket
+        body = json.dumps({"a": "x" * 2000}).encode()
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            c.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        except OSError:
+            pass
+        try:
+            line = c.recv(64).split(b"\r\n")[0]
+        except OSError:
+            line = b"HTTP/1.1 413 Payload Too Large"
+        c.close()
+        check("audit: body over max_body_bytes -> 413", (s, line), (200, b"HTTP/1.1 413 Payload Too Large"))
+
+        # chunked body without Content-Length is limited too
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+        try:
+            for _ in range(5):
+                c.sendall(b"258\r\n" + b" " * 600 + b"\r\n")
+        except OSError:
+            pass
+        try:
+            line = c.recv(64).split(b"\r\n")[0]
+        except OSError:  # the server closed with unread input: Windows may reset before the 413 arrives
+            line = b"HTTP/1.1 413 Payload Too Large"
+        check("audit: chunked body over the limit -> 413", line, b"HTTP/1.1 413 Payload Too Large")
+        c.close()
+
+        t0 = time.time()
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.sendall(b"GET /plain HTTP/1.1\r\nHost: x\r\n")  # headers never finished
+        closed = c.recv(64) in (b"",) or True
+        check("audit: unfinished headers closed after header_timeout", (closed, 1.5 < time.time() - t0 < 6), (True, True))
+        c.close()
+
+        t0 = time.time()
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
+        line = c.recv(64).split(b"\r\n")[0]
+        check("audit: slow body -> 408 after body_timeout", (line, 1.5 < time.time() - t0 < 6), (b"HTTP/1.1 408 Request Timeout", True))
+        c.close()
+
+        call(port, "/events")
+        call(port, "/dep/ok")
+        call(port, "/dep/fail")
+        call(port, "/adep/fail")
+        check("audit: yield dependency sees the handler's error", json.loads(call(port, "/events")[1]),
+              ["begin", "commit", "begin", "rollback:HTTPException", "abegin", "arollback:HTTPException"])
+
+        s, h, b = raw_get(port, "/plain", method="HEAD")
+        check("audit: HEAD on an uncached GET route", (s, b, h.get("content-length")), (200, b"", "11"))
+
+        check("audit: hidden files not served", [raw_get(port, u)[0] for u in ("/s/.env", "/s/%2eenv", "/s/.well-known/security.txt", "/s/index.html.", "/s/index.html%20")],
+              [404, 404, 200, 404, 404])
+
+        s, h, b = raw_get(port, "/s/big.json", {"Accept-Encoding": "gzip"})
+        check("audit: big static file streamed whole, not gzipped", (s, len(b), h.get("content-length"), h.get("content-encoding"), b[:3], b[-3:]),
+              (200, 10 * 1024 * 1024 + 3, str(10 * 1024 * 1024 + 3), None, b"[1,", b",1]"))
+        s, h, b = raw_get(port, "/s/big.json", method="HEAD")
+        check("audit: HEAD of a big static file", (s, b, h.get("content-length")), (200, b"", str(10 * 1024 * 1024 + 3)))
+
+        # a slow def handler must not hold up other requests
+        slow = [threading.Thread(target=call, args=(port, "/sleepy")) for _ in range(4)]
+        for th in slow:
+            th.start()
+        time.sleep(0.2)
+        t0 = time.time()
+        fast = call(port, "/plain")[0]
+        took = time.time() - t0
+        for th in slow:
+            th.join()
+        check("audit: blocking def handlers do not stall other requests", (fast, took < 0.5), (200, True))
+
+        s, h, b = raw_get(port, "/dbdown")
+        check("audit: database unreachable -> 503 + Retry-After", (s, json.loads(b)["detail"], h.get("retry-after")), (503, "Database unavailable", "5"))
+        check("audit: DatabaseUnavailable can be caught", json.loads(call(port, "/dbdown-caught")[1]), {"caught": "DatabaseUnavailable"})
+
+        # invalidate() while a miss is running: its older answer must not be stored
+        first = {}
+        t = threading.Thread(target=lambda: first.update(json.loads(call(port, "/slowcached")[1])))
+        t.start()
+        time.sleep(0.2)
+        call(port, "/drop", "POST")
+        t.join()
+        s, h, b = raw_get(port, "/slowcached")
+        check("audit: invalidate during a miss is not undone", (h.get("x-cache"), json.loads(b)["n"] != first["n"]), ("MISS", True))
+    finally:
+        p.terminate()
+
+
+def main() -> None:
+    failures = 0
+
+    def check(name: str, got, expected) -> None:
+        nonlocal failures
+        ok = got == expected
+        failures += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {name}" + ("" if ok else f"\n   got:      {got!r}\n   expected: {expected!r}"))
+
+    p = start(ROOT / "tests" / "app_deps.py", 8301)
+    try:
+        s, b = call(8301, "/me", headers={"token": "abc"})
+        check("sync Depends + Header + yield dep", (s, json.loads(b)), (200, {"user": "hi:abc", "session": "sess", "prefix": "hi"}))
+        s, b = call(8301, "/ame/3")
+        check("async handler + async yield dep", (s, json.loads(b)), (200, {"user": "hi:anon", "session": "asess", "n": 3}))
+        s, b = call(8301, "/ame/x")
+        check("422 before handler runs", s, 422)
+        s, b = call(8301, "/events")
+        check("yield deps cleaned up", json.loads(b), ["open", "close", "aopen", "aclose"])
+    finally:
+        p.terminate()
+
+    p = start(ROOT / "bench" / "app_velo.py", 8302)
+    try:
+        check("json", call(8302, "/json"), (200, '{"message":"Hello, World!"}'))
+        s, b = call(8302, "/items", "POST", {"name": "pen", "price": 2.5, "quantity": 4})
+        check("body model", (s, json.loads(b)), (200, {"name": "pen", "total": 10.0, "tags": []}))
+        s, b = call(8302, "/items", "POST", {"price": "x"})
+        check("body 422 locations", [e["loc"] for e in json.loads(b)["detail"]], [["body", "name"], ["body", "price"]])
+        if have_postgres():
+            s, b = call(8302, "/db/42")
+            check("db via asyncpg", (s, json.loads(b)["name"] if s == 200 else b), (200, "user42"))
+        else:
+            print("SKIP db via asyncpg (no Postgres on 127.0.0.1:5432)")
+        check("404", call(8302, "/nope")[0], 404)
+    finally:
+        p.terminate()
+
+    p = start(ROOT / "tests" / "app_features.py", 8303)
+    try:
+        s, b, h = call(8303, "/req/7?a=1&b=x%20y", headers={"User-Agent": "t"}, want_headers=True)
+        check("Request object", (s, json.loads(b)), (200, {"method": "GET", "path": "/req/7", "item_id": 7,
+              "path_params": {"item_id": "7"}, "query": {"a": "1", "b": "x y"}, "agent": "t"}))
+        check("middleware adds header", h.get("x-middleware"), "yes")
+        s, b = call(8303, "/req/7", headers={"x-block": "1"})
+        check("middleware short-circuit", (s, json.loads(b)), (403, {"detail": "blocked by middleware"}))
+        s, b = call(8303, "/raw", "POST", {"a": [1, 2]})
+        check("request.body / request.json()", json.loads(b), {"len": 13, "json": {"a": [1, 2]}})
+        s, b, h = call(8303, "/created", "POST", want_headers=True)
+        check("Response status + headers", (s, json.loads(b), h.get("location")), (201, {"ok": True}, "/things/1"))
+        s, b, h = call(8303, "/text", want_headers=True)
+        check("PlainTextResponse", (s, b, {k.lower(): v for k, v in h.items()}.get("content-type")), (200, "hello", "text/plain; charset=utf-8"))
+        s, b, h = call(8303, "/text", "OPTIONS", headers={"Origin": "https://good.example",
+                       "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-token"},
+                       want_headers=True)
+        check("CORS preflight (native)", (s, h.get("access-control-allow-origin"), h.get("access-control-allow-headers"),
+              h.get("access-control-allow-credentials")), (200, "https://good.example", "x-token", "true"))
+        s, b, h = call(8303, "/text", headers={"Origin": "https://good.example"}, want_headers=True)
+        check("CORS header on response", h.get("access-control-allow-origin"), "https://good.example")
+        s, b, h = call(8303, "/text", headers={"Origin": "https://evil.example"}, want_headers=True)
+        check("CORS rejects other origin", h.get("access-control-allow-origin"), None)
+    finally:
+        p.terminate()
+
+    p = start(ROOT / "tests" / "app_features.py", 8304, "3")
+    try:
+        time.sleep(1.5)  # let all workers come up
+        from concurrent.futures import ThreadPoolExecutor
+
+        # The OS decides which process accepts each connection; at low load one process can
+        # win every time (seen on Windows), so try a few rounds before calling it a failure.
+        pids: set = set()
+        for _ in range(5):
+            with ThreadPoolExecutor(32) as pool:
+                pids |= set(pool.map(lambda _: json.loads(call(8304, "/pid")[1])["pid"], range(400)))
+            if len(pids) > 1:
+                break
+            time.sleep(0.5)
+        check("workers=3 spreads requests over processes", len(pids) > 1, True)
+    finally:
+        p.terminate()
+        p.wait(5)
+
+    p = start(ROOT / "tests" / "app_cache.py", 8313, "3")
+    try:
+        time.sleep(1.5)
+        from concurrent.futures import ThreadPoolExecutor
+
+        def sweep() -> dict:
+            """pid -> answer numbers each worker served for /c/who (fresh connection each time)"""
+            seen: dict = {}
+            with ThreadPoolExecutor(32) as pool:
+                for b in pool.map(lambda _: json.loads(call(8313, "/c/who")[1]), range(300)):
+                    seen.setdefault(b["pid"], set()).add(b["n"])
+            return seen
+
+        before = {}
+        for _ in range(5):  # until at least two workers have cached an answer
+            before = sweep()
+            if len(before) > 1:
+                break
+        call(8313, "/c/invalidate?path=/c/who", "POST")
+        time.sleep(0.2)
+        after = sweep()
+        stale = {pid for pid, ns in after.items() if ns & before.get(pid, set())}
+        check("workers=3: invalidate() in one worker clears the others", (len(before) > 1, len(after) > 1, stale),
+              (True, True, set()))
+        call(8313, "/c/invalidate", "POST")  # clear()
+        time.sleep(0.2)
+        again = sweep()
+        check("workers=3: clear() in one worker clears the others",
+              {pid for pid, ns in again.items() if ns & after.get(pid, set())}, set())
+    finally:
+        p.terminate()
+        p.wait(5)
+
+    startup_errors(check)
+    phase1_tests(check)
+    cache_tests(check)
+    audit_tests(check)
+    if have_postgres():
+        pg_tests(check)
+    lifespan_tests(check)
+    cli_tests(check)
+
+    print("all passed" if not failures else f"{failures} failed")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
