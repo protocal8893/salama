@@ -928,6 +928,137 @@ def audit_tests(check) -> None:
         p.terminate()
 
 
+def stream_get(port: int, path: str, headers: dict | None = None, method: str = "GET"):
+    """(status, headers, [(seconds since the request, chunk)]) read as the chunks arrive."""
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    t0 = time.monotonic()
+    c.request(method, path, headers=headers or {})
+    r = c.getresponse()
+    parts = []
+    while True:
+        try:
+            b = r.read1(65536)
+        except (http.client.IncompleteRead, ConnectionError) as e:  # cut short by the server
+            if isinstance(e, http.client.IncompleteRead) and e.partial:
+                parts.append((time.monotonic() - t0, e.partial))
+            parts.append((time.monotonic() - t0, "aborted"))
+            break
+        if not b:
+            break
+        parts.append((time.monotonic() - t0, b))
+    c.close()
+    return r.status, {k.lower(): v for k, v in r.getheaders()}, parts
+
+
+def stream_tests(check) -> None:
+    port = 8331
+    p = start(ROOT / "tests" / "app_stream.py", port)
+    try:
+        st = lambda: json.loads(call(port, "/state")[1])  # noqa: E731
+        s, h, parts = stream_get(port, "/s/sync")
+        check("stream: sync generator", (s, b"".join(b for _, b in parts).decode(), h.get("transfer-encoding")),
+              (200, "".join(f"line {i}\n" for i in range(5)), "chunked"))
+        s, h, parts = stream_get(port, "/s/async")
+        body = b"".join(b for _, b in parts).decode()
+        check("stream: async generator body + headers", (s, body, h.get("x-kind"), h.get("content-type")),
+              (200, "".join(f"tick {i}\n" for i in range(5)), "async", "text/plain; charset=utf-8"))
+        check("stream: chunks arrive as they are made (first early, last ~0.8 s later)",
+              (parts[0][0] < 0.5, parts[-1][0] - parts[0][0] > 0.6), (True, True))
+        check("stream: async generator from a def handler", b"".join(b for _, b in stream_get(port, "/s/from_def")[2]), b"d0d1d2")
+        s, h, parts = stream_get(port, "/s/json_text", {"Accept-Encoding": "gzip"})
+        check("stream: never gzipped", (h.get("content-encoding"), b"".join(b for _, b in parts)), (None, b'{"a":1}'))
+        for _ in range(2):
+            stream_get(port, "/s/cached")
+        check("stream: cache= route still runs each time (streams are not cached)", st()["cached_runs"], 2)
+        s, h, parts = stream_get(port, "/s/timeout")
+        check("stream: timeout ends it", (s, 0.3 < parts[-1][0] < 2.0), (200, True))
+        s, h, parts = stream_get(port, "/s/fails")
+        check("stream: error mid-stream: what was sent stays, then the connection is cut",
+              (s, parts[0][1], parts[-1][1]), (200, b"first\n", "aborted"))
+
+        # the client goes away: the generator stops at once (async) / at its next yield (sync)
+        for path, key in (("/s/endless_async", "async_closed"), ("/s/endless_sync", "sync_closed")):
+            sock = socket.create_connection(("127.0.0.1", port))
+            sock.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            sock.recv(4096)
+            time.sleep(0.2)
+            sock.close()
+            deadline = time.time() + 3
+            while time.time() < deadline and st()[key] == 0:
+                time.sleep(0.05)
+            check(f"stream: client disconnect stops the generator ({key})", st()[key], 1)
+
+        # backpressure: a client that does not read gets at most a bounded amount produced
+        sock = socket.create_connection(("127.0.0.1", port))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        sock.sendall(b"GET /s/firehose HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(1.0)
+        produced = st()["produced"]
+        time.sleep(0.5)
+        produced2 = st()["produced"]
+        sock.close()
+        check("stream: backpressure (a stalled client stops the producer)", (produced < 200, produced2 - produced < 5),
+              (True, True))
+
+        s, h, parts = stream_get(port, "/sse/basic")
+        body = b"".join(b for _, b in parts).decode()
+        check("sse: headers", (h.get("content-type"), h.get("cache-control")), ("text/event-stream; charset=utf-8", "no-cache"))
+        check("sse: format", body,
+              "retry: 3000\n\ndata: hello\n\nevent: update\nid: 7\n"
+              'data: {"n":1,"text":"สวัสดี"}\n\ndata: two\ndata: lines\n\n: just a comment\n\n')
+        body = b"".join(b for _, b in stream_get(port, "/sse/ping")[2]).decode()
+        check("sse: keep-alive pings during silence", (body.count(": ping\n\n") >= 2, body.endswith("data: late\n\n")), (True, True))
+        body = b"".join(b for _, b in stream_get(port, "/sse/sync")[2]).decode()
+        check("sse: sync generator", body, "data: a\n\nevent: e\ndata: b\n\n")
+
+        # ProxyStream: relayed in Rust
+        s, h, parts = stream_get(port, "/proxy/ok?n=5&delay=0.1")
+        body = b"".join(b for _, b in parts).decode()
+        check("proxy: relays the upstream stream", (s, body.count("data: "), body.endswith("data: [DONE]\n\n"), h.get("x-relayed"),
+                                                     h.get("content-type")), (200, 6, True, "rust", "text/event-stream"))
+        check("proxy: chunks arrive as the upstream makes them", parts[-1][0] - parts[0][0] > 0.3, True)
+        time.sleep(0.2)
+        d = st()["done"][-1]
+        check("proxy: on_done stats", (d["outcome"], d["upstream"], d["matches"], d["events"], d["status"], d["captured"].count("t4")),
+              ("completed", 0, 5, 6, 200, 1))
+        s, h, parts = stream_get(port, "/proxy/fallback")
+        time.sleep(0.2)
+        d = st()["done"][-1]
+        check("proxy: falls back (closed port, then 503) to a working upstream",
+              (s, b"".join(b for _, b in parts).count(b"data: "), d["upstream"], len(d["attempts"]), d["matches"]), (200, 4, 2, 2, 3))
+        s, b = call(port, "/proxy/all_down")
+        time.sleep(0.2)
+        check("proxy: all upstreams down -> 502", (s, st()["done"][-1]["outcome"]), (502, "upstream_failed"))
+        s, h, parts = stream_get(port, "/proxy/stall")
+        time.sleep(0.2)
+        check("proxy: idle timeout cuts a stalled upstream (and the client sees it cut)",
+              (s, st()["done"][-1]["outcome"], parts[-1][0] < 3, parts[-1][1]), (200, "upstream_stalled", True, "aborted"))
+        s, h, parts = stream_get(port, "/proxy/stall_tail")
+        check("proxy: error_tail is sent when the upstream fails mid-stream",
+              b"".join(b for _, b in parts if b != "aborted").decode().endswith("event: error\ndata: stalled\n\n"), True)
+        s, h, parts = stream_get(port, "/proxy/echo")
+        check("proxy: sends the JSON body", b"".join(b for _, b in parts).decode(), "data: สวัสดี\n\n")
+        # the client leaves mid-stream: the upstream request is closed too (its generator stops)
+        before = st()["up_closed"]
+        sock = socket.create_connection(("127.0.0.1", port))
+        sock.sendall(b"GET /proxy/ok?n=1000&delay=0.05 HTTP/1.1\r\nHost: x\r\n\r\n")
+        sock.recv(4096)
+        time.sleep(0.3)
+        sock.close()
+        deadline = time.time() + 3
+        while time.time() < deadline and st()["up_closed"] == before:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        check("proxy: client disconnect closes the upstream request", (st()["up_closed"] - before, st()["done"][-1]["outcome"]),
+              (1, "client_gone"))
+        s, h, _ = stream_get(port, "/s/sync", method="HEAD")
+        check("stream: HEAD", (s, h.get("content-length")), (200, None))
+    finally:
+        p.terminate()
+        p.wait(5)
+
+
 def main() -> None:
     failures = 0
 
@@ -1052,6 +1183,7 @@ def main() -> None:
     if have_postgres():
         pg_tests(check)
     lifespan_tests(check)
+    stream_tests(check)
     cli_tests(check)
 
     print("all passed" if not failures else f"{failures} failed")

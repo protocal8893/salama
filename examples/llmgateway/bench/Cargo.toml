@@ -1,0 +1,14 @@
+[package]
+name = "llm-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# its own workspace (not part of the veloapi crate)
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+
+[profile.release]
+opt-level = 3

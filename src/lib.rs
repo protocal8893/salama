@@ -7,6 +7,7 @@
 
 mod images;
 mod pg;
+mod stream;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -393,7 +394,9 @@ async fn handle_cached(app: Arc<App>, req: Request<Incoming>, gzip: bool, route_
             (Some(g), true) => gzip_response(r, g).await,
             _ => r,
         };
-        if r.status() == StatusCode::OK && !r.headers().contains_key(SET_COOKIE) && !no_store(r.headers()) {
+        // streamed answers (no known length) are never cached: they may never end
+        let streamed = hyper::body::Body::size_hint(r.body()).upper().is_none();
+        if r.status() == StatusCode::OK && !streamed && !r.headers().contains_key(SET_COOKIE) && !no_store(r.headers()) {
             let (mut parts, body) = r.into_parts();
             let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let etag = match parts.headers.get(ETAG) {
@@ -1726,9 +1729,8 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
         if let Err(e) = submitted {
             return Ok(Python::attach(|py| error_response(py, e)));
         }
-        return Ok(rx
-            .await
-            .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")));
+        let r = rx.await.unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+        return Ok(settle(r).await);
     }
     let run = |values: &[_], req_data: Option<&Arc<ReqData>>| {
         Python::attach(|py| -> PyResult<Resp> {
@@ -1742,9 +1744,19 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
         SyncMode::BlockInPlace => tokio::task::block_in_place(|| run(&values, req_data)),
     };
     Ok(match result {
-        Ok(r) => r,
+        Ok(r) => settle(r).await,
         Err(e) => Python::attach(|py| error_response(py, e)),
     })
+}
+
+/// A ProxyStream's response is known once an upstream answered: wait for it.
+async fn settle(r: Resp) -> Resp {
+    let Some(d) = r.extensions().get::<Arc<stream::Deferred>>().cloned() else { return r };
+    let rx = d.0.lock().unwrap().take();
+    match rx {
+        Some(rx) => rx.await.unwrap_or_else(|_| json_error(StatusCode::BAD_GATEWAY, "upstream unavailable")),
+        None => r,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1965,11 +1977,13 @@ async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, I
         *req.method_mut() = Method::GET;
         let resp = Box::pin(handle_top(app, req)).await?;
         let (mut parts, body) = resp.into_parts();
-        let len = match hyper::body::Body::size_hint(&body).exact() {
-            Some(n) => n as usize, // a streamed file is not read just to count it
-            None => body.collect().await.map(|c| c.to_bytes().len()).unwrap_or(0),
+        let hint = hyper::body::Body::size_hint(&body);
+        let len = match (hint.exact(), hint.upper()) {
+            (Some(n), _) => Some(n as usize), // a streamed file is not read just to count it
+            (None, None) => None,             // a stream (maybe endless): no length
+            _ => Some(body.collect().await.map(|c| c.to_bytes().len()).unwrap_or(0)),
         };
-        if !parts.headers.contains_key(CONTENT_LENGTH) {
+        if let (Some(len), false) = (len, parts.headers.contains_key(CONTENT_LENGTH)) {
             parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
         }
         return Ok(Response::from_parts(parts, full(Bytes::new())));
@@ -2015,8 +2029,16 @@ fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     if let Ok(b) = out.cast::<PyBytes>() {
         return Ok(respond(StatusCode::OK, "application/octet-stream", b.as_bytes().to_vec()));
     }
-    if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>()) && out.hasattr("__velo_response__")? {
-        return encode_response(out);
+    if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>()) {
+        if out.hasattr("__velo_stream__")? {
+            return stream::encode_streaming(out);
+        }
+        if out.hasattr("__velo_proxy__")? {
+            return stream::encode_proxy(out);
+        }
+        if out.hasattr("__velo_response__")? {
+            return encode_response(out);
+        }
     }
     let mut buf = Vec::with_capacity(128);
     write_json(out, &mut buf, 0)?;
@@ -2248,6 +2270,7 @@ fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(images::images_stats, m)?)?;
     m.add_function(wrap_pyfunction!(images::image_transform, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_pool, m)?)?;
+    m.add_class::<stream::StreamSink>()?;
     m.add_function(wrap_pyfunction!(pg::pg_query, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_acquire, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_release, m)?)?;

@@ -29,3 +29,7 @@ examples/flashsale/.server-*.log
 examples/flashsale/loadgen/target/
 examples/flashsale/bench-results.jsonl
 examples/anime/loadtest/results-events.jsonl
+examples/llmgateway/bench/target/
+examples/llmgateway/.server-*.log
+examples/llmgateway/bench-results.jsonl
+examples/llmgateway/bench-trial.jsonl

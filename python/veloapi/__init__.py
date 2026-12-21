@@ -38,6 +38,8 @@ import sys
 import threading
 import time
 import re
+import traceback
+import json as _json
 import types
 import typing
 from pathlib import Path as _FsPath
@@ -55,6 +57,7 @@ except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
 __all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+           "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
 
 _REQ = "__velo_request__"  # hidden plan parameter used by middleware
@@ -92,6 +95,330 @@ class PlainTextResponse(Response):
 class HTMLResponse(Response):
     def __init__(self, content: str = "", **kw):
         super().__init__(body=content, media_type="text/html; charset=utf-8", **kw)
+
+
+# ------------------------------------------------------------------ streamed responses
+
+_LOOPS: list = []  # the app's event loops (async generators returned by `def` handlers run there)
+
+
+def _chunk_bytes(chunk) -> bytes:
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, str):
+        return chunk.encode()
+    if isinstance(chunk, (bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(f"a StreamingResponse generator yields str or bytes, not {type(chunk).__name__}")
+
+
+class _Resume:
+    """Awaits the rest of an awaitable that already ran up to its first wait (`first`)."""
+
+    __slots__ = ("aw", "first")
+
+    def __init__(self, aw, first):
+        self.aw, self.first = aw, first
+
+    def __await__(self):
+        aw, v = self.aw, self.first
+        while True:
+            try:
+                res = yield v
+            except GeneratorExit:
+                aw.close()
+                raise
+            except BaseException as e:
+                try:
+                    v = aw.throw(e)
+                except StopIteration as s:
+                    return s.value
+            else:
+                try:
+                    v = aw.send(res)
+                except StopIteration as s:
+                    return s.value
+
+
+def _set_result(fut, value) -> None:
+    if not fut.done():
+        fut.set_result(value)
+
+
+class StreamingResponse:
+    """Sends what a generator yields as it yields it (str or bytes chunks).
+
+        @app.get("/count")
+        async def count():
+            async def numbers():
+                for i in range(10):
+                    yield f"{i}\n"
+                    await asyncio.sleep(1)
+            return StreamingResponse(numbers())
+
+    - async generators run on the event loop; sync generators on a thread of their own
+    - backpressure: at most `buffer` chunks wait for a slow client; then the generator waits
+    - the client goes away: an async generator is cancelled at once (`CancelledError` where it
+      waits, then its `finally` runs: close what it opened there); a sync one stops at its next yield
+    - `timeout`: seconds for the whole stream, then it ends
+    - the generator raises: what it sent stays sent, then the connection is cut (the client
+      sees an incomplete response, not a complete one)
+    - never compressed, never cached
+    """
+
+    __velo_stream__ = True
+
+    def __init__(self, content, status_code: int = 200, headers: dict | None = None,
+                 media_type: str = "text/plain; charset=utf-8", *, buffer: int = 16, timeout: float | None = None):
+        self.content = content
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+        self.media_type = media_type
+        self.buffer = buffer
+        self.timeout = timeout
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.status_code}>"
+
+    # called from Rust with the writing end of the response body
+    def _velo_start(self, sink) -> None:
+        c = self.content
+        if hasattr(c, "__aiter__"):
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._pump_async(c, sink))
+            except RuntimeError:  # a `def` handler (Rust thread): use one of the app's loops
+                if not _LOOPS:
+                    sink.close()
+                    raise RuntimeError("an async generator needs the app's event loop: return it from an async def handler")
+                loop = _LOOPS[hash(id(c)) % len(_LOOPS)]
+                loop.call_soon_threadsafe(lambda: loop.create_task(self._pump_async(c, sink)))
+        else:
+            threading.Thread(target=self._pump_sync, args=(iter(c), sink), name="veloapi-stream", daemon=True).start()
+
+    async def _pump_async(self, agen, sink) -> None:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        sink.on_close(loop, task.cancel)  # the client is gone: stop the generator where it waits
+        batch: list[bytes] = []
+        size = 0
+
+        async def flush() -> bool:
+            nonlocal size
+            b = batch[0] if len(batch) == 1 else b"".join(batch)
+            batch.clear()
+            size = 0
+            r = sink.try_send(b)
+            if r == 1:  # the client is slow: wait for room
+                fut = loop.create_future()
+                sink.send_wait(b, loop, fut, _set_result)
+                return await fut
+            return r == 0
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                anext_ = agen.__anext__
+                while True:
+                    # Chunks the generator makes without waiting (e.g. many tokens from one network
+                    # read) are joined and sent as one write when it waits: fewer wake-ups, same timing.
+                    aw = anext_()
+                    try:
+                        first = aw.send(None)
+                    except StopIteration as e:
+                        b = _chunk_bytes(e.value)
+                        if b:
+                            batch.append(b)
+                            size += len(b)
+                            if size >= 65536 and not await flush():
+                                break
+                        continue
+                    except StopAsyncIteration:
+                        break
+                    if batch and not await flush():
+                        aw.close()
+                        break
+                    try:
+                        b = _chunk_bytes(await _Resume(aw, first))
+                    except StopAsyncIteration:  # ended after waiting
+                        break
+                    if b:
+                        batch.append(b)
+                        size += len(b)
+                if batch:
+                    await flush()
+        except (asyncio.CancelledError, TimeoutError):
+            pass
+        except Exception:  # the head is already sent: log it and cut the stream (not a clean end)
+            traceback.print_exc()
+            sink.abort()
+        finally:
+            sink.close()
+            aclose = getattr(agen, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except BaseException:
+                    pass
+
+    def _pump_sync(self, it, sink) -> None:
+        deadline = time.monotonic() + self.timeout if self.timeout else None
+        try:
+            for chunk in it:
+                b = _chunk_bytes(chunk)
+                if b and not sink.blocking_send(b):
+                    break
+                if deadline is not None and time.monotonic() > deadline:
+                    break
+        except Exception:
+            traceback.print_exc()
+            sink.abort()
+        finally:
+            sink.close()
+            close = getattr(it, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
+def format_sse(item) -> str:
+    """One Server-Sent Event. `item`: a str (the data), or a dict with any of data (str, or
+    anything JSON), event, id, retry (ms), comment."""
+    if isinstance(item, (str, bytes)):
+        item = {"data": item.decode() if isinstance(item, bytes) else item}
+    out = []
+    if item.get("comment") is not None:
+        out += [f": {line}" for line in str(item["comment"]).splitlines() or [""]]
+    for key in ("event", "id"):
+        if item.get(key) is not None:
+            v = str(item[key])
+            if "\n" in v or "\r" in v:
+                raise ValueError(f"SSE {key} cannot contain a line break")
+            out.append(f"{key}: {v}")
+    if item.get("retry") is not None:
+        out.append(f"retry: {int(item['retry'])}")
+    if "data" in item:
+        d = item["data"]
+        if not isinstance(d, str):
+            d = _json.dumps(d, separators=(",", ":"), ensure_ascii=False)
+        out += [f"data: {line}" for line in d.split("\n")]
+    return "\n".join(out) + "\n\n"
+
+
+class EventSourceResponse(StreamingResponse):
+    """Server-Sent Events (`text/event-stream`) from a generator of events (see format_sse).
+
+        return EventSourceResponse(events(), ping=15)
+
+    `ping`: seconds of silence after which a comment line is sent, so proxies and browsers keep
+    the connection open (async generators only). `retry`: ms the browser waits before reconnecting.
+    """
+
+    def __init__(self, content, status_code: int = 200, headers: dict | None = None, *, ping: float | None = 15,
+                 retry: int | None = None, buffer: int = 16, timeout: float | None = None):
+        h = {"cache-control": "no-cache", "x-accel-buffering": "no", **(headers or {})}
+        gen = self._async_events(content, ping, retry) if hasattr(content, "__aiter__") else self._sync_events(content, retry)
+        super().__init__(gen, status_code, h, "text/event-stream; charset=utf-8", buffer=buffer, timeout=timeout)
+
+    @staticmethod
+    def _sync_events(content, retry):
+        if retry is not None:
+            yield f"retry: {int(retry)}\n\n"
+        it = iter(content)
+        try:
+            for item in it:
+                yield format_sse(item)
+        finally:
+            close = getattr(it, "close", None)
+            if close is not None:
+                close()
+
+    @staticmethod
+    async def _async_events(content, ping, retry):
+        if retry is not None:
+            yield f"retry: {int(retry)}\n\n"
+        it = content.__aiter__()
+        nxt = None
+        try:
+            while True:
+                if nxt is None:
+                    nxt = asyncio.ensure_future(it.__anext__())
+                if ping:
+                    done, _ = await asyncio.wait({nxt}, timeout=ping)
+                    if not done:
+                        yield ": ping\n\n"
+                        continue
+                try:
+                    item = await nxt
+                except StopAsyncIteration:
+                    return
+                nxt = None
+                yield format_sse(item)
+        finally:
+            if nxt is not None and not nxt.done():
+                nxt.cancel()
+            aclose = getattr(it, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except BaseException:
+                    pass
+
+
+class ProxyStream:
+    """Relays an upstream HTTP response to the client from Rust, chunk by chunk as it arrives:
+    no Python per chunk (for LLM token streams, server-sent events, big downloads).
+
+        return ProxyStream("http://llm:8080/v1/chat/completions", json=payload,
+                           fallback=["http://llm-2:8080/v1/chat/completions"],
+                           on_done=log_usage)
+
+    - `fallback`: tried in turn when an upstream cannot be reached, answers 5xx, or sends no
+      response head within `first_byte_timeout` (nothing has reached the client yet then)
+    - an upstream given as (url, {header: value}) gets its own headers (e.g. its API key)
+    - the client goes away: the upstream connection is closed at once (it stops generating)
+    - `idle_timeout`: seconds without data from the upstream, then the stream ends; `timeout`: in all
+    - `done_marker` (e.g. b"data: [DONE]"): once relayed, a client hanging up counts as completed
+    - an upstream that fails mid-stream (stalls, errors, closes early): `error_tail` is sent last
+      (e.g. an SSE error event); without one the connection is cut so the client sees it
+    - `on_done(stats, captured)`: called once at the end, on a Rust thread (keep it short and
+      thread-safe): stats has outcome (completed / client_gone / upstream_stalled /
+      upstream_error / upstream_failed / timeout), upstream (index), attempts, status, bytes,
+      events (blank-line separated SSE events), matches (times `count` appeared in the body,
+      e.g. count='"content"' counts LLM tokens), first_byte_ms, total_ms; captured is the first
+      `capture` bytes of the body (None when capture=0)
+    - plain http:// upstreams (a private network, a local model server, a TLS-terminating
+      sidecar); for an https API call it from Python and return a StreamingResponse
+    """
+
+    __velo_proxy__ = True
+
+    def __init__(self, url, *, method: str = "POST", headers: dict | None = None, body: bytes | str | None = None,
+                 json: Any = None, fallback=(), response_headers: dict | None = None, first_byte_timeout: float = 30.0,
+                 idle_timeout: float = 60.0, timeout: float | None = None, capture: int = 0, buffer: int = 16,
+                 count: bytes | str = b"", done_marker: bytes | str = b"", error_tail: bytes | str = b"",
+                 on_done=None):
+        common = dict(headers or {})
+        if json is not None:
+            body = _json.dumps(json, separators=(",", ":"), ensure_ascii=False)
+            common.setdefault("content-type", "application/json")
+        self.body = body.encode() if isinstance(body, str) else (body or b"")
+        self.upstreams = []
+        for u in [url, *fallback]:
+            u_url, u_headers = (u, {}) if isinstance(u, str) else u
+            self.upstreams.append((u_url, list({**common, **u_headers}.items())))
+        self.method = method
+        self.headers = dict(response_headers or {})
+        self.first_byte_timeout = float(first_byte_timeout)
+        self.idle_timeout = float(idle_timeout)
+        self.timeout = None if timeout is None else float(timeout)
+        self.capture = int(capture)
+        self.count = count.encode() if isinstance(count, str) else bytes(count)
+        self.error_tail = error_tail.encode() if isinstance(error_tail, str) else bytes(error_tail)
+        self.done_marker = done_marker.encode() if isinstance(done_marker, str) else bytes(done_marker)
+        self.buffer = int(buffer)
+        self.on_done = on_done
 
 
 class VeloError(Exception):
@@ -1424,6 +1751,7 @@ class Velo:
             loop.set_task_factory(asyncio.eager_task_factory)
         if os.environ.get("VELO_BATCH", "1") != "0":
             _INBOXES[loop] = _Inbox(loop)
+        _LOOPS.append(loop)
         ready = threading.Event()
         error: list[BaseException] = []
 

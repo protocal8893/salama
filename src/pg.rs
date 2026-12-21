@@ -18,7 +18,7 @@ use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, P
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 use tokio_postgres::NoTls;
 
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     // VELO_PG_THREADS, default half the CPUs (at least 2): they decode rows and build results
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
     let threads = std::env::var("VELO_PG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cpus / 2).max(2));
