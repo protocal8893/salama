@@ -640,6 +640,49 @@ def pg_tests(check) -> None:
           (Decimal("0.3333"), Decimal("2.50"), Decimal("7")))
     check("pg: Decimal parameter with the default float pool", flt, 2.25)
 
+    async def retry_tests():
+        # two serializable transactions that read then write the same row: one gets 40001 and is
+        # run again by run_in_transaction; with plain transaction() the error reaches the caller
+        await db.execute("DROP TABLE IF EXISTS velo_retry_test")
+        await db.execute("CREATE TABLE velo_retry_test (id int PRIMARY KEY, n int NOT NULL)")
+        await db.execute("INSERT INTO velo_retry_test VALUES (1, 0)")
+        calls = [0]
+        both_read = asyncio.Barrier(2)
+
+        async def bump(tx):
+            calls[0] += 1
+            n = await tx.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+            if calls[0] <= 2:
+                await both_read.wait()  # the first two attempts overlap for sure
+            await tx.execute("UPDATE velo_retry_test SET n = $1 WHERE id = 1", n + 1)
+            return n
+
+        await asyncio.gather(*(db.run_in_transaction(bump, isolation="serializable") for _ in range(2)))
+        final = await db.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+        try:
+            await db.execute("INSERT INTO velo_retry_test VALUES (1, 0)")
+            err = None
+        except veloapi.PgError as e:
+            err = (e.sqlstate, e.constraint, isinstance(e, RuntimeError))
+        no_retry = None
+        both_read2 = asyncio.Barrier(2)
+
+        async def bump_once():
+            async with db.transaction("serializable") as tx:
+                n = await tx.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+                await both_read2.wait()
+                await tx.execute("UPDATE velo_retry_test SET n = $1 WHERE id = 1", n + 1)
+
+        res = await asyncio.gather(bump_once(), bump_once(), return_exceptions=True)
+        no_retry = sorted(getattr(r, "sqlstate", None) or "ok" for r in res)
+        await db.execute("DROP TABLE velo_retry_test")
+        return final, calls[0], err, no_retry
+
+    final, calls, err, no_retry = asyncio.run(retry_tests())
+    check("pg: run_in_transaction retries a serialization failure", (final, calls), (2, 3))
+    check("pg: PgError has sqlstate and constraint", err, ("23505", "velo_retry_test_pkey", True))
+    check("pg: without retry the 40001 reaches the caller", no_retry, ["40001", "ok"])
+
     out = asyncio.run(tx_tests())
     check("pg: executemany 2000 rows", out["many"], (2000, 2000))
     check("pg: executemany is all or nothing", out["many_fail"], (True, 0))

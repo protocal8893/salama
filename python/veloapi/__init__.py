@@ -32,6 +32,7 @@ import inspect
 import multiprocessing
 import os
 import pickle
+import random
 import socket
 import sys
 import threading
@@ -53,7 +54,7 @@ try:
 except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
-__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
 
 _REQ = "__velo_request__"  # hidden plan parameter used by middleware
@@ -558,6 +559,23 @@ class RawJSON:
         return f"RawJSON({self.__velo_raw_json__[:60]!r}...)"
 
 
+class PgError(RuntimeError):
+    """An error reported by Postgres. `sqlstate` is its five-character code ("23505" unique
+    violation, "40001" serialization failure, "40P01" deadlock...), `constraint` the constraint
+    named in the message when there is one. A subclass of RuntimeError (what was raised before)."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        m = re.search(r"\(SQLSTATE ([0-9A-Z]{5})\)\s*$", message)
+        self.sqlstate: str | None = m.group(1) if m else None
+        c = re.search(r'constraint "([^"]+)"', message)
+        self.constraint: str | None = c.group(1) if c else None
+
+
+#: SQLSTATEs after which running the whole transaction again can succeed
+RETRYABLE = frozenset({"40001", "40P01"})
+
+
 class DatabaseUnavailable(HTTPException):
     """The database could not be reached (down, restarting, no free connection in time).
     Raised by `Postgres` queries; answers 503 unless the handler catches it."""
@@ -585,6 +603,8 @@ def _pg_resolve(fut, ok: int, value) -> None:
             print(f"veloapi: database unavailable: {value}", file=sys.stderr, flush=True)
         fut.set_exception(DatabaseUnavailable(value))
     else:
+        if type(value) is RuntimeError and "(SQLSTATE " in str(value):
+            value = PgError(str(value))
         fut.set_exception(value)
 
 
@@ -632,6 +652,21 @@ class Postgres:
         isolation: None (the server default, read committed), "repeatable read" or "serializable".
         Use `tx` inside the block, not `db`: `db` would take another connection."""
         return Transaction(self, isolation)
+
+    async def run_in_transaction(self, fn, *args, isolation: str | None = None, retries: int = 10):
+        """`await db.run_in_transaction(fn, *args)` calls `await fn(tx, *args)` in a transaction and
+        returns its result. When Postgres aborts the transaction because of a concurrent one
+        (serialization failure 40001, deadlock 40P01), it is rolled back and `fn` runs again, up to
+        `retries` more times, after a short random pause. So `fn` must only touch the database
+        through `tx` (and anything else it does must be safe to repeat)."""
+        for attempt in range(retries + 1):
+            try:
+                async with self.transaction(isolation) as tx:
+                    return await fn(tx, *args)
+            except PgError as e:
+                if e.sqlstate not in RETRYABLE or attempt == retries:
+                    raise
+            await asyncio.sleep(random.uniform(0, 0.002 * 2 ** min(attempt, 6)))
 
     async def fetch(self, sql: str, *args) -> list[dict]:
         return await self._q(0, sql, args)

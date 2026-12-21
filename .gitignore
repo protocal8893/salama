@@ -25,3 +25,7 @@ examples/semantic/*.npz
 examples/anime/.image-cache/
 tests/_images_tmp/
 examples/semantic/bench-results.jsonl
+examples/flashsale/.server-*.log
+examples/flashsale/loadgen/target/
+examples/flashsale/bench-results.jsonl
+examples/anime/loadtest/results-events.jsonl
