@@ -1052,6 +1052,18 @@ def stream_tests(check) -> None:
         time.sleep(0.2)
         check("proxy: client disconnect closes the upstream request", (st()["up_closed"] - before, st()["done"][-1]["outcome"]),
               (1, "client_gone"))
+        # a pending handler must survive the garbage collector (asyncio holds tasks weakly)
+        sock = socket.create_connection(("127.0.0.1", port))
+        sock.sendall(b"GET /gc/hang HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(0.3)
+        call(port, "/gc/collect")
+        sock.settimeout(1.0)
+        try:
+            got = sock.recv(4096)
+        except socket.timeout:
+            got = b"still pending"
+        sock.close()
+        check("async: a pending handler survives gc.collect() (no 500)", got, b"still pending")
         s, h, _ = stream_get(port, "/s/sync", method="HEAD")
         check("stream: HEAD", (s, h.get("content-length")), (200, None))
     finally:

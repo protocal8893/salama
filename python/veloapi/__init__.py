@@ -186,13 +186,13 @@ class StreamingResponse:
         if hasattr(c, "__aiter__"):
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._pump_async(c, sink))
+                _keep(loop.create_task(self._pump_async(c, sink)))
             except RuntimeError:  # a `def` handler (Rust thread): use one of the app's loops
                 if not _LOOPS:
                     sink.close()
                     raise RuntimeError("an async generator needs the app's event loop: return it from an async def handler")
                 loop = _LOOPS[hash(id(c)) % len(_LOOPS)]
-                loop.call_soon_threadsafe(lambda: loop.create_task(self._pump_async(c, sink)))
+                loop.call_soon_threadsafe(lambda: _keep(loop.create_task(self._pump_async(c, sink))))
         else:
             threading.Thread(target=self._pump_sync, args=(iter(c), sink), name="veloapi-stream", daemon=True).start()
 
@@ -596,6 +596,19 @@ class Depends:
         self.dependency = dependency
 
 
+# asyncio keeps only weak references to tasks: a handler waiting on something only it refers to
+# would be destroyed by the garbage collector ("Task was destroyed but it is pending!"), and
+# its client would get a 500. Every task veloapi starts is kept here until it is done.
+_RUNNING: set = set()
+
+
+def _keep(task):
+    if not task.done():
+        _RUNNING.add(task)
+        task.add_done_callback(_RUNNING.discard)
+    return task
+
+
 class _Inbox:
     """Hands coroutines from Rust threads to one event loop.
 
@@ -614,9 +627,14 @@ class _Inbox:
         self.scheduled = False  # before taking items: a later put() schedules another drain
         items = self.items
         create = self.loop.create_task
+        add = _RUNNING.add
         while items:
             coro, responder = items.popleft()
-            create(coro).add_done_callback(responder)
+            task = create(coro)
+            if not task.done():  # finished eagerly: nothing to keep
+                add(task)
+                task.add_done_callback(_RUNNING.discard)
+            task.add_done_callback(responder)
 
 
 _INBOXES: dict = {}
@@ -627,7 +645,7 @@ def _submit(loop: asyncio.AbstractEventLoop, coro, responder) -> None:
     """Called from Rust: run `coro` on `loop`, then call `responder(task)`."""
     inbox = _INBOXES.get(loop)
     if inbox is None:  # VELO_BATCH=0: one wake-up per request
-        loop.call_soon_threadsafe(lambda: loop.create_task(coro).add_done_callback(responder))
+        loop.call_soon_threadsafe(lambda: _keep(loop.create_task(coro)).add_done_callback(responder))
         return
     inbox.items.append((coro, responder))
     if not inbox.scheduled:

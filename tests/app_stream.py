@@ -144,6 +144,18 @@ def sse_sync():
     return EventSourceResponse(iter(["a", {"event": "e", "data": "b"}]))
 
 
+@app.get("/gc/hang")
+async def gc_hang():
+    """waits on a future nothing else refers to: only veloapi's own reference keeps the task"""
+    await asyncio.get_running_loop().create_future()
+
+
+@app.get("/gc/collect")
+def gc_collect() -> dict:
+    import gc
+    return {"collected": gc.collect()}
+
+
 # ---------------------------------------------------------------- upstream + proxy
 
 @app.post("/up/sse")
