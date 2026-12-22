@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Yomu · อ่านมังงะ (เว็บทดสอบ)</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📖</text></svg>">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="min-h-screen bg-stone-950 text-stone-100 antialiased">
+  <div class="bg-amber-500/90 text-stone-950 text-center text-xs py-1 px-2" id="banner-note">
+    เว็บทดสอบภายในเท่านั้น · ข้อมูลมังงะและหน้าปกจาก AniList · หน้ามังงะเป็นภาพจำลอง ไม่ใช่สแกนจริง
+  </div>
+  <header id="top" class="sticky top-0 z-30 bg-stone-950/90 backdrop-blur border-b border-white/5">
+    <div class="max-w-7xl mx-auto px-4 h-14 flex items-center gap-4">
+      <a href="#/" class="font-extrabold text-xl tracking-tight shrink-0"><span class="text-rose-400">読</span> Yomu</a>
+      <nav class="hidden md:flex items-center gap-1 text-sm">
+        <a href="#/" class="nav-link">หน้าแรก</a>
+        <a href="#/browse" class="nav-link">ค้นหา/หมวดหมู่</a>
+        <a href="#/my" class="nav-link">ชั้นหนังสือของฉัน</a>
+      </nav>
+      <form id="quick-search" class="ml-auto flex-1 max-w-xs">
+        <input name="q" type="search" placeholder="ค้นหามังงะ…" autocomplete="off"
+               class="w-full bg-white/5 border border-white/10 rounded-full px-4 py-1.5 text-sm focus:outline-none focus:border-rose-400">
+      </form>
+      <div id="account" class="text-sm shrink-0"></div>
+    </div>
+  </header>
+  <main id="view" class="max-w-7xl mx-auto px-4 py-6"></main>
+  <div id="toast" class="hidden fixed bottom-4 left-1/2 -translate-x-1/2 bg-stone-800 text-sm px-4 py-2 rounded-lg shadow-lg z-50"></div>
+  <script src="/_velo/img.js" onerror="window.veloImgMissing=true"></script>
+  <script src="app.js"></script>
+</body>
+</html>

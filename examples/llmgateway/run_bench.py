@@ -25,7 +25,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 EXE = ".exe" if os.name == "nt" else ""
 BIN = HERE / "bench" / "target" / "release"
-PY = {"314": ROOT / ".venv" / "Scripts" / "python.exe", "314t": ROOT / ".venv-ft" / "Scripts" / "python.exe"}
+BIN_DIR = "Scripts" if os.name == "nt" else "bin"
+PY = {"314": ROOT / ".venv" / BIN_DIR / f"python{EXE}", "314t": ROOT / ".venv-ft" / BIN_DIR / f"python{EXE}"}
 MOCK_PORT, GW_PORT = 9200, 8790
 TTFT_MS = int(os.environ.get("TTFT_MS", "300"))
 TPS = float(os.environ.get("TPS", "25"))

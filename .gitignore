@@ -36,3 +36,11 @@ examples/llmgateway/bench-trial.jsonl
 examples/iot/loadgen/target/
 examples/iot/.server-*.log
 examples/iot/bench-results.jsonl
+# manga example: AniList metadata, covers and generated pages (internal data)
+examples/manga/seed/
+examples/manga/*.db
+examples/manga/*.db-wal
+examples/manga/*.db-shm
+examples/manga/.image-cache/
+examples/manga/.server-*.log
+examples/manga/bench-results.jsonl
