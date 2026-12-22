@@ -145,7 +145,7 @@ async def genres():
 
 ## 5. ยังไม่มี
 
-WebSocket, HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า), form และ file upload,
+HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า), form และ file upload,
 ตัวช่วยจัดการ cookie, background tasks, `TestClient`, `dependencies=` ระดับ router
 
 ## 6. ใช้ workers หรือ threads?

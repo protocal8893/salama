@@ -11,6 +11,7 @@ veloapi run main:app --reload       # then open http://127.0.0.1:8000/docs
 
 - Quickstart: [English](docs/quickstart.md) · [ภาษาไทย](docs/quickstart.th.md)
 - Moving from FastAPI: [English](docs/migrate-from-fastapi.md) · [ภาษาไทย](docs/migrate-from-fastapi.th.md)
+- WebSockets: [English](docs/websocket.md) · [ภาษาไทย](docs/websocket.th.md)
 
 > Status: alpha prototype. The rest of this page (in Thai) covers the design and benchmarks.
 
@@ -64,6 +65,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
   - แปลงครั้งแรก (โปสเตอร์ 460px, กว้าง 256): JPEG 9 ms, WebP 15 ms, AVIF 360 ms (กว้าง 512: AVIF 1.3 วิ จึงทำเบื้องหลังและส่ง WebP ไปก่อน)
 - **CORS ทำใน Rust** (`app.add_cors(...)`): ตอบ preflight และเติม header โดยไม่เรียก Python
 - `@app.middleware("http")` แบบ FastAPI (`request, call_next`) รันใน Python จึงเป็น "ทางช้า" และไม่ครอบ 404/422 ที่ Rust ตอบเอง
+- **WebSocket** (`@app.websocket`, `WebSocket`, `WebSocketDisconnect` แบบ FastAPI) socket อยู่ใน Rust: ping/pong, idle timeout, จำกัดขนาดข้อความ, คิวส่งต่อ connection พร้อมนโยบาย client ช้า (drop/close/wait), ตรวจ Origin และ `publish(topic, ...)` ที่กระจายให้ผู้ subscribe ทุกคนใน Rust (ข้าม worker ได้) ดู docs/websocket.th.md และ examples/iot
 - `app.run(workers=N)`: หลาย process ใช้ socket ที่ฟังอยู่ตัวเดียวกัน (ทำงานบน Linux และ Windows) worker จะปิดตัวเองถ้า process หลักตาย
 
 ### ตัวอย่างโค้ด
@@ -201,7 +203,7 @@ python bench\run_bench.py --python .venv\Scripts\python.exe --cores 2 --duration
 บน Windows สคริปต์จะไม่ล็อกคอร์ (ไม่มี `taskset`) และ uvicorn จะใช้ asyncio แทน uvloop ผลจึงแกว่งกว่าบน Linux
 
 ## ข้อจำกัดของต้นแบบ
-- HTTP/1.1 เท่านั้น ไม่มี TLS / HTTP/2 / WebSocket
+- HTTP/1.1 + WebSocket เท่านั้น ไม่มี TLS / HTTP/2
 - ยังไม่มี cookies, form, file upload, GZip, static files
 - `Request.body` อ่านเป็นก้อนเดียว (ยังไม่ stream)
 - โหมดหลาย process ใช้ socket เดียวกัน บน Linux การกระจายงานไปแต่ละ process อาจไม่เท่ากันเมื่อโหลดต่ำ

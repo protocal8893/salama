@@ -58,6 +58,7 @@ except Exception:  # running from a source checkout
 
 __all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
+           "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
 
 _REQ = "__velo_request__"  # hidden plan parameter used by middleware
@@ -421,6 +422,185 @@ class ProxyStream:
         self.on_done = on_done
 
 
+# ------------------------------------------------------------------ WebSockets
+
+class WebSocketDisconnect(Exception):
+    """The client closed the connection (or it was lost: code 1006)."""
+
+    def __init__(self, code: int = 1000, reason: str = ""):
+        super().__init__(f"WebSocket closed ({code}{': ' + reason if reason else ''})")
+        self.code, self.reason = code, reason
+
+
+class WebSocket:
+    """A WebSocket connection, as given to an `@app.websocket` handler (like FastAPI's).
+
+        @app.websocket("/ws/{room}")
+        async def chat(ws: WebSocket, room: str):
+            await ws.accept()
+            ws.subscribe(room)                      # receive what is published to the room
+            async for text in ws.iter_text():       # until the client disconnects
+                ws.publish(room, text)              # to everyone else in the room, sent from Rust
+
+    Rust owns the socket: it answers pings, sends its own, applies the route's message size
+    limit and idle timeout, and queues outgoing messages (see `@app.websocket` for what
+    happens when a client reads too slowly)."""
+
+    def __init__(self, request):
+        self._req = request
+        self._c = request._ws()
+        self.headers = request.headers
+        self.query_params = request.query_params
+        self.path_params = request.path_params
+        self.url_path = request.path
+
+    def __repr__(self) -> str:
+        return f"<WebSocket {self.url_path} #{self._c.id()}>"
+
+    @property
+    def id(self) -> int:
+        """A number unique to this connection (in this process)."""
+        return self._c.id()
+
+    async def accept(self, subprotocol: str | None = None) -> None:
+        self._c.accept(subprotocol)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        """Close the connection. Before accept(): refuse it (the client gets HTTP 403)."""
+        self._c.close(code, reason)
+
+    async def _recv(self):
+        c = self._c
+        while True:
+            m = c.try_recv()
+            if m is not None:
+                return m
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            c.wait_recv(loop, fut, _set_result)
+            await fut
+
+    async def receive(self) -> dict:
+        """{"type": "websocket.receive", "text" or "bytes": ...} or {"type": "websocket.disconnect", "code": ...}"""
+        kind, v = await self._recv()
+        if kind == "close":
+            return {"type": "websocket.disconnect", "code": v[0], "reason": v[1]}
+        return {"type": "websocket.receive", kind: v}
+
+    async def receive_text(self) -> str:
+        kind, v = await self._recv()
+        if kind == "close":
+            raise WebSocketDisconnect(*v)
+        return v if kind == "text" else v.decode()
+
+    async def receive_bytes(self) -> bytes:
+        kind, v = await self._recv()
+        if kind == "close":
+            raise WebSocketDisconnect(*v)
+        return v if kind == "bytes" else v.encode()
+
+    async def receive_json(self) -> Any:
+        return _json.loads(await self.receive_text())
+
+    async def iter_text(self):
+        """Messages until the client disconnects (then the loop just ends)."""
+        try:
+            while True:
+                yield await self.receive_text()
+        except WebSocketDisconnect:
+            return
+
+    async def iter_bytes(self):
+        try:
+            while True:
+                yield await self.receive_bytes()
+        except WebSocketDisconnect:
+            return
+
+    async def iter_json(self):
+        try:
+            while True:
+                yield await self.receive_json()
+        except WebSocketDisconnect:
+            return
+
+    async def _send(self, data, text: bool) -> None:
+        r = self._c.send(data, text)
+        if r == 0 or r == 3:  # queued, or dropped by slow="drop"
+            return
+        if r == 1:  # slow="wait": wait for room in the queue
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._c.send_wait(data, text, loop, fut, _set_result)
+            if await fut:
+                return
+        raise WebSocketDisconnect(1008 if r == 4 else 1006)
+
+    async def send_text(self, data: str) -> None:
+        await self._send(data, True)
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self._send(bytes(data), False)
+
+    async def send_json(self, data: Any) -> None:
+        await self._send(_json.dumps(data, separators=(",", ":"), ensure_ascii=False), True)
+
+    def subscribe(self, topic: str) -> None:
+        """Messages published to `topic` (publish()) are sent to this connection, by Rust."""
+        self._c.subscribe(str(topic))
+
+    def unsubscribe(self, topic: str) -> None:
+        self._c.unsubscribe(str(topic))
+
+    def publish(self, topic: str, data, include_self: bool = False) -> int:
+        """Send `data` (str, bytes, or anything JSON) to every subscriber of `topic` except this
+        connection (unless include_self). See veloapi.publish."""
+        return publish(topic, data, _skip=None if include_self else self)
+
+    @property
+    def dropped(self) -> int:
+        """Messages not delivered to this client because it read too slowly."""
+        return self._c.dropped()
+
+
+def _ws_payload(data) -> tuple:
+    if isinstance(data, str):
+        return data, True
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data), False
+    return _json.dumps(data, separators=(",", ":"), ensure_ascii=False), True
+
+
+def publish(topic: str, data, _skip: "WebSocket | None" = None) -> int:
+    """Send `data` (str, bytes, or anything JSON) to every WebSocket subscribed to `topic`.
+
+    The message is framed once and handed to a Rust task that puts it in each subscriber's send
+    queue, without the GIL; publish() returns at once. A subscriber whose queue is full misses it
+    (publish never waits for a slow client). Messages to a topic arrive in the order published.
+    With workers=N it reaches the other workers' subscribers too (through the master process).
+    Returns how many subscribers in this process it is sent to."""
+    payload, text = _ws_payload(data)
+    if _skip is not None:
+        sent = _skip._c.publish(str(topic), payload, text, False)
+    else:
+        sent = velo_core.ws_publish(str(topic), payload, text)
+    _bus_send(("__ws__", str(topic), payload, text))
+    return sent
+
+
+def topics() -> dict:
+    """Subscribers per topic in this process."""
+    return dict(velo_core.ws_topic_sizes())
+
+
+def websocket_stats() -> dict:
+    """This process's WebSockets: open now, accepted since start, messages dropped for slow
+    clients. (Open WebSockets are limited by Velo(max_connections=...), counted apart from
+    HTTP connections; over the limit a new one gets HTTP 503.)"""
+    open_, accepted, dropped = velo_core.ws_stats()
+    return {"open": open_, "accepted": accepted, "dropped": dropped}
+
+
 class VeloError(Exception):
     """A mistake in the app found at startup. The message names the function and the fix."""
 
@@ -497,9 +677,13 @@ def _bus_receive(conn) -> None:
     """Worker thread: apply invalidations made by the other workers."""
     while True:
         try:
-            path, prefix = conn.recv()
+            msg = conn.recv()
         except (EOFError, OSError):
             return
+        if len(msg) == 4 and msg[0] == "__ws__":  # publish() in another worker
+            velo_core.ws_publish(msg[1], msg[2], msg[3])
+            continue
+        path, prefix = msg
         velo_core.cache_invalidate(path, prefix)
 
 
@@ -1149,8 +1333,18 @@ class APIRouter:
 
     def include_router(self, router: "APIRouter", prefix: str = "", tags: list[str] | None = None) -> None:
         for method, path, fn, kw in router._entries:
+            if method == "WEBSOCKET":
+                self._entries.append((method, _join_path(prefix, router.prefix, path), fn, kw))
+                continue
             route_tags = list(tags or []) + router.tags + list(kw.get("tags") or [])
             self._entries.append((method, _join_path(prefix, router.prefix, path), fn, {**kw, "tags": route_tags}))
+
+    def websocket(self, path: str, **kw):
+        """Like Velo.websocket."""
+        def decorator(fn: Callable) -> Callable:
+            self._entries.append(("WEBSOCKET", path, fn, kw))
+            return fn
+        return decorator
 
 
 class Velo:
@@ -1275,10 +1469,66 @@ class Velo:
     def delete(self, path: str, **kw):
         return self.route("DELETE", path, **kw)
 
+    def websocket(self, path: str, *, max_message: int = 1 << 20, queue: int = 256, slow: str = "drop",
+                  ping_interval: float = 20, idle_timeout: float = 60, origins: list[str] | None = None,
+                  inbox: int = 64):
+        """Register a WebSocket handler: `async def handler(ws: WebSocket, ...)`. Path, query
+        and header parameters work as in other routes (checked before the handler runs).
+
+        - max_message: bytes; a bigger message closes the connection (1009)
+        - queue: outgoing messages waiting for this client; when full, `slow` decides:
+          "drop" (default) the new message is dropped (live data: the next one replaces it),
+          "close" the client is disconnected (1008), "wait" send_*() waits for room
+          (publish() never waits: a full subscriber misses that message)
+        - ping_interval: seconds between pings; idle_timeout: close after this long without
+          anything from the client (0 = never)
+        - origins: allowed Origin headers (browser clients), e.g. ["https://example.com"];
+          None = any
+        - inbox: received messages waiting for the handler; when full Rust stops reading, so
+          a fast sender is slowed by TCP instead of filling memory"""
+        if slow not in ("drop", "close", "wait"):
+            raise VeloError(f"websocket {path}: slow={slow!r}: use 'drop', 'close' or 'wait'")
+        spec = (int(max_message), int(queue), slow, float(ping_interval or 0), float(idle_timeout or 0),
+                [o.lower() for o in (origins or [])], int(inbox))
+
+        def decorator(fn: Callable) -> Callable:
+            if not inspect.iscoroutinefunction(fn):
+                raise VeloError(f"{fn.__name__}(): a websocket handler must be `async def`")
+            hints = typing.get_type_hints(fn)
+            ws_names = [n for n in inspect.signature(fn).parameters
+                        if _unwrap_optional(hints.get(n, str))[0] is WebSocket]
+            if not ws_names:
+                raise VeloError(f"{fn.__name__}(): add a parameter `ws: WebSocket` to the websocket handler")
+            for m, p, *_, other in self._routes:
+                if m == "WEBSOCKET" and p == path:
+                    raise VeloError(f"{fn.__name__}(): websocket {path} is already handled by {other}()")
+            plan, deps = self._plan(path, fn)
+            handler = fn
+            if deps:
+                handler, _ = self._with_dependencies(fn, deps)
+
+            async def ws_handler(**kw):
+                for n in ws_names:
+                    kw[n] = WebSocket(kw[n])
+                try:
+                    await handler(**kw)
+                except WebSocketDisconnect:  # the client left: a normal end, as in Starlette
+                    pass
+
+            self._routes.append(("WEBSOCKET", path, ws_handler, plan, True, fn.__name__))
+            self._meta[("WEBSOCKET", path)] = {"tags": [], "summary": None, "status_code": 101, "response": None,
+                                               "doc": inspect.getdoc(fn), "cache": 0.0, "vary": [], "ws": spec}
+            return fn
+
+        return decorator
+
     def include_router(self, router: "APIRouter", prefix: str = "", tags: list[str] | None = None) -> None:
         """Add every route of `router` (like FastAPI's app.include_router)."""
         for method, path, fn, kw in router._entries:
             full = _join_path(prefix, router.prefix, path)
+            if method == "WEBSOCKET":
+                self.websocket(full, **kw)(fn)
+                continue
             route_tags = list(tags or []) + router.tags + list(kw.get("tags") or [])
             self.route(method, full, **{**kw, "tags": route_tags})(fn)
 
@@ -1474,7 +1724,7 @@ class Velo:
                 continue
             seen.add(name)
             inner, optional = _unwrap_optional(tp)
-            if inner is Request:
+            if inner is Request or inner is WebSocket:
                 plan.append((name, "request", "any", False, None))
                 continue
             source = None
@@ -1589,6 +1839,8 @@ class Velo:
     def openapi(self) -> dict:
         paths: dict[str, dict] = {}
         for method, path, _, plan, _, name in self._routes:
+            if method == "WEBSOCKET":  # not part of OpenAPI
+                continue
             meta = self._meta.get((method, path), {})
             code = str(meta.get("status_code", 200))
             ok: dict[str, Any] = {"description": http.HTTPStatus(int(code)).phrase if code.isdigit() else "OK"}
@@ -1699,9 +1951,10 @@ class Velo:
                 print(f"veloapi: warning: middleware does not run for answers served from the response cache "
                       f"({', '.join(cached[:3])}{'...' if len(cached) > 3 else ''}); do not rely on middleware "
                       f"for access control on cache= routes", file=sys.stderr)
-            routes = [self._with_middleware(r) for r in routes]
+            routes = [r if r[0] == "WEBSOCKET" else self._with_middleware(r) for r in routes]
         routes = [(*r[:5], self._meta.get((r[0], r[1]), {}).get("cache", 0.0),
-                   self._meta.get((r[0], r[1]), {}).get("vary", [])) for r in routes]
+                   self._meta.get((r[0], r[1]), {}).get("vary", []),
+                   self._meta.get((r[0], r[1]), {}).get("ws")) for r in routes]
         velo_core.cache_configure(*self._cache_limits)
         taken = {(r[0], r[1]) for r in routes}
         if ("GET", "/openapi.json") not in taken:

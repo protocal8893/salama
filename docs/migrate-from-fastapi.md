@@ -155,7 +155,7 @@ violation). `VELO_PG_THREADS` sets the driver's threads (default: half the CPUs)
 
 ## 5. Not available yet
 
-WebSocket, HTTP/2, TLS (put a proxy such as nginx or Caddy in front), forms and file upload,
+HTTP/2, TLS (put a proxy such as nginx or Caddy in front), forms and file upload,
 cookies helpers, background tasks, `TestClient`, router-level `dependencies=`.
 
 ## 6. Workers or threads?

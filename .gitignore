@@ -33,3 +33,6 @@ examples/llmgateway/bench/target/
 examples/llmgateway/.server-*.log
 examples/llmgateway/bench-results.jsonl
 examples/llmgateway/bench-trial.jsonl
+examples/iot/loadgen/target/
+examples/iot/.server-*.log
+examples/iot/bench-results.jsonl

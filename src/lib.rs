@@ -8,6 +8,7 @@
 mod images;
 mod pg;
 mod stream;
+mod ws;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -24,7 +25,7 @@ use std::time::UNIX_EPOCH;
 use hyper::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, COOKIE, PROXY_AUTHORIZATION,
     SET_COOKIE, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
-    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, VARY,
+    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, ORIGIN, UPGRADE, VARY,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -120,6 +121,8 @@ struct Route {
     cache_ttl: Option<Duration>,
     /// `vary=`: request headers that are part of the cache key
     vary: Vec<HeaderName>,
+    /// a WebSocket route (`@app.websocket`)
+    ws: Option<ws::WsCfg>,
 }
 
 struct App {
@@ -849,6 +852,12 @@ fn build_app(
         let cache_secs: f64 = if t.len() > 5 { t.get_item(5)?.extract()? } else { 0.0 };
         let cache_ttl = (cache_secs > 0.0 && method == "GET").then(|| Duration::from_secs_f64(cache_secs));
         let vary_names: Vec<String> = if t.len() > 6 { t.get_item(6)?.extract()? } else { Vec::new() };
+        // optional: (.., websocket settings)
+        let ws_cfg = if t.len() > 7 && !t.get_item(7)?.is_none() {
+            Some(ws::cfg_from_spec(t.get_item(7)?.extract()?)?)
+        } else {
+            None
+        };
         let vary = vary_names
             .iter()
             .map(|n| HeaderName::from_bytes(n.to_ascii_lowercase().as_bytes()).map_err(|e| PyValueError::new_err(format!("vary {n:?}: {e}"))))
@@ -865,6 +874,7 @@ fn build_app(
             needs_request: has(Source::Request),
             cache_ttl,
             vary,
+            ws: ws_cfg,
             handler,
             params,
         };
@@ -897,6 +907,7 @@ struct ReqData {
     headers: Vec<(String, String)>,
     path_params: Vec<(String, String)>,
     body: Bytes,
+    ws: Option<Arc<ws::WsShared>>,
 }
 
 #[pyclass(frozen, name = "Request", module = "velo")]
@@ -906,6 +917,14 @@ struct PyRequest {
 
 #[pymethods]
 impl PyRequest {
+    /// the WebSocket of a websocket route (used by veloapi.WebSocket)
+    fn _ws(&self) -> PyResult<ws::WsConn> {
+        match &self.d.ws {
+            Some(sh) => Ok(ws::WsConn { sh: sh.clone() }),
+            None => Err(PyRuntimeError::new_err("not a WebSocket request")),
+        }
+    }
+
     #[getter]
     fn method(&self) -> &str {
         &self.d.method
@@ -1571,17 +1590,40 @@ async fn handle_with_cors(app: Arc<App>, req: Request<Incoming>) -> Result<Resp,
     Ok(resp)
 }
 
-async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallible> {
-    let Some(router) = app.routers.get(req.method()) else {
-        return Ok(not_found(&app, &req).await);
-    };
+async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
     let path = req.uri().path().to_owned();
-    let Ok(matched) = router.at(&path) else {
-        return Ok(not_found(&app, &req).await);
+    // a WebSocket upgrade goes to the @app.websocket route of the path, if there is one
+    let is_upgrade = req.headers().get(UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let ws_match = if is_upgrade {
+        app.routers.get(&*ws::WS_METHOD).and_then(|r| r.at(&path).ok()).map(|m| {
+            (*m.value, m.params.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect::<Vec<_>>())
+        })
+    } else {
+        None
     };
-    let route = &app.routes[*matched.value];
+    let (route_ix, raw_params) = match ws_match {
+        Some(m) => m,
+        None => {
+            let Some(router) = app.routers.get(req.method()) else {
+                return Ok(not_found(&app, &req).await);
+            };
+            let Ok(matched) = router.at(&path) else {
+                return Ok(not_found(&app, &req).await);
+            };
+            (*matched.value, matched.params.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
+        }
+    };
+    let route = &app.routes[route_ix];
+    // WebSocket: check the handshake now; the handler decides (accept) later
+    let ws_up = match &route.ws {
+        Some(cfg) => match ws::check_request(&req, cfg, app.limits.max_connections) {
+            Ok(key) => Some((key, hyper::upgrade::on(&mut req))),
+            Err(r) => return Ok(r),
+        },
+        None => None,
+    };
     let path_params: Vec<(String, String)> =
-        matched.params.iter().map(|(k, v)| (k.to_owned(), percent_decode(v))).collect();
+        raw_params.iter().map(|(k, v)| (k.clone(), percent_decode(v))).collect();
 
     // Only parse what this route's plan says the handler uses.
     let query = if route.needs_query {
@@ -1612,7 +1654,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
     } else {
         (String::new(), String::new())
     };
-    let bytes = if route.needs_body || route.needs_request {
+    let bytes = if (route.needs_body || route.needs_request) && route.ws.is_none() {
         let lim = app.limits;
         let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         if declared.is_some_and(|n| n > lim.max_body as u64) {
@@ -1701,6 +1743,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
         return Ok(validation_response(errs));
     }
 
+    let ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
     let req_data = if route.needs_request {
         Some(Arc::new(ReqData {
             method,
@@ -1709,6 +1752,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
             headers: raw_headers,
             path_params,
             body: bytes,
+            ws: ws_conn.as_ref().map(|(sh, _)| sh.clone()),
         }))
     } else {
         None
@@ -1718,6 +1762,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
     // Python only runs the handler and hands back its result.
     if route.is_async {
         let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
+        let ws_parts = ws_conn.map(|(_, pending)| pending).zip(ws_up);
         let submitted = Python::attach(|py| -> PyResult<()> {
             let kwargs = build_kwargs(py, route, &values, req_data)?;
             let coro = route.handler.bind(py).call((), Some(&kwargs))?;
@@ -1728,6 +1773,9 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Result<Resp, Infallibl
         });
         if let Err(e) = submitted {
             return Ok(Python::attach(|py| error_response(py, e)));
+        }
+        if let Some((pending, (key, on_upgrade))) = ws_parts {
+            return Ok(ws::handshake(pending, key, on_upgrade, rx).await);
         }
         let r = rx.await.unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
         return Ok(settle(r).await);
@@ -2181,6 +2229,7 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
                 // also closes idle keep-alive connections that send nothing for this long
                 .header_read_timeout(timeout)
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
@@ -2271,6 +2320,10 @@ fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(images::image_transform, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_pool, m)?)?;
     m.add_class::<stream::StreamSink>()?;
+    m.add_class::<ws::WsConn>()?;
+    m.add_function(wrap_pyfunction!(ws::ws_publish, m)?)?;
+    m.add_function(wrap_pyfunction!(ws::ws_topic_sizes, m)?)?;
+    m.add_function(wrap_pyfunction!(ws::ws_stats, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_query, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_acquire, m)?)?;
     m.add_function(wrap_pyfunction!(pg::pg_release, m)?)?;

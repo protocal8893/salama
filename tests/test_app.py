@@ -1196,6 +1196,8 @@ def main() -> None:
         pg_tests(check)
     lifespan_tests(check)
     stream_tests(check)
+    from ws_tests import ws_tests
+    ws_tests(check, start, call, ROOT)
     cli_tests(check)
 
     print("all passed" if not failures else f"{failures} failed")
