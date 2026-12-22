@@ -66,6 +66,7 @@ ANIME_DETAIL = (
     "(SELECT min(e.id) FROM episodes e WHERE e.anime_id = a.id AND e.number = 1) AS first_episode_id "
     "FROM anime a WHERE a.id = $1")
 ANIME_EXISTS = "SELECT id FROM anime WHERE id = $1"
+ANIMES_EXIST = "SELECT id FROM anime WHERE id = ANY($1)"  # the same for many requests at once (veloapi.Loader)
 WATCHLIST_STATUS = "SELECT status FROM watchlist WHERE user_id = $1 AND anime_id = $2"
 EPISODES = ("SELECT id, number, title, duration_sec, aired_at, views FROM episodes WHERE anime_id = $1 "
             "ORDER BY number")
@@ -113,6 +114,7 @@ EPISODE_NEIGHBOURS = ("SELECT id, number FROM episodes WHERE anime_id = $1 AND (
                       "ORDER BY number")
 EPISODE_PROGRESS = "SELECT progress_sec, completed FROM watch_history WHERE user_id = $1 AND episode_id = $2"
 EPISODE_DURATION = "SELECT duration_sec FROM episodes WHERE id = $1"
+EPISODE_DURATIONS = "SELECT id, duration_sec FROM episodes WHERE id = ANY($1)"
 COMMENTS = ("SELECT c.id, c.parent_id, c.text, c.created_at, u.username, u.display_name, COUNT(*) OVER () AS total "
             "FROM comments c JOIN users u ON u.id = c.user_id WHERE c.episode_id = $1 "
             "ORDER BY c.created_at DESC, c.id DESC LIMIT $2 OFFSET $3")

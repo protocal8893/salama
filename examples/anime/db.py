@@ -117,6 +117,12 @@ class RustPgDB:
     async def execute(self, sql: str, *args) -> None:
         await self.db.execute(sql, *_pg_args(args))
 
+    def loader(self, sql: str, **kw):
+        """See veloapi.Loader. Usable before start(): it only calls fetch(), when there are keys."""
+        from veloapi import Loader
+
+        return Loader(self, sql, (), kw.get("key", "id"), kw.get("many", False), 1000)
+
     async def fetch_json(self, sql: str, *args):
         return await self.db.fetch_json(sql, *_pg_args(args))
 

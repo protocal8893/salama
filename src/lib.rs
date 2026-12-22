@@ -8,6 +8,7 @@
 mod images;
 mod pg;
 mod stream;
+mod tls;
 mod ws;
 
 use std::collections::HashMap;

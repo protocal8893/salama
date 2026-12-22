@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import os
 import re
 import time
 from typing import Literal
@@ -182,6 +183,24 @@ def make_router(fw, cache: bool = False, invalidate=None):
     # rows that go out unchanged are encoded to JSON in Rust (veloapi + ANIME_DRIVER=rust)
     raw = fw.__name__ == "veloapi" and hasattr(DB, "fetch_json")
 
+    # Every page of an anime first checks that it exists, every progress save looks up the episode.
+    # ANIME_BATCH=1: requests that arrive together share one such query. Off by default: fewer
+    # queries, but no clear gain in requests/s here (loadtest/nplus1.py --site).
+    batch = fw.__name__ == "veloapi" and hasattr(DB, "loader") and os.environ.get("ANIME_BATCH", "0") == "1"
+    anime_loader = DB.loader(Q.ANIMES_EXIST) if batch else None
+    duration_loader = DB.loader(Q.EPISODE_DURATIONS) if batch else None
+
+    async def anime_exists(anime_id: int) -> bool:
+        if anime_loader is not None:
+            return await anime_loader.load(anime_id) is not None
+        return await DB.fetchval(Q.ANIME_EXISTS, anime_id) is not None
+
+    async def episode_duration(episode_id: int) -> int | None:
+        if duration_loader is not None:
+            row = await duration_loader.load(episode_id)
+            return row["duration_sec"] if row else None
+        return await DB.fetchval(Q.EPISODE_DURATION, episode_id)
+
     def C(path: str) -> dict:
         return {"cache": CACHE_TTL["/api" + path]} if cache else {}
 
@@ -199,7 +218,7 @@ def make_router(fw, cache: bool = False, invalidate=None):
         return user
 
     async def anime_or_404(anime_id: int = ID()) -> int:
-        if await DB.fetchval(Q.ANIME_EXISTS, anime_id) is None:
+        if not await anime_exists(anime_id):
             raise HTTPException(404, "Anime not found")
         return anime_id
 
@@ -372,7 +391,7 @@ def make_router(fw, cache: bool = False, invalidate=None):
 
     @api.post("/episodes/{episode_id}/comments", status_code=201, tags=["community"])
     async def post_comment(comment: CommentIn, episode_id: int = ID(), user: dict = Depends(current_user)) -> dict:
-        if await DB.fetchval(Q.EPISODE_DURATION, episode_id) is None:
+        if await episode_duration(episode_id) is None:
             raise HTTPException(404, "Episode not found")
         if comment.parent_id is not None:
             parent = await DB.fetchrow(Q.COMMENT_EPISODE, comment.parent_id)
@@ -487,7 +506,7 @@ def make_router(fw, cache: bool = False, invalidate=None):
 
     @api.post("/me/progress", tags=["me"])
     async def save_progress(body: ProgressIn, user: dict = Depends(current_user)) -> dict:
-        duration = await DB.fetchval(Q.EPISODE_DURATION, body.episode_id)
+        duration = await episode_duration(body.episode_id)
         if duration is None:
             raise HTTPException(404, "Episode not found")
         done = body.completed or body.position_sec >= duration * 0.9

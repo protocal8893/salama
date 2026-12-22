@@ -711,6 +711,122 @@ def pg_tests(check) -> None:
         p.wait()
 
 
+def pg_loader_tests(check) -> None:
+    """db.loader() and db.fetch_children(): how many queries they send, and who gets what."""
+    import asyncio
+    import threading
+
+    import veloapi
+
+    dsn = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
+    db = veloapi.Postgres(dsn, max_size=4)
+    sent: list[tuple] = []
+    real = db._q
+
+    def spy(mode, sql, args):
+        sent.append(args)
+        return real(mode, sql, args)
+
+    db._q = spy
+    users = db.loader("SELECT id, name FROM users WHERE id = ANY($1)")
+    ME = "SELECT x AS id, $2::text AS who FROM unnest($1::int[]) x"
+    KIDS = "SELECT p AS parent, c AS n FROM unnest($1::int[]) p, generate_series(1, $2::int) c WHERE p <> 3 ORDER BY c DESC"
+
+    def u(i):
+        return {"id": i, "name": f"user{i}"}
+
+    async def go():
+        out = {}
+
+        async def count(coro):
+            sent.clear()
+            return await coro, len(sent)
+
+        async def handler(i):  # like separate requests that arrive together
+            return await users.load(i)
+
+        out["together"] = await count(asyncio.gather(*(handler(i % 10 + 1) for i in range(100))))
+        out["keys sent"] = sorted(sent[0][0])
+        out["load_many"] = await count(users.load_many([3, 1, 99_999_999, 3, None]))
+        out["nothing"] = await count(users.load_many([]))
+        out["null key"] = await count(users.load(None))
+        out["asks again"] = [await count(users.load(1)), await count(users.load(1))]
+        a, b = await users.load_many([5, 5])
+        a["name"] = "changed"
+        out["own copies"] = b
+        out["max_batch"] = (await count(db.loader("SELECT id FROM users WHERE id = ANY($1)", max_batch=30).load_many(range(1, 101))))[1]
+        out["arguments"] = await db.loader(ME, "somchai").load(4)
+        many = db.loader(KIDS, 2, key="parent", many=True)
+        out["many"] = await count(many.load_many([1, 3, 1]))
+        out["text keys"] = await db.loader("SELECT id, name FROM users WHERE name = ANY($1)", key="name").load_many(["user7", "it's"])
+
+        # one impossible key (does not fit int4) fails alone
+        got = await asyncio.gather(*(users.load(k) for k in (1, 2**40, 2)), return_exceptions=True)
+        out["bad key"] = [g if isinstance(g, dict) else type(g).__name__ for g in got]
+        # a broken query fails everybody, once
+        sent.clear()
+        got = await asyncio.gather(*(db.loader("SELECT id FROM no_such_table WHERE id = ANY($1)").load(k) for k in (1,)),
+                                   *map(db.loader("SELECT id FROM no_such_table WHERE id = ANY($1)").load, (1, 2, 3)), return_exceptions=True)
+        out["broken query"] = ({getattr(g, "sqlstate", g) for g in got}, len(sent))
+        try:
+            await db.loader("SELECT name FROM users WHERE id = ANY($1)").load(1)
+        except ValueError as e:
+            out["no key column"] = "'id'" in str(e)
+        # a client that goes away does not take the others with it
+        t1, t2 = asyncio.create_task(users.load(1)), asyncio.create_task(users.load(2))
+        await asyncio.sleep(0)
+        t1.cancel()
+        out["cancelled"] = (await t2, t1.cancelled() or await asyncio.gather(t1, return_exceptions=True) != [u(1)])
+        async with db.transaction() as tx:  # on the transaction's connection: sees its own changes
+            await tx.execute("CREATE TEMP TABLE velo_l (id int, v int) ON COMMIT DROP")
+            await tx.execute("INSERT INTO velo_l VALUES (1, 10), (2, 20)")
+            out["transaction"] = await tx.loader("SELECT id, v FROM velo_l WHERE id = ANY($1)").load_many([2, 1])
+        parents = [{"id": 1}, {"id": 3}, {"id": 2}, {"id": 1}, {"id": None}]
+        same, n = await count(db.fetch_children(parents, "kids", KIDS, 2, key="parent"))
+        out["children"] = ([[k["n"] for k in p["kids"]] for p in parents], n, same is parents, parents[0]["kids"] is parents[3]["kids"])
+        out["children of none"] = await count(db.fetch_children([], "kids", KIDS, 2, key="parent"))
+        return out
+
+    out = asyncio.run(go())
+    check("loader: 100 loads of 10 keys at once are 1 query", (out["together"], out["keys sent"]),
+          (([u(i % 10 + 1) for i in range(100)], 1), list(range(1, 11))))
+    check("loader: load_many keeps the order; unknown and None keys are None", out["load_many"], ([u(3), u(1), None, u(3), None], 1))
+    check("loader: no keys, no query", (out["nothing"], out["null key"]), (([], 0), (None, 0)))
+    check("loader: nothing is cached between batches", out["asks again"], [(u(1), 1), (u(1), 1)])
+    check("loader: every caller has a dict of its own", out["own copies"], u(5))
+    check("loader: max_batch=30, 100 keys: 4 queries", out["max_batch"], 4)
+    check("loader: more arguments, text keys", (out["arguments"], out["text keys"]), ({"id": 4, "who": "somchai"}, [u(7), None]))
+    kids = [{"parent": 1, "n": 2}, {"parent": 1, "n": 1}]
+    check("loader: many=True gives lists", out["many"], ([kids, [], kids], 1))
+    check("loader: a key Postgres cannot take fails alone", out["bad key"], [u(1), "RuntimeError", u(2)])
+    check("loader: a broken query is not repeated per key", out["broken query"], ({"42P01"}, 2))
+    check("loader: a query without the key column is explained", out.get("no key column"), True)
+    check("loader: a cancelled caller does not affect the others", out["cancelled"], (u(2), True))
+    check("loader: in a transaction", out["transaction"], [{"id": 2, "v": 20}, {"id": 1, "v": 10}])
+    check("fetch_children: one query, order kept, [] without children", out["children"], ([[2, 1], [], [2, 1], [2, 1], []], 1, True, False))
+    check("fetch_children: no parents, no query", out["children of none"], ([], 0))
+
+    # one loader used from several threads (event loops) at the same time
+    good = []
+
+    def worker(k):
+        async def many():
+            for r in range(20):
+                ids = [k * 100 + r * 5 + i + 1 for i in range(50)]
+                if await users.load_many(ids) != [u(i) for i in ids]:
+                    return False
+            return True
+        good.append(asyncio.run(many()))
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    check("loader: shared by 8 threads", good, [True] * 8)
+    db.close()
+
+
 def lifespan_tests(check) -> None:
     """lifespan + on_loop_shutdown + on_shutdown run on Ctrl+C / SIGTERM, also in every worker."""
     import tempfile
@@ -1194,6 +1310,9 @@ def main() -> None:
     images_tests(check)
     if have_postgres():
         pg_tests(check)
+        pg_loader_tests(check)
+    from pg_tls import tls_tests
+    tls_tests(check)
     lifespan_tests(check)
     stream_tests(check)
     from ws_tests import ws_tests

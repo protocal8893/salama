@@ -42,6 +42,11 @@ Rust pool per process, size `ANIME_RUST_POOL`, default 20) instead of asyncpg (o
 loop). It works for both apps; on veloapi, rows that go out unchanged (/me, continue-watching,
 genres, studios) are encoded to JSON in Rust.
 
+The site's own endpoints have no N+1 queries (they join). `python loadtest/nplus1.py` shows what such
+queries cost on this data, on a page made for it. `ANIME_BATCH=1` (veloapi with the Rust driver) lets
+requests that arrive together share the "does this anime/episode exist" lookup. At 64 connections that
+took about 1.7-2.1 queries per request down to 1.1-1.4, with no clear change in requests/s, so it is off.
+
 Login tokens are signed with `ANIME_SECRET`. Without it each run makes a random secret (shared by
 its worker processes), so logins end when the server restarts; set it to keep them. The web page
 sends the token only to personal endpoints (`/me...`, `/anime/{id}`, episodes, writes), so public

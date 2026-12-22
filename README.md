@@ -11,6 +11,7 @@ veloapi run main:app --reload       # then open http://127.0.0.1:8000/docs
 
 - Quickstart: [English](docs/quickstart.md) · [ภาษาไทย](docs/quickstart.th.md)
 - Moving from FastAPI: [English](docs/migrate-from-fastapi.md) · [ภาษาไทย](docs/migrate-from-fastapi.th.md)
+- Postgres: [English](docs/database.md) · [ภาษาไทย](docs/database.th.md)
 - WebSockets: [English](docs/websocket.md) · [ภาษาไทย](docs/websocket.th.md)
 
 > Status: alpha prototype. The rest of this page (in Thai) covers the design and benchmarks.
@@ -58,7 +59,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 - `Request` object (`method`, `path`, `headers`, `query_params`, `path_params`, `body`, `json()`) แค่ประกาศพารามิเตอร์ชนิด `Request`
 - `Response`, `JSONResponse`, `PlainTextResponse` สำหรับตั้ง status code และ header เอง
 - **cache คำตอบใน Rust** (`@app.get(..., cache=30, vary=[...])`, `app.cache.invalidate/clear/stats`): คำขอซ้ำตอบโดยไม่เรียก Python (ดู docs/migrate-from-fastapi.th.md ข้อ 4)
-- **driver Postgres ใน Rust** (`veloapi.Postgres`: `fetch/fetchrow/fetchval/execute` แบบ asyncpg และ `fetch_json` ที่แปลงแถวเป็น JSON ใน Rust) pool เดียวใช้ร่วมทุกเธรด
+- **driver Postgres ใน Rust** (`veloapi.Postgres`: `fetch/fetchrow/fetchval/execute` แบบ asyncpg และ `fetch_json` ที่แปลงแถวเป็น JSON ใน Rust) pool เดียวใช้ร่วมทุกเธรด, เข้ารหัสด้วย TLS (`sslmode`, `sslrootcert` ใน DSN) และแก้ N+1 ด้วย `db.loader()` / `db.fetch_children()` (ดู docs/database.th.md)
 - **รูปภาพเร็วอัตโนมัติ** (`app.images("/img", directory=..., sources=[...])` + `img_tag()` / `veloImg()`): ย่อตามจอ เลือก AVIF/WebP ตาม browser เก็บ cache ใน memory และบนดิสก์ ทำใน Rust ทั้งหมด ดู docs/images.th.md
   - หน้าแรกเว็บอนิเมะ (39 รูป): 7.43 MB → 380 KB (AVIF) / 490 KB (WebP)
   - รูปที่อยู่ใน cache แล้ว: ~40,000 req/s, p50 0.9 ms (1 process)

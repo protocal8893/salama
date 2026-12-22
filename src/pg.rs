@@ -16,7 +16,6 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyTzInfo};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
-use tokio_postgres::NoTls;
 
 pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     // VELO_PG_THREADS, default half the CPUs (at least 2): they decode rows and build results
@@ -50,8 +49,8 @@ pub struct PgPool {
 #[pyfunction]
 #[pyo3(signature = (url, max_size = 16, decimal = false))]
 pub fn pg_pool(url: &str, max_size: usize, decimal: bool) -> PyResult<PgPool> {
-    let cfg: tokio_postgres::Config = url.parse().map_err(|e| PyValueError::new_err(format!("Postgres URL: {e}")))?;
-    let mgr = Manager::from_config(cfg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+    let (cfg, tls) = crate::tls::parse_dsn(url).map_err(|e| PyValueError::new_err(format!("Postgres URL: {e}")))?;
+    let mgr = Manager::from_config(cfg, tls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
     let _guard = RUNTIME.enter();
     // a database that is down or saturated gives errors after a while instead of hanging forever
     let pool = Pool::builder(mgr)
@@ -163,7 +162,14 @@ type Boxed = Box<dyn ToSql + Sync + Send>;
 
 /// Convert a parameter to what the prepared statement says that position expects.
 fn bind(p: &Param, ty: &Type) -> Result<Boxed, String> {
-    let bad = || format!("parameter {p:?} does not fit a Postgres {ty}");
+    let bad = || {
+        let mut shown = format!("{p:?}");
+        if let Some((cut, _)) = shown.char_indices().nth(200) {
+            shown.truncate(cut); // e.g. a long list
+            shown.push_str("...");
+        }
+        format!("parameter {shown} does not fit a Postgres {ty}")
+    };
     Ok(match (p, ty) {
         (Param::Null, _) => Box::new(Null),
         (Param::Bool(b), &Type::BOOL) => Box::new(*b),
@@ -560,10 +566,28 @@ async fn get_client(pool: &Pool) -> Result<deadpool_postgres::Client, Fail> {
         // safe because nothing was sent yet
         Err(deadpool_postgres::PoolError::Backend(_)) | Err(deadpool_postgres::PoolError::PostCreateHook(_)) => {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            pool.get().await.map_err(|e| Fail { msg: format!("Postgres connection: {e}"), unavailable: true })
+            pool.get().await.map_err(|e| connect_fail(&e))
         }
-        Err(e) => Err(Fail { msg: format!("Postgres connection: {e}"), unavailable: true }),
+        Err(e) => Err(connect_fail(&e)),
     }
+}
+
+/// tokio-postgres says only "error performing TLS handshake" or "db error": the reason (a wrong
+/// certificate, a wrong password) is in what caused it.
+fn connect_fail(e: &deadpool_postgres::PoolError) -> Fail {
+    let mut msg = match e {
+        deadpool_postgres::PoolError::Backend(e) => format!("Postgres connection: {}", pg_error(e)),
+        e => format!("Postgres connection: {e}"),
+    };
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if text != "db error" && !msg.contains(&text) {
+            let _ = write!(msg, ": {text}");
+        }
+        cause = c.source();
+    }
+    Fail { msg, unavailable: true }
 }
 
 /// A connection taken out of the pool for a transaction (`async with db.transaction()`): every

@@ -56,7 +56,7 @@ try:
 except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
-__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "Loader", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
            "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
            "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
@@ -1151,7 +1151,12 @@ class Postgres:
     Errors raise RuntimeError with the server's message and SQLSTATE."""
 
     def __init__(self, url: str, max_size: int = 16, numeric: str = "float"):
-        """numeric="decimal": numeric columns come back as exact decimal.Decimal (and as exact
+        """url: `postgresql://user:pass@host/db`, with TLS options as in libpq:
+        `?sslmode=disable|prefer|require|verify-ca|verify-full&sslrootcert=ca.pem` (the default,
+        prefer, encrypts when the server can but does not check who it is: use verify-full over a
+        network). A bad option or CA file raises ValueError here, not at the first query.
+
+        numeric="decimal": numeric columns come back as exact decimal.Decimal (and as exact
         numbers in fetch_json), as asyncpg does; the default "float" gives Python floats."""
         if numeric not in ("float", "decimal"):
             raise ValueError("numeric must be 'float' or 'decimal'")
@@ -1218,12 +1223,139 @@ class Postgres:
         """The first row as a JSON object (`null` when there is none)."""
         return RawJSON(await self._q(5, sql, args))
 
+    def loader(self, sql: str, *args, key: str = "id", many: bool = False, max_batch: int = 1000) -> "Loader":
+        """Lookups by key that travel together: see `Loader`. `sql` takes the list of keys as $1
+        (and `args`, when there are any, as $2, $3...):
+
+            users = db.loader("SELECT id, name FROM users WHERE id = ANY($1)")
+            user = await users.load(7)                      # dict or None"""
+        return Loader(self, sql, args, key, many, max_batch)
+
+    async def fetch_children(self, parents: list[dict], into: str, sql: str, *args, key: str,
+                             parent_key: str = "id") -> list[dict]:
+        """Adds to every parent the list of its child rows, with one query for all of them:
+
+            posts = await db.fetch("SELECT id, title FROM posts LIMIT 50")
+            await db.fetch_children(posts, "comments",
+                "SELECT post_id, text FROM comments WHERE post_id = ANY($1) ORDER BY id", key="post_id")
+
+        `key` is the child column that holds the parent's `parent_key`. Children keep the order of
+        the query; a parent without any gets []. More arguments go to $2, $3... Returns `parents`."""
+        keys = list(dict.fromkeys(p[parent_key] for p in parents if p[parent_key] is not None))
+        groups = _by_key(await self.fetch(sql, keys, *args), key, True) if keys else {}
+        for p in parents:
+            p[into] = list(groups.get(p[parent_key], ()))  # a list of its own, also for equal keys
+        return parents
+
     def status(self) -> dict:
         size, available, waiting = self._pool.status()
         return {"size": size, "available": available, "waiting": waiting}
 
     def close(self) -> None:
         self._pool.close()
+
+
+def _by_key(rows: list[dict], key: str, many: bool) -> dict:
+    """key value -> row, or -> list of rows."""
+    if rows and key not in rows[0]:
+        raise ValueError(f"the query must return the key column {key!r} (it returns {', '.join(rows[0])})")
+    if not many:
+        return {r[key]: r for r in rows}
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r[key], []).append(r)
+    return out
+
+
+class Loader:
+    """Turns many lookups by key into one query (what GraphQL people call a DataLoader). Made by
+    `db.loader(sql, key="id")`.
+
+    `load(key)` calls made at about the same time, in one handler (`asyncio.gather`) or in different
+    requests on the same event loop, are collected and sent as one `WHERE id = ANY($1)`. A key asked
+    for several times is sent once. Nothing is remembered after the answer: the next `load` asks the
+    database again, so there are no stale rows and one loader can live as long as the app.
+
+    many=False: each key gives its row (dict), or None. many=True: the list of its rows, maybe [].
+    Every caller gets dicts of its own, so changing them is safe. Keys are int or str, of the type
+    the key column comes back as; load(None) is None (or []) without a query."""
+
+    __slots__ = ("_db", "_sql", "_args", "_key", "_many", "_max", "_local")
+
+    def __init__(self, db: "Postgres", sql: str, args: tuple, key: str, many: bool, max_batch: int):
+        if "$1" not in sql:
+            raise ValueError("a loader's SQL takes the list of keys as $1, e.g. WHERE id = ANY($1)")
+        if max_batch < 1:
+            raise ValueError("max_batch must be at least 1")
+        self._db, self._sql, self._args, self._key, self._many, self._max = db, sql, args, key, many, max_batch
+        self._local = threading.local()  # the open batch of each event loop (one per thread)
+
+    def _enqueue(self, key) -> asyncio.Future:
+        loop = asyncio.get_running_loop()
+        if key is None:  # e.g. an optional foreign key
+            fut = loop.create_future()
+            fut.set_result([] if self._many else None)
+            return fut
+        batch = getattr(self._local, "batch", None)
+        if batch is None or batch[0] is not loop or len(batch[1]) >= self._max:
+            batch = self._local.batch = (loop, {})
+            # runs after everything that is ready now, so all of it can join
+            loop.call_soon(self._send, batch)
+        fut = loop.create_future()
+        batch[1].setdefault(key, []).append(fut)
+        return fut
+
+    def _send(self, batch: tuple) -> None:
+        if getattr(self._local, "batch", None) is batch:
+            self._local.batch = None
+        _keep(batch[0].create_task(self._run(batch[1])))
+
+    async def _run(self, waiting: dict) -> None:
+        # nobody waits any more for keys whose callers were all cancelled
+        waiting = {k: f for k, futs in waiting.items() if (f := [x for x in futs if not x.done()])}
+        if not waiting:
+            return
+        try:
+            found = _by_key(await self._db.fetch(self._sql, list(waiting), *self._args), self._key, self._many)
+        except Exception as e:  # noqa: BLE001
+            if len(waiting) > 1 and _bad_value(e):
+                # one key that Postgres cannot take (too large, wrong type) must not fail the others
+                await asyncio.gather(*(self._run({k: f}) for k, f in waiting.items()))
+                return
+            for futs in waiting.values():
+                for f in futs:
+                    if not f.done():
+                        f.set_exception(e)
+            return
+        except BaseException:  # the loop is shutting down
+            for futs in waiting.values():
+                for f in futs:
+                    f.cancel()
+            raise
+        for k, futs in waiting.items():
+            row = found.get(k)
+            for n, f in enumerate(futs):
+                if self._many:
+                    out = [dict(r) for r in row or ()] if n else row or []
+                else:
+                    out = dict(row) if n and row is not None else row
+                if not f.done():
+                    f.set_result(out)
+
+    async def load(self, key):
+        """The row of `key` (None when there is none), or its list of rows with many=True."""
+        return await self._enqueue(key)
+
+    async def load_many(self, keys) -> list:
+        """`load` for each key, in the same order."""
+        return await asyncio.gather(*map(self._enqueue, keys))
+
+
+def _bad_value(e: Exception) -> bool:
+    """The error is about a value in the query (then other values may be fine)."""
+    if isinstance(e, PgError):
+        return e.sqlstate is not None and e.sqlstate.startswith("22")  # data exception
+    return type(e) is RuntimeError and str(e).startswith("parameter ")
 
 
 class Transaction(Postgres):
