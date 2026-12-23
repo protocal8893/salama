@@ -639,15 +639,33 @@ _DOCS_HTML = """<!doctype html>
 </body></html>"""
 
 
-def _listen(host: str, port: int) -> socket.socket:
+def _bind(host: str, port: int) -> socket.socket:
+    """Take the port without opening it yet (see _listen), so a port in use is reported at once."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        return socket.create_server((host, port), backlog=4096, reuse_port=False)
+        if os.name == "posix":  # as socket.create_server does; on Windows it would allow two servers on a port
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
     except OSError as e:
-        in_use = getattr(e, "winerror", None) in (10048, 10013) or e.errno in (98, 48, 10048)
-        if in_use:
-            raise SalamaError(f"port {port} is in use (another server is running on it); "
-                            f"try --port {port + 1}, or stop the other server") from None
-        raise SalamaError(f"cannot listen on {host}:{port}: {e.strerror or e}") from None
+        sock.close()
+        raise _port_error(host, port, e) from None
+    return sock
+
+
+def _listen(sock: socket.socket, host: str, port: int) -> None:
+    """Open the port: called once the startup hooks have finished, so no request waits for them."""
+    try:
+        sock.listen(4096)
+    except OSError as e:  # on Linux two servers can bind the same port; the second one fails here
+        raise _port_error(host, port, e) from None
+
+
+def _port_error(host: str, port: int, e: OSError) -> SalamaError:
+    in_use = getattr(e, "winerror", None) in (10048, 10013) or e.errno in (98, 48, 10048)
+    if in_use:
+        return SalamaError(f"port {port} is in use (another server is running on it); "
+                           f"try --port {port + 1}, or stop the other server")
+    return SalamaError(f"cannot listen on {host}:{port}: {e.strerror or e}")
 
 
 def _find_app(module: str, name: str) -> "Salama":
@@ -707,9 +725,32 @@ def _bus_relay(conns: list, stop: threading.Event) -> None:
                         pass
 
 
-def _worker_main(app: "Salama", sock: socket.socket, host: str, port: int, threads: int, loops: int,
-                 stop=None, bus=None) -> None:
+def _wait_ready(pipes: list) -> list:
+    """Master: wait until every worker has finished its startup hooks or exited; returns the ready ones."""
+    from multiprocessing.connection import wait
+
+    waiting, ready = list(pipes), []
+    while waiting:
+        for c in wait(waiting, timeout=0.2):  # the timeout lets Ctrl+C through on Windows
+            waiting.remove(c)
+            try:
+                c.recv()
+                ready.append(c)
+            except (EOFError, OSError):  # exited: its startup failed (it printed why)
+                pass
+    return ready
+
+
+def _worker_main(app: "Salama", sock: socket.socket | None, host: str, port: int, threads: int, loops: int,
+                 ctl, bus=None) -> None:
+    """ctl: pipe to the master. Worker -> master: ready. Master -> worker: the port is open; closed = stop.
+
+    On Windows `sock` is None and the "open" message carries the socket: a copy made before
+    listen() would never accept there. Elsewhere all copies are one socket."""
     import _thread
+
+    port_open = threading.Event()
+    opened: list = []
 
     global _BUS
     if bus is not None:
@@ -728,17 +769,28 @@ def _worker_main(app: "Salama", sock: socket.socket, host: str, port: int, threa
         # hooks run. (A pipe, not an Event: Event.set() can block forever when a waiting
         # process was already killed.)
         try:
-            stop.recv()
+            while True:
+                opened.append(ctl.recv())
+                port_open.set()
         except (EOFError, OSError):
             pass
         if not _STOPPING.is_set():  # Ctrl+C may have reached this worker already
             _thread.interrupt_main()
 
     threading.Thread(target=watch_parent, daemon=True).start()
-    if stop is not None:
-        threading.Thread(target=watch_stop, daemon=True).start()
+    threading.Thread(target=watch_stop, daemon=True).start()
+
+    def on_ready() -> socket.socket:
+        try:
+            ctl.send("ready")
+        except OSError:  # the master is stopping: watch_stop interrupts the wait below
+            pass
+        while not port_open.wait(0.1):  # short waits: a longer one ignores interrupts on Windows
+            pass
+        return sock or socket.fromshare(opened[0])
+
     try:
-        app._serve(host, port, threads, loops, fd=sock.detach())
+        app._serve(host, port, threads, loops, on_ready)
     except KeyboardInterrupt:
         pass
 
@@ -2013,9 +2065,12 @@ class Salama:
         loops:   asyncio loop threads for `async def` routes (0 = auto)
         workers: processes sharing one listening socket. Useful with the GIL;
                  on free-threaded Python one process with many threads is faster.
+
+        The port opens once the startup hooks (lifespan, on_loop_startup) have finished, in every
+        worker: until then clients are refused, instead of waiting for e.g. a model to load.
         """
         self._check_middleware()
-        sock = _listen(host, port)
+        sock = _bind(host, port)
         if workers <= 1:
             if threading.current_thread() is threading.main_thread():
                 import signal
@@ -2024,15 +2079,23 @@ class Salama:
                     raise KeyboardInterrupt
 
                 signal.signal(signal.SIGTERM, on_term)
+
+            def on_ready() -> socket.socket:
+                _listen(sock, host, port)
+                return sock
+
             try:
-                self._serve(host, port, threads, loops, fd=sock.detach(), banner=True)
+                self._serve(host, port, threads, loops, on_ready, banner=True)
             except KeyboardInterrupt:  # Ctrl+C: stop quietly, like uvicorn
                 pass
+            finally:
+                sock.close()  # does nothing once the server has taken it over
             return
         ctx = multiprocessing.get_context("spawn")
-        pipes = [ctx.Pipe(duplex=False) for _ in range(workers)]  # (worker end, master end)
+        share = sys.platform == "win32"  # how workers get the socket, see _worker_main
+        pipes = [ctx.Pipe() for _ in range(workers)]  # (worker end, master end), see _worker_main
         buses = [ctx.Pipe() for _ in range(workers)]  # cache invalidations: (master end, worker end)
-        procs = [ctx.Process(target=_worker_main, args=(self, sock, host, port, threads or 1, loops, r, wb),
+        procs = [ctx.Process(target=_worker_main, args=(self, None if share else sock, host, port, threads or 1, loops, r, wb),
                              daemon=True)
                  for (r, _w), (_mb, wb) in zip(pipes, buses)]
         for p in procs:
@@ -2043,7 +2106,6 @@ class Salama:
         relay_stop = threading.Event()
         threading.Thread(target=_bus_relay, args=([mb for mb, _ in buses], relay_stop), daemon=True,
                          name="salama-cache-relay").start()
-        print(f"Salama master: {workers} worker processes on http://{host}:{port}  (docs: http://{host}:{port}/docs)")
         import signal
 
         def on_term(*_):
@@ -2051,6 +2113,19 @@ class Salama:
 
         signal.signal(signal.SIGTERM, on_term)
         try:
+            ready = _wait_ready([w for _r, w in pipes])
+            if not ready:
+                raise SalamaError("no worker process could start; the error is printed above")
+            _listen(sock, host, port)
+            for p, (_r, w) in zip(procs, pipes):
+                if w not in ready:
+                    continue
+                try:
+                    w.send(sock.share(p.pid) if share else b"")
+                except OSError:  # exited since
+                    pass
+            print(f"Salama master: {workers} worker processes on http://{host}:{port}  "
+                  f"(docs: http://{host}:{port}/docs)")
             for p in procs:
                 p.join()
         except KeyboardInterrupt:
@@ -2073,8 +2148,9 @@ class Salama:
             if self._middleware:
                 self._with_middleware(r)
 
-    def _serve(self, host: str, port: int, threads: int, loops: int, fd: int | None = None,
+    def _serve(self, host: str, port: int, threads: int, loops: int, on_ready: Callable[[], socket.socket],
                banner: bool = False) -> None:
+        """Run the startup hooks, call on_ready (opens the port, returns the listening socket), then serve."""
         spec = self.openapi()
         routes = [r for r in self._routes]
         if self._middleware:
@@ -2105,11 +2181,12 @@ class Salama:
             # inside try: if loop k fails to start, the loops already started still shut down
             for i in range(nloops):
                 event_loops.append(self._start_loop(i))
+            salama_core.images_configure(self._images)
+            sock = on_ready()
             if banner:
                 print(f"Salama serving {len(self._routes)} routes on http://{host}:{port} "
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
-            salama_core.images_configure(self._images)
-            salama_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, fd,
+            salama_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
                             self._statics, self._gzip, self._limits)
         finally:
             _STOPPING.set()

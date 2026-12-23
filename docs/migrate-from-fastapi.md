@@ -58,6 +58,7 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   FastAPI, but enters it once on *every* event loop (create one database pool per loop there; code
   after `yield` closes it). Also `@app.on_loop_startup`, `@app.on_loop_shutdown` (per loop) and
   `@app.on_shutdown` (once per process). They run on Ctrl+C and SIGTERM, in every worker.
+  The port opens once the startup code has finished in every worker, so no request waits for it.
 - **Sync handlers run on Rust threads**, not in a thread pool. While a `def` handler runs, the
   server moves that thread's other connections to another thread (tokio `block_in_place`), so a
   slow handler (`time.sleep`, a blocking client) does not hold up other requests. Measured: with

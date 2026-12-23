@@ -109,7 +109,9 @@ def _choose_workers(requested: int | None) -> int:
 def _snapshot(folder: Path) -> dict[Path, float]:
     out = {}
     for p in folder.rglob("*.py"):
-        if any(part.startswith(".") or part in ("__pycache__", "node_modules", "target") for part in p.parts):
+        # only folders inside the project count: the project itself may be under a dot-folder
+        if any(part.startswith(".") or part in ("__pycache__", "node_modules", "target")
+               for part in p.relative_to(folder).parts):
             continue
         try:
             out[p] = p.stat().st_mtime

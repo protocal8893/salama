@@ -863,9 +863,45 @@ def lifespan_tests(check) -> None:
         check(f"lifespan/shutdown hooks run on stop (workers={workers})", (code, names, procs), (0, want, workers))
 
 
+def slow_start_tests(check) -> None:
+    """The port opens only once the startup hooks have finished, in every worker."""
+    import shutil
+    import tempfile
+
+    app = str(ROOT / "tests" / "app_slow_start.py")
+    for workers, port in ((1, 8351), (2, 8352)):
+        tmp = Path(tempfile.mkdtemp(prefix="salama-test-"))
+        t0 = time.monotonic()
+        p = subprocess.Popen([sys.executable, app, str(port), str(tmp), str(workers)])
+        try:
+            started = None
+            while started is None and time.monotonic() - t0 < 60 and p.poll() is None:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    started = len(list(tmp.glob("started.*")))  # processes whose hook has finished
+                except OSError:
+                    time.sleep(0.02)
+            opened = time.monotonic()
+            answer = call(port, "/ping") if started is not None else None
+            check(f"slow startup: port opens after the hooks (workers={workers})",
+                  (started, opened - t0 >= 3, answer, time.monotonic() - opened < 2),
+                  (workers, True, (200, '{"ok":true}'), True))
+        finally:
+            p.terminate()
+            p.wait(10)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        r = subprocess.run([sys.executable, app, str(port), "fail", str(workers)], capture_output=True, text=True,
+                           timeout=60)
+        check(f"failing startup hook: the server stops with the error (workers={workers})",
+              (r.returncode != 0, "startup went wrong" in r.stderr), (True, True))
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
+
+    from salama.cli import _snapshot
 
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     # file path + module:attr, workers chosen automatically
@@ -891,9 +927,18 @@ def cli_tests(check) -> None:
     try:
         r = subprocess.run([sys.executable, "-m", "salama", "new", "myapi"], capture_output=True, text=True, cwd=tmp)
         check("CLI: salama new creates main.py", (r.returncode, (tmp / "myapi" / "main.py").is_file()), (0, True))
-        main_py = tmp / "myapi" / "main.py"
+        # the project is under a dot-folder: that must not hide its files from --reload
+        project = tmp / ".work" / "myapi"
+        project.parent.mkdir()
+        (tmp / "myapi").rename(project)
+        for f in ("pkg/a.py", ".venv/b.py", "pkg/.cache/c.py", "node_modules/d.py"):
+            (project / f).parent.mkdir(parents=True, exist_ok=True)
+            (project / f).write_text("")
+        check("--reload watches a project under a dot-folder, not the dot-folders in it",
+              sorted(p.relative_to(project).as_posix() for p in _snapshot(project)), ["main.py", "pkg/a.py"])
+        main_py = project / "main.py"
         p = start_cmd([sys.executable, "-m", "salama", "run", "main:app", "--port", "8306", "--reload"], 8306,
-                      cwd=tmp / "myapi", env=env)
+                      cwd=project, env=env)
         try:
             check("starter app answers", json.loads(call(8306, "/")[1]), {"message": "Hello from myapi!"})
             main_py.write_text(main_py.read_text(encoding="utf-8").replace("Hello from", "Reloaded"), encoding="utf-8")
@@ -1314,6 +1359,7 @@ def main() -> None:
     from pg_tls import tls_tests
     tls_tests(check)
     lifespan_tests(check)
+    slow_start_tests(check)
     stream_tests(check)
     from ws_tests import ws_tests
     ws_tests(check, start, call, ROOT)

@@ -145,7 +145,7 @@ def main() -> None:
         try:
             try:
                 wait_port(port)
-                wait_http(port)  # salama-workers: the master listens before its workers can answer
+                wait_http(port)
             except RuntimeError:
                 log.seek(0)
                 print(f"--- {name} output ---\n{log.read().decode(errors='replace')[-3000:]}", file=sys.stderr)

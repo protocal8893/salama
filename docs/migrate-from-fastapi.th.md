@@ -56,6 +56,7 @@ app = Salama(title="Shop")
   แต่จะเข้าครั้งเดียวบน *ทุก* event loop (สร้าง database pool หนึ่งชุดต่อ loop ตรงนี้ โค้ดหลัง `yield` ใช้ปิด pool)
   มี `@app.on_loop_startup`, `@app.on_loop_shutdown` (ต่อ loop) และ `@app.on_shutdown` (ครั้งเดียวต่อ process) ด้วย
   ทั้งหมดทำงานเมื่อกด Ctrl+C หรือได้รับ SIGTERM และทำในทุก worker
+  พอร์ตจะเปิดหลังโค้ดตอนเริ่มทำงานเสร็จในทุก worker จึงไม่มี request ที่ต้องรอ
 - **handler แบบ `def` รันบนเธรดของ Rust** ไม่ได้รันใน thread pool ระหว่างที่ handler แบบ `def` ทำงาน
   server จะย้าย connection อื่นของเธรดนั้นไปเธรดอื่น (tokio `block_in_place`) handler ที่ช้า (`time.sleep`,
   client ที่บล็อก) จึงไม่ทำให้คำขออื่นรอ วัดแล้ว: มี 8 คำขอหลับอยู่ใน handler แบบ `def` route เร็วยังตอบได้

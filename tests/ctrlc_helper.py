@@ -21,7 +21,7 @@ cmd = sys.argv[sys.argv.index("--") + 1:]
 ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # re-enable Ctrl+C (inherited as ignored)
 signal.signal(signal.SIGINT, lambda *a: None)  # this helper survives its own Ctrl+C
 srv = subprocess.Popen(cmd)
-# wait until a worker answers (with workers, the master listens before they are ready)
+# wait until the server answers (the port opens once the startup hooks have finished)
 for _ in range(300):
     try:
         if urllib.request.urlopen(f"http://127.0.0.1:{port}{ping}", timeout=1).status == 200:
