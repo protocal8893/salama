@@ -1,14 +1,14 @@
-"""Anime test site on veloapi.
+"""Anime test site on salama.
 
-    python app_velo.py [PORT]                       # http://127.0.0.1:8000
-    veloapi run app_velo.py:app --port 8000 --workers 4
+    python app_salama.py [PORT]                       # http://127.0.0.1:8000
+    salama run app_salama.py:app --port 8000 --workers 4
 """
 import contextlib
 import os
 import sys
 
-import veloapi
-from veloapi import Velo
+import salama
+from salama import Salama
 
 import events
 import routes
@@ -16,7 +16,7 @@ from db import DB
 
 @contextlib.asynccontextmanager
 async def lifespan(_app):
-    # veloapi enters this on every event loop: one database pool per loop, closed at shutdown
+    # salama enters this on every event loop: one database pool per loop, closed at shutdown
     await DB.start()
     events.SINK.start()  # one writer thread per process (start() is idempotent)
     yield
@@ -24,10 +24,10 @@ async def lifespan(_app):
     await DB.stop()
 
 
-# ANIME_CACHE=0 turns the response cache off (veloapi answers cached GETs from Rust, see routes.CACHE_TTL)
+# ANIME_CACHE=0 turns the response cache off (salama answers cached GETs from Rust, see routes.CACHE_TTL)
 CACHE = os.environ.get("ANIME_CACHE", "1") != "0"
-app = Velo(title="Hanabi anime API (veloapi)", version="0.1.0", lifespan=lifespan)
-app.include_router(routes.make_router(veloapi, cache=CACHE, invalidate=lambda **kw: app.cache.invalidate(**kw)))
+app = Salama(title="Hanabi anime API (salama)", version="0.1.0", lifespan=lifespan)
+app.include_router(routes.make_router(salama, cache=CACHE, invalidate=lambda **kw: app.cache.invalidate(**kw)))
 
 
 @app.get("/api/_cachestats", tags=["meta"])

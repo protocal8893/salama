@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 
-from veloapi import Velo
+from salama import Salama
 
 LOG = sys.argv[2]
 
@@ -29,7 +29,7 @@ async def lifespan(app):
     log("lifespan-end")
 
 
-app = Velo(lifespan=lifespan)
+app = Salama(lifespan=lifespan)
 
 
 @app.on_loop_shutdown

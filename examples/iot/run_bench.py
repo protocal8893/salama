@@ -1,7 +1,7 @@
 """Load tests for the IoT dashboard: many devices sending, many viewers watching.
 
     python run_bench.py                                  # the default set (takes a while)
-    python run_bench.py velo-314t:devices=5000,viewers=1000
+    python run_bench.py salama-314t:devices=5000,viewers=1000
     python run_bench.py --storm                          # mass disconnect + reconnect
     python run_bench.py --db                             # also store readings in Postgres
 
@@ -33,13 +33,13 @@ PORT = 8760
 
 # name: (framework, python, workers)
 SETUPS = {
-    "velo-314": ("velo", "314", 1),
-    "velo-314-w4": ("velo", "314", 4),
-    "velo-314t": ("velo", "314t", 1),
+    "salama-314": ("salama", "314", 1),
+    "salama-314-w4": ("salama", "314", 4),
+    "salama-314t": ("salama", "314t", 1),
     "fastapi-314": ("fastapi", "314", 1),
     "fastapi-314t": ("fastapi", "314t", 1),
 }
-FRAMEWORKS = ("velo-314", "velo-314-w4", "velo-314t", "fastapi-314", "fastapi-314t")
+FRAMEWORKS = ("salama-314", "salama-314-w4", "salama-314t", "fastapi-314", "fastapi-314t")
 DEFAULT = (
     # ingest: many devices, a few viewers
     [f"{s}:devices={n},rate=1,viewers=10" for n in (1000, 5000, 10000) for s in FRAMEWORKS]
@@ -51,7 +51,7 @@ DEFAULT = (
     # slow consumers beside normal viewers
     + [f"{s}:devices=1000,rate=1,spike=0.01,viewers=1000,slow=200" for s in FRAMEWORKS]
 )
-DB = [f"{s}:devices=1000,rate=10,viewers=10,db=1" for s in ("velo-314", "velo-314t", "fastapi-314", "fastapi-314t")]
+DB = [f"{s}:devices=1000,rate=10,viewers=10,db=1" for s in ("salama-314", "salama-314t", "fastapi-314", "fastapi-314t")]
 DB_URL = os.environ.get("IOT_DB", "postgresql://bench:bench@127.0.0.1:5432/bench")
 STORM = [f"{s}:devices=5000,rate=1,spike=0.01,viewers=2000,storm=15,frac=0.5,duration=30" for s in FRAMEWORKS]
 
@@ -93,8 +93,8 @@ def start(name: str, db: bool = False) -> subprocess.Popen:
     env.pop("IOT_DB", None)
     if db:
         env["IOT_DB"] = DB_URL
-    if fw == "velo":
-        cmd = [str(PY[py]), "app_velo.py", str(PORT)]
+    if fw == "salama":
+        cmd = [str(PY[py]), "app_salama.py", str(PORT)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(PORT), "--log-level", "warning",
                "--ws-max-queue", "64", "--backlog", "8192"]
@@ -117,7 +117,7 @@ def start(name: str, db: bool = False) -> subprocess.Popen:
 def stop(p: subprocess.Popen | None) -> None:
     if p is None or p.poll() is not None:
         return
-    if os.name == "nt":  # the whole tree (veloapi workers)
+    if os.name == "nt":  # the whole tree (salama workers)
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
         p.terminate()

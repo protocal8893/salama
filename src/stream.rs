@@ -96,7 +96,7 @@ pub struct Deferred(pub Mutex<Option<oneshot::Receiver<Resp>>>);
 // ------------------------------------------------------------------ Python generators
 
 /// The writing end of a streamed response, given to the Python pump.
-#[pyclass(frozen, module = "veloapi.velo_core")]
+#[pyclass(frozen, module = "salama.salama_core")]
 pub struct StreamSink {
     tx: Mutex<Option<mpsc::Sender<Bytes>>>,
     gone: Arc<Gone>,
@@ -196,7 +196,7 @@ fn head(status: u16, headers: &Bound<'_, PyAny>, media_type: &str, body: RespBod
 }
 
 /// `StreamingResponse` returned by a handler: makes the channel, hands the sink to Python
-/// (`out._velo_start(sink)` starts the pump) and returns the response with the channel as body.
+/// (`out._salama_start(sink)` starts the pump) and returns the response with the channel as body.
 pub fn encode_streaming(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let buffer: usize = out.getattr("buffer")?.extract()?;
     let (tx, rx) = mpsc::channel::<Bytes>(buffer.max(1));
@@ -206,7 +206,7 @@ pub fn encode_streaming(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let status: u16 = out.getattr("status_code")?.extract()?;
     let media_type: String = out.getattr("media_type")?.extract()?;
     let r = head(status, &out.getattr("headers")?, &media_type, channel_body(rx, Some(gone)))?;
-    out.call_method1("_velo_start", (sink,))?;
+    out.call_method1("_salama_start", (sink,))?;
     Ok(r)
 }
 

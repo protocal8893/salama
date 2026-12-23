@@ -1,4 +1,4 @@
-"""The gateway's HTTP API, one definition for veloapi and FastAPI (fw is either module).
+"""The gateway's HTTP API, one definition for salama and FastAPI (fw is either module).
 
 POST /v1/chat/completions   OpenAI-compatible; "stream": true answers with server-sent events
 POST /chat                  {"message": "..."} -> the answer as plain text, streamed
@@ -44,7 +44,7 @@ def bearer(authorization: str | None) -> str | None:
 
 
 def make_router(fw, rust_relay: bool = False):
-    """rust_relay: stream answers with veloapi.ProxyStream (veloapi only)."""
+    """rust_relay: stream answers with salama.ProxyStream (salama only)."""
     APIRouter, Header, HTTPException = fw.APIRouter, fw.Header, fw.HTTPException
     JSONResponse = getattr(fw, "JSONResponse", None) or fw.responses.JSONResponse
     StreamingResponse = getattr(fw, "StreamingResponse", None) or fw.responses.StreamingResponse

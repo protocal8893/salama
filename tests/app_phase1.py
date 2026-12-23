@@ -10,9 +10,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-from veloapi import APIRouter, Depends, HTTPException, Query, Velo
+from salama import APIRouter, Depends, HTTPException, Query, Salama
 
-app = Velo(title="phase1")
+app = Salama(title="phase1")
 
 
 @app.get("/required")

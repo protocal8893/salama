@@ -1,4 +1,4 @@
-//! TLS for `veloapi.Postgres` (rustls with ring): libpq's `sslmode` and `sslrootcert`, taken from
+//! TLS for `salama.Postgres` (rustls with ring): libpq's `sslmode` and `sslrootcert`, taken from
 //! the DSN, as a connector for tokio-postgres.
 //!
 //! tokio-postgres itself knows only disable/prefer/require and nothing about certificates, so both

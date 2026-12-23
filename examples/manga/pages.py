@@ -19,9 +19,9 @@ COVERS_DIR = SEED / "covers"
 BANNERS_DIR = SEED / "banners"
 POOL = max(1, len(list(PAGES_DIR.glob("p*.jpg")))) if PAGES_DIR.exists() else 1
 
-# IMAGE_MODE=velo: /img/... through veloapi's image pipeline (resized, AVIF/WebP)
+# IMAGE_MODE=salama: /img/... through salama's image pipeline (resized, AVIF/WebP)
 # IMAGE_MODE=static: the original files from /static/... (what a plain FastAPI app does)
-MODE = os.environ.get("MANGA_IMAGES", "velo")
+MODE = os.environ.get("MANGA_IMAGES", "salama")
 
 
 def page_file(manga_id: int, chapter_number: int, page: int) -> str:
@@ -30,7 +30,7 @@ def page_file(manga_id: int, chapter_number: int, page: int) -> str:
 
 def page_url(manga_id: int, chapter_number: int, page: int) -> str:
     name = page_file(manga_id, chapter_number, page)
-    return f"/pages/{name}" if MODE == "velo" else f"/static/pages/{name}"
+    return f"/pages/{name}" if MODE == "salama" else f"/static/pages/{name}"
 
 
 def cover_url(url: str | None, kind: str = "covers") -> str | None:
@@ -38,8 +38,8 @@ def cover_url(url: str | None, kind: str = "covers") -> str | None:
         return None
     local = Path(urlparse(url).path).name
     if (SEED / kind / local).exists():
-        return f"/{kind}/{local}" if MODE == "velo" else f"/static/{kind}/{local}"
-    if MODE == "velo":  # fetched once from AniList by veloapi, then cached
+        return f"/{kind}/{local}" if MODE == "salama" else f"/static/{kind}/{local}"
+    if MODE == "salama":  # fetched once from AniList by salama, then cached
         u = urlparse(url)
         return f"/img/{u.netloc}{u.path}"
     return url

@@ -1,6 +1,6 @@
 """Routes of the semantic search API, written once for both frameworks (like ../anime/routes.py).
 
-SEM_HANDLER=def    plain functions (veloapi runs them on its Rust threads, FastAPI in its thread pool)
+SEM_HANDLER=def    plain functions (salama runs them on its Rust threads, FastAPI in its thread pool)
 SEM_HANDLER=async  async functions that run the model with asyncio.to_thread
 """
 import asyncio
@@ -15,8 +15,8 @@ HANDLER = os.environ.get("SEM_HANDLER", "def")
 def make_router(fw, cache: bool = False):
     APIRouter, HTTPException, Query = fw.APIRouter, fw.HTTPException, fw.Query
     api = APIRouter(prefix="/api")
-    # veloapi answers repeated GETs from its Rust cache; FastAPI has no built-in cache
-    C = {"cache": 300} if cache and fw.__name__ == "veloapi" else {}
+    # salama answers repeated GETs from its Rust cache; FastAPI has no built-in cache
+    C = {"cache": 300} if cache and fw.__name__ == "salama" else {}
 
     def search_impl(q: str, k: int, mode: str) -> dict:
         q = q.strip()

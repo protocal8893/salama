@@ -1,8 +1,8 @@
-"""Semantic anime search on veloapi.
+"""Semantic anime search on salama.
 
-    python app_velo.py [port]          (default 8010)
+    python app_salama.py [port]          (default 8010)
     WORKERS=4 / THREADS=8              processes / Rust threads per process
-    SEM_CACHE=1                        answer repeated queries from veloapi's Rust cache (300 s)
+    SEM_CACHE=1                        answer repeated queries from salama's Rust cache (300 s)
     SEM_HANDLER=def|async              see routes.py
     SEM_MODEL=hash                     tiny stand-in model, for tests (see embed.py)
 
@@ -12,8 +12,8 @@ import contextlib
 import os
 import sys
 
-import veloapi
-from veloapi import Velo
+import salama
+from salama import Salama
 
 import catalog
 import routes
@@ -28,8 +28,8 @@ async def lifespan(_app):
     yield
 
 
-app = Velo(title="Semantic anime search (veloapi)", lifespan=lifespan)
-app.include_router(routes.make_router(veloapi, cache=os.environ.get("SEM_CACHE") == "1"))
+app = Salama(title="Semantic anime search (salama)", lifespan=lifespan)
+app.include_router(routes.make_router(salama, cache=os.environ.get("SEM_CACHE") == "1"))
 
 if __name__ == "__main__":
     app.run(os.environ.get("HOST", "127.0.0.1"), int(sys.argv[1]) if len(sys.argv) > 1 else 8010,

@@ -1,4 +1,4 @@
-// Yomu: a small manga reader on the manga API (same page for veloapi and FastAPI).
+// Yomu: a small manga reader on the manga API (same page for salama and FastAPI).
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const view = $("#view");
@@ -35,13 +35,13 @@ function toast(msg) {
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add("hidden"), 2200);
 }
 
-// ---- images: through veloapi's image pipeline when the server has it -------------------------
-// src from the API: "/pages/p0001.jpg", "/covers/x.jpg", "/img/<host>/<path>" (veloapi) or
+// ---- images: through salama's image pipeline when the server has it -------------------------
+// src from the API: "/pages/p0001.jpg", "/covers/x.jpg", "/img/<host>/<path>" (salama) or
 // "/static/..." / an https URL (FastAPI: original files).
 function pic(src, o = {}) {
   if (!src) return `<div class="w-full h-full grid place-items-center text-stone-600 text-xs">ไม่มีภาพ</div>`;
   const m = /^\/(pages|covers|banners|img)\/(.+)$/.exec(src);
-  if (m && window.veloImg) return veloImg(m[2], { ...o, prefix: "/" + m[1] });
+  if (m && window.salamaImg) return salamaImg(m[2], { ...o, prefix: "/" + m[1] });
   const attrs = [`src="${esc(src)}"`, `alt="${esc(o.alt)}"`, `decoding="async"`, o.priority ? `fetchpriority="high"` : `loading="lazy"`];
   if (o.width) attrs.push(`width="${o.width}"`);
   if (o.height) attrs.push(`height="${o.height}"`);
@@ -50,7 +50,7 @@ function pic(src, o = {}) {
 }
 function pageUrl(src, w) {  // for prefetching reader pages
   const m = /^\/(pages)\/(.+)$/.exec(src);
-  return m && window.veloImgUrl ? veloImgUrl(m[2], w, "/pages") : src;
+  return m && window.salamaImgUrl ? salamaImgUrl(m[2], w, "/pages") : src;
 }
 
 function card(m, i = 9) {

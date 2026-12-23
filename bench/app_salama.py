@@ -1,4 +1,4 @@
-"""Benchmark app on Velo. Same endpoints and same pydantic model as app_fastapi.py."""
+"""Benchmark app on Salama. Same endpoints and same pydantic model as app_fastapi.py."""
 import asyncio
 import os
 import sys
@@ -6,7 +6,7 @@ import sys
 import asyncpg
 from pydantic import BaseModel
 
-from veloapi import Depends, Request, Velo
+from salama import Depends, Request, Salama
 
 DSN = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
 POOL_SIZE = int(os.environ.get("BENCH_POOL_SIZE", "16"))
@@ -19,7 +19,7 @@ class Item(BaseModel):
     quantity: int = 1
 
 
-app = Velo()
+app = Salama()
 
 # BENCH_MIDDLEWARE=cors -> native CORS (Rust); =python -> a Python @app.middleware
 MIDDLEWARE = os.environ.get("BENCH_MIDDLEWARE", "none")
@@ -29,7 +29,7 @@ elif MIDDLEWARE == "python":
     @app.middleware("http")
     async def add_header(request: Request, call_next):
         response = await call_next(request)
-        response.headers["x-app"] = "velo"
+        response.headers["x-app"] = "salama"
         return response
 
 
@@ -86,5 +86,5 @@ async def db_top(limit: int = 20, pool=Depends(get_pool)) -> list:
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8001
-    app.run("127.0.0.1", port, threads=int(os.environ.get("VELO_THREADS", "0")),
-            loops=int(os.environ.get("VELO_LOOPS", "0")), workers=int(os.environ.get("VELO_WORKERS", "1")))
+    app.run("127.0.0.1", port, threads=int(os.environ.get("SALAMA_THREADS", "0")),
+            loops=int(os.environ.get("SALAMA_LOOPS", "0")), workers=int(os.environ.get("SALAMA_WORKERS", "1")))

@@ -2,7 +2,7 @@
 
 [English](quickstart.md)
 
-veloapi ให้คุณเขียน web API แบบ FastAPI ได้เหมือนเดิม คือใช้ decorator, type hints และ Pydantic model
+salama ให้คุณเขียน web API แบบ FastAPI ได้เหมือนเดิม คือใช้ decorator, type hints และ Pydantic model
 ส่วน HTTP, routing, การตรวจข้อมูล และการแปลงเป็น JSON ทำใน Rust คุณเขียนแค่ Python
 
 ## 1. ติดตั้ง
@@ -14,17 +14,17 @@ Windows, Linux และ macOS
 python -m venv .venv
 # Windows:      .venv\Scripts\activate
 # Linux/macOS:  source .venv/bin/activate
-pip install veloapi pydantic
+pip install salama pydantic
 ```
 
-> ถ้าใช้ [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install veloapi pydantic`
+> ถ้าใช้ [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install salama pydantic`
 
 ## 2. สร้างแอป
 
-ให้ veloapi สร้างโปรเจกต์ตั้งต้นให้:
+ให้ salama สร้างโปรเจกต์ตั้งต้นให้:
 
 ```bash
-veloapi new myapi
+salama new myapi
 cd myapi
 ```
 
@@ -32,9 +32,9 @@ cd myapi
 
 ```python
 from pydantic import BaseModel
-from veloapi import Velo
+from salama import Salama
 
-app = Velo(title="My API")
+app = Salama(title="My API")
 
 
 class Item(BaseModel):
@@ -61,12 +61,12 @@ def create_item(item: Item) -> dict:
 ## 3. รัน
 
 ```bash
-veloapi run main:app --reload
+salama run main:app --reload
 ```
 
 - `main:app` หมายถึง "ตัวแปร `app` ในไฟล์ `main.py`"
 - `--reload` เริ่ม server ใหม่ทุกครั้งที่บันทึกไฟล์ `.py` ใช้ระหว่างพัฒนา
-- ถ้าเรียกคำสั่ง `veloapi` ไม่ได้ ให้ใช้ `python -m veloapi run main:app` แทน
+- ถ้าเรียกคำสั่ง `salama` ไม่ได้ ให้ใช้ `python -m salama run main:app` แทน
 
 เปิด <http://127.0.0.1:8000/items/5?verbose=true>
 
@@ -77,7 +77,7 @@ schema แบบ OpenAPI 3.1 อยู่ที่ <http://127.0.0.1:8000/openap
 
 ## 5. ตรวจข้อมูลให้อัตโนมัติ
 
-ถ้าส่งข้อมูลผิดชนิด veloapi จะตอบ `422` ในรูปแบบเดียวกับ FastAPI โดยไม่เรียกฟังก์ชันของคุณเลย:
+ถ้าส่งข้อมูลผิดชนิด salama จะตอบ `422` ในรูปแบบเดียวกับ FastAPI โดยไม่เรียกฟังก์ชันของคุณเลย:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/items -H "content-type: application/json" -d '{"price": "x"}'
@@ -86,10 +86,10 @@ curl -X POST http://127.0.0.1:8000/items -H "content-type: application/json" -d 
 ## 6. ใช้งานจริง (production)
 
 ```bash
-veloapi run main:app --host 0.0.0.0 --port 8000
+salama run main:app --host 0.0.0.0 --port 8000
 ```
 
-veloapi เลือกจำนวน `--workers` ให้เอง และพิมพ์บอกตอนเริ่มว่าเลือกแบบไหน:
+salama เลือกจำนวน `--workers` ให้เอง และพิมพ์บอกตอนเริ่มว่าเลือกแบบไหน:
 
 | Python | ค่าเริ่มต้น | เหตุผล |
 |---|---|---|
@@ -100,12 +100,12 @@ veloapi เลือกจำนวน `--workers` ให้เอง และ�
 
 ## เมื่อมีอะไรผิด
 
-veloapi ตรวจแอปตอนเริ่ม แล้วบอกว่าต้องแก้ตรงไหน เช่น:
+salama ตรวจแอปตอนเริ่ม แล้วบอกว่าต้องแก้ตรงไหน เช่น:
 
 ```
-veloapi: error: get_user(): the path '/users/{user_id}' has {user_id} but the function has
+salama: error: get_user(): the path '/users/{user_id}' has {user_id} but the function has
 no parameter 'user_id'; add `user_id: str` (or int) to get_user()
-veloapi: error: port 8000 is in use (another server is running on it); try --port 8001, or stop the other server
+salama: error: port 8000 is in use (another server is running on it); try --port 8001, or stop the other server
 ```
 
 ต่อไป: [ย้ายแอปจาก FastAPI](migrate-from-fastapi.th.md)

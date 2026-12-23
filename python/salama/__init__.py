@@ -1,7 +1,7 @@
-"""Velo (prototype): FastAPI-style Python API on top of a Rust core.
+"""Salama (prototype): FastAPI-style Python API on top of a Rust core.
 
 Handlers are plain Python functions with type hints, like FastAPI. At startup
-Velo turns each signature into a "request plan" (which values the handler needs,
+Salama turns each signature into a "request plan" (which values the handler needs,
 where they come from, and their types) and hands the plan to the Rust core.
 Rust then does HTTP, routing, parsing, validation and JSON encoding; Python only
 runs the handler body.
@@ -45,23 +45,23 @@ import typing
 from pathlib import Path as _FsPath
 from typing import Any, Callable
 
-from . import velo_core
-from .velo_core import Request
+from . import salama_core
+from .salama_core import Request
 from .images import image_url, img_tag
 
 try:
     from importlib.metadata import version as _version
 
-    __version__ = _version("veloapi")
+    __version__ = _version("salama")
 except Exception:  # running from a source checkout
     __version__ = "0.0.0"
 
-__all__ = ["img_tag", "image_url", "Velo", "ResponseCache", "Postgres", "Transaction", "Loader", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
+__all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Transaction", "Loader", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
            "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
-           "HTMLResponse", "VeloError", "HTTPException", "APIRouter", "Path"]
+           "HTMLResponse", "SalamaError", "HTTPException", "APIRouter", "Path"]
 
-_REQ = "__velo_request__"  # hidden plan parameter used by middleware
+_REQ = "__salama_request__"  # hidden plan parameter used by middleware
 
 
 class Response:
@@ -70,7 +70,7 @@ class Response:
     `content` is JSON-encoded in Rust (a `str` is sent as text); `body` is sent as is.
     """
 
-    __velo_response__ = True
+    __salama_response__ = True
 
     def __init__(self, content: Any = None, status_code: int = 200, headers: dict | None = None,
                  media_type: str | None = None, body: bytes | str | None = None):
@@ -167,7 +167,7 @@ class StreamingResponse:
     - never compressed, never cached
     """
 
-    __velo_stream__ = True
+    __salama_stream__ = True
 
     def __init__(self, content, status_code: int = 200, headers: dict | None = None,
                  media_type: str = "text/plain; charset=utf-8", *, buffer: int = 16, timeout: float | None = None):
@@ -182,7 +182,7 @@ class StreamingResponse:
         return f"<{type(self).__name__} {self.status_code}>"
 
     # called from Rust with the writing end of the response body
-    def _velo_start(self, sink) -> None:
+    def _salama_start(self, sink) -> None:
         c = self.content
         if hasattr(c, "__aiter__"):
             try:
@@ -195,7 +195,7 @@ class StreamingResponse:
                 loop = _LOOPS[hash(id(c)) % len(_LOOPS)]
                 loop.call_soon_threadsafe(lambda: _keep(loop.create_task(self._pump_async(c, sink))))
         else:
-            threading.Thread(target=self._pump_sync, args=(iter(c), sink), name="veloapi-stream", daemon=True).start()
+            threading.Thread(target=self._pump_sync, args=(iter(c), sink), name="salama-stream", daemon=True).start()
 
     async def _pump_async(self, agen, sink) -> None:
         loop = asyncio.get_running_loop()
@@ -393,7 +393,7 @@ class ProxyStream:
       sidecar); for an https API call it from Python and return a StreamingResponse
     """
 
-    __velo_proxy__ = True
+    __salama_proxy__ = True
 
     def __init__(self, url, *, method: str = "POST", headers: dict | None = None, body: bytes | str | None = None,
                  json: Any = None, fallback=(), response_headers: dict | None = None, first_byte_timeout: float = 30.0,
@@ -554,7 +554,7 @@ class WebSocket:
 
     def publish(self, topic: str, data, include_self: bool = False) -> int:
         """Send `data` (str, bytes, or anything JSON) to every subscriber of `topic` except this
-        connection (unless include_self). See veloapi.publish."""
+        connection (unless include_self). See salama.publish."""
         return publish(topic, data, _skip=None if include_self else self)
 
     @property
@@ -583,25 +583,25 @@ def publish(topic: str, data, _skip: "WebSocket | None" = None) -> int:
     if _skip is not None:
         sent = _skip._c.publish(str(topic), payload, text, False)
     else:
-        sent = velo_core.ws_publish(str(topic), payload, text)
+        sent = salama_core.ws_publish(str(topic), payload, text)
     _bus_send(("__ws__", str(topic), payload, text))
     return sent
 
 
 def topics() -> dict:
     """Subscribers per topic in this process."""
-    return dict(velo_core.ws_topic_sizes())
+    return dict(salama_core.ws_topic_sizes())
 
 
 def websocket_stats() -> dict:
     """This process's WebSockets: open now, accepted since start, messages dropped for slow
-    clients. (Open WebSockets are limited by Velo(max_connections=...), counted apart from
+    clients. (Open WebSockets are limited by Salama(max_connections=...), counted apart from
     HTTP connections; over the limit a new one gets HTTP 503.)"""
-    open_, accepted, dropped = velo_core.ws_stats()
+    open_, accepted, dropped = salama_core.ws_stats()
     return {"open": open_, "accepted": accepted, "dropped": dropped}
 
 
-class VeloError(Exception):
+class SalamaError(Exception):
     """A mistake in the app found at startup. The message names the function and the fix."""
 
 
@@ -620,7 +620,7 @@ class HTTPException(Exception):
         self.detail = detail
         self.headers = dict(headers or {})
 
-    def _velo_as_response(self) -> "Response":  # called from Rust
+    def _salama_as_response(self) -> "Response":  # called from Rust
         return JSONResponse({"detail": self.detail}, status_code=self.status_code, headers=self.headers)
 
     def __repr__(self) -> str:
@@ -645,12 +645,12 @@ def _listen(host: str, port: int) -> socket.socket:
     except OSError as e:
         in_use = getattr(e, "winerror", None) in (10048, 10013) or e.errno in (98, 48, 10048)
         if in_use:
-            raise VeloError(f"port {port} is in use (another server is running on it); "
+            raise SalamaError(f"port {port} is in use (another server is running on it); "
                             f"try --port {port + 1}, or stop the other server") from None
-        raise VeloError(f"cannot listen on {host}:{port}: {e.strerror or e}") from None
+        raise SalamaError(f"cannot listen on {host}:{port}: {e.strerror or e}") from None
 
 
-def _find_app(module: str, name: str) -> "Velo":
+def _find_app(module: str, name: str) -> "Salama":
     import importlib
 
     mod = sys.modules.get(module) if module == "__main__" else importlib.import_module(module)
@@ -658,7 +658,7 @@ def _find_app(module: str, name: str) -> "Velo":
 
 
 # With workers=N: this worker's end of a pipe to the master, which passes every cache
-# invalidation on to the other workers (see Velo.run and ResponseCache). None in one process.
+# invalidation on to the other workers (see Salama.run and ResponseCache). None in one process.
 _BUS = None
 _BUS_LOCK = threading.Lock()
 
@@ -681,10 +681,10 @@ def _bus_receive(conn) -> None:
         except (EOFError, OSError):
             return
         if len(msg) == 4 and msg[0] == "__ws__":  # publish() in another worker
-            velo_core.ws_publish(msg[1], msg[2], msg[3])
+            salama_core.ws_publish(msg[1], msg[2], msg[3])
             continue
         path, prefix = msg
-        velo_core.cache_invalidate(path, prefix)
+        salama_core.cache_invalidate(path, prefix)
 
 
 def _bus_relay(conns: list, stop: threading.Event) -> None:
@@ -707,14 +707,14 @@ def _bus_relay(conns: list, stop: threading.Event) -> None:
                         pass
 
 
-def _worker_main(app: "Velo", sock: socket.socket, host: str, port: int, threads: int, loops: int,
+def _worker_main(app: "Salama", sock: socket.socket, host: str, port: int, threads: int, loops: int,
                  stop=None, bus=None) -> None:
     import _thread
 
     global _BUS
     if bus is not None:
         _BUS = bus
-        threading.Thread(target=_bus_receive, args=(bus,), daemon=True, name="veloapi-cache-bus").start()
+        threading.Thread(target=_bus_receive, args=(bus,), daemon=True, name="salama-cache-bus").start()
 
     def watch_parent() -> None:
         # Exit if the master process dies (e.g. killed), instead of keeping the port.
@@ -782,7 +782,7 @@ class Depends:
 
 # asyncio keeps only weak references to tasks: a handler waiting on something only it refers to
 # would be destroyed by the garbage collector ("Task was destroyed but it is pending!"), and
-# its client would get a 500. Every task veloapi starts is kept here until it is done.
+# its client would get a 500. Every task salama starts is kept here until it is done.
 _RUNNING: set = set()
 
 
@@ -828,7 +828,7 @@ _STOPPING = threading.Event()  # set once shutdown starts: a second Ctrl+C must 
 def _submit(loop: asyncio.AbstractEventLoop, coro, responder) -> None:
     """Called from Rust: run `coro` on `loop`, then call `responder(task)`."""
     inbox = _INBOXES.get(loop)
-    if inbox is None:  # VELO_BATCH=0: one wake-up per request
+    if inbox is None:  # SALAMA_BATCH=0: one wake-up per request
         loop.call_soon_threadsafe(lambda: _keep(loop.create_task(coro)).add_done_callback(responder))
         return
     inbox.items.append((coro, responder))
@@ -1047,7 +1047,7 @@ def _wrap_output(handler: Callable, is_async: bool, model: Any, status_code: int
         try:
             from pydantic import TypeAdapter
         except ImportError:
-            raise VeloError(f"{name}(): response_model needs pydantic; `pip install pydantic`") from None
+            raise SalamaError(f"{name}(): response_model needs pydantic; `pip install pydantic`") from None
         adapter = TypeAdapter(model)
 
         def convert(out: Any) -> Any:
@@ -1073,19 +1073,19 @@ def _wrap_output(handler: Callable, is_async: bool, model: Any, status_code: int
 
 
 class RawJSON:
-    """JSON text that veloapi writes into the response as is (no re-encoding), alone or nested in
+    """JSON text that salama writes into the response as is (no re-encoding), alone or nested in
     dicts and lists. `Postgres.fetch_json()` returns one."""
 
-    __slots__ = ("__velo_raw_json__",)
+    __slots__ = ("__salama_raw_json__",)
 
     def __init__(self, data: bytes):
-        self.__velo_raw_json__ = bytes(data)
+        self.__salama_raw_json__ = bytes(data)
 
     def __bytes__(self) -> bytes:
-        return self.__velo_raw_json__
+        return self.__salama_raw_json__
 
     def __repr__(self) -> str:
-        return f"RawJSON({self.__velo_raw_json__[:60]!r}...)"
+        return f"RawJSON({self.__salama_raw_json__[:60]!r}...)"
 
 
 class PgError(RuntimeError):
@@ -1129,7 +1129,7 @@ def _pg_resolve(fut, ok: int, value) -> None:
         now = time.monotonic()
         if now - _unavailable_logged[0] > 5:  # one line every 5 s, not one per request
             _unavailable_logged[0] = now
-            print(f"veloapi: database unavailable: {value}", file=sys.stderr, flush=True)
+            print(f"salama: database unavailable: {value}", file=sys.stderr, flush=True)
         fut.set_exception(DatabaseUnavailable(value))
     else:
         if type(value) is RuntimeError and "(SQLSTATE " in str(value):
@@ -1160,14 +1160,14 @@ class Postgres:
         numbers in fetch_json), as asyncpg does; the default "float" gives Python floats."""
         if numeric not in ("float", "decimal"):
             raise ValueError("numeric must be 'float' or 'decimal'")
-        self._pool = velo_core.pg_pool(url, max_size, numeric == "decimal")
+        self._pool = salama_core.pg_pool(url, max_size, numeric == "decimal")
 
     _conn = None  # set on a Transaction: its queries run on that one connection
 
     def _q(self, mode: int, sql: str, args: tuple):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        velo_core.pg_query(self._pool, mode, sql, args, loop, fut, _pg_resolve, self._conn)
+        salama_core.pg_query(self._pool, mode, sql, args, loop, fut, _pg_resolve, self._conn)
         return fut
 
     async def executemany(self, sql: str, rows) -> int:
@@ -1375,12 +1375,12 @@ class Transaction(Postgres):
             raise RuntimeError("this transaction is already open")
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        velo_core.pg_acquire(self._pool, loop, fut, _pg_resolve)
+        salama_core.pg_acquire(self._pool, loop, fut, _pg_resolve)
         self._conn = await fut
         try:
             await self.execute(self._begin)
         except BaseException:
-            velo_core.pg_release(self._conn, True)
+            salama_core.pg_release(self._conn, True)
             self._conn = None
             raise
         return self
@@ -1393,7 +1393,7 @@ class Transaction(Postgres):
         finally:
             self._conn = None
             # a failed COMMIT/ROLLBACK or a cancellation leaves the connection in an unknown state
-            velo_core.pg_release(conn, not clean)
+            salama_core.pg_release(conn, not clean)
 
     def transaction(self, isolation=None):
         raise RuntimeError("nested transactions are not supported: use SAVEPOINT")
@@ -1415,19 +1415,19 @@ class ResponseCache:
         `prefix`. Returns how many entries this process removed."""
         if path is None and prefix is None:
             raise ValueError("invalidate() needs path= or prefix= (use clear() to drop everything)")
-        n = velo_core.cache_invalidate(path, prefix)
+        n = salama_core.cache_invalidate(path, prefix)
         _bus_send((path, prefix))
         return n
 
     def clear(self) -> int:
         """Drop every cached response (in every worker)."""
-        n = velo_core.cache_invalidate(None, None)
+        n = salama_core.cache_invalidate(None, None)
         _bus_send((None, None))
         return n
 
     def stats(self) -> dict:
         """hits, misses, entries and bytes of this process's cache."""
-        hits, misses, entries, size = velo_core.cache_stats()
+        hits, misses, entries, size = salama_core.cache_stats()
         return {"hits": hits, "misses": misses, "entries": entries, "bytes": size}
 
 
@@ -1436,7 +1436,7 @@ class APIRouter:
 
     def __init__(self, prefix: str = "", tags: list[str] | None = None):
         if prefix and not prefix.startswith("/"):
-            raise VeloError(f"APIRouter(prefix={prefix!r}): the prefix must start with '/'")
+            raise SalamaError(f"APIRouter(prefix={prefix!r}): the prefix must start with '/'")
         self.prefix = prefix.rstrip("/")
         self.tags = list(tags or [])
         self._entries: list[tuple[str, str, Callable, dict]] = []
@@ -1472,20 +1472,20 @@ class APIRouter:
             self._entries.append((method, _join_path(prefix, router.prefix, path), fn, {**kw, "tags": route_tags}))
 
     def websocket(self, path: str, **kw):
-        """Like Velo.websocket."""
+        """Like Salama.websocket."""
         def decorator(fn: Callable) -> Callable:
             self._entries.append(("WEBSOCKET", path, fn, kw))
             return fn
         return decorator
 
 
-class Velo:
-    def __init__(self, title: str = "Velo API", version: str = "0.0.1", lifespan: Callable | None = None,
+class Salama:
+    def __init__(self, title: str = "Salama API", version: str = "0.0.1", lifespan: Callable | None = None,
                  cache_max_bytes: int = 64 * 1024 * 1024, cache_entry_max_bytes: int = 1024 * 1024,
                  max_body_bytes: int = 16 * 1024 * 1024, header_timeout: float = 30.0, body_timeout: float = 60.0,
                  max_connections: int = 10_000):
         """lifespan: like FastAPI's, an async context manager factory `lifespan(app)`; code before
-        `yield` runs at start-up and code after it at shutdown. veloapi enters it once on *every*
+        `yield` runs at start-up and code after it at shutdown. salama enters it once on *every*
         event loop (per-loop resources such as database pools belong there).
 
         cache_max_bytes / cache_entry_max_bytes: limits of the response cache (routes with `cache=`),
@@ -1533,35 +1533,35 @@ class Velo:
         Requests with Authorization or Cookie skip the cache unless that header is in `vary`."""
         if cache is not None:
             if method.upper() != "GET":
-                raise VeloError(f"{method.upper()} {path}: cache= works only on GET routes")
+                raise SalamaError(f"{method.upper()} {path}: cache= works only on GET routes")
             if not cache > 0:
-                raise VeloError(f"{method.upper()} {path}: cache={cache!r} must be a number of seconds > 0")
+                raise SalamaError(f"{method.upper()} {path}: cache={cache!r} must be a number of seconds > 0")
         vary_list = [str(h).lower() for h in (vary or [])]
         if vary_list and cache is None:
-            raise VeloError(f"{method.upper()} {path}: vary= needs cache=SECONDS")
+            raise SalamaError(f"{method.upper()} {path}: vary= needs cache=SECONDS")
 
         def decorator(fn: Callable) -> Callable:
             shape = _PATH_PARAM.sub("{}", path)
             for m, p, *_, other in self._routes:
                 if m == method.upper() and _PATH_PARAM.sub("{}", p) == shape:
-                    raise VeloError(f"{fn.__name__}(): {method.upper()} {path} is already handled by {other}(); "
+                    raise SalamaError(f"{fn.__name__}(): {method.upper()} {path} is already handled by {other}(); "
                                     f"remove one of them or give it a different path")
             plan, deps = self._plan(path, fn)
             if cache is not None:
                 # a cached answer is served to every caller: it may depend only on path, query and vary headers
                 for n, src, *_ in plan:
                     if src == "request":
-                        raise VeloError(f"{fn.__name__}(): cache= cannot be used with a Request parameter "
+                        raise SalamaError(f"{fn.__name__}(): cache= cannot be used with a Request parameter "
                                         f"('{n}'): the cached answer would ignore what the handler reads from it")
                     hname = n.replace("_", "-").lower()
                     if (src == "header" and hname not in {v.lower() for v in vary_list}
                             and hname not in ("authorization", "cookie", "proxy-authorization")):
-                        raise VeloError(f"{fn.__name__}(): cache= with header parameter '{n}': add "
+                        raise SalamaError(f"{fn.__name__}(): cache= with header parameter '{n}': add "
                                         f"vary=[{n.replace('_', '-')!r}] so each value gets its own cached answer "
                                         f"(Authorization and Cookie requests are never cached)")
             got = {n for n, src, *_ in plan if src == "path"}
             for missing in sorted(set(_PATH_PARAM.findall(path)) - got):
-                raise VeloError(f"{fn.__name__}(): the path {path!r} has {{{missing}}} but the function has no "
+                raise SalamaError(f"{fn.__name__}(): the path {path!r} has {{{missing}}} but the function has no "
                                 f"parameter '{missing}'; add `{missing}: str` (or int) to {fn.__name__}()")
             handler = fn
             is_async = inspect.iscoroutinefunction(fn)
@@ -1572,7 +1572,7 @@ class Velo:
                 try:
                     out_kind = _kind(response_model)
                 except TypeError as e:
-                    raise VeloError(f"{fn.__name__}(): response_model={_type_name(response_model)} is not supported "
+                    raise SalamaError(f"{fn.__name__}(): response_model={_type_name(response_model)} is not supported "
                                     f"({e}). Use {_SUPPORTED_TYPES}") from None
             if response_model is not None or (status_code or 200) != 200:
                 handler = _wrap_output(handler, is_async, response_model, status_code, fn.__name__)
@@ -1619,21 +1619,21 @@ class Velo:
         - inbox: received messages waiting for the handler; when full Rust stops reading, so
           a fast sender is slowed by TCP instead of filling memory"""
         if slow not in ("drop", "close", "wait"):
-            raise VeloError(f"websocket {path}: slow={slow!r}: use 'drop', 'close' or 'wait'")
+            raise SalamaError(f"websocket {path}: slow={slow!r}: use 'drop', 'close' or 'wait'")
         spec = (int(max_message), int(queue), slow, float(ping_interval or 0), float(idle_timeout or 0),
                 [o.lower() for o in (origins or [])], int(inbox))
 
         def decorator(fn: Callable) -> Callable:
             if not inspect.iscoroutinefunction(fn):
-                raise VeloError(f"{fn.__name__}(): a websocket handler must be `async def`")
+                raise SalamaError(f"{fn.__name__}(): a websocket handler must be `async def`")
             hints = typing.get_type_hints(fn)
             ws_names = [n for n in inspect.signature(fn).parameters
                         if _unwrap_optional(hints.get(n, str))[0] is WebSocket]
             if not ws_names:
-                raise VeloError(f"{fn.__name__}(): add a parameter `ws: WebSocket` to the websocket handler")
+                raise SalamaError(f"{fn.__name__}(): add a parameter `ws: WebSocket` to the websocket handler")
             for m, p, *_, other in self._routes:
                 if m == "WEBSOCKET" and p == path:
-                    raise VeloError(f"{fn.__name__}(): websocket {path} is already handled by {other}()")
+                    raise SalamaError(f"{fn.__name__}(): websocket {path} is already handled by {other}()")
             plan, deps = self._plan(path, fn)
             handler = fn
             if deps:
@@ -1675,13 +1675,13 @@ class Velo:
             caller = sys._getframe(1).f_globals.get("__file__")
             folder = (_FsPath(caller).resolve().parent if caller else _FsPath.cwd()) / folder
         if not folder.is_dir():
-            raise VeloError(f"mount_static({path!r}, {directory!r}): folder {folder} does not exist; "
+            raise SalamaError(f"mount_static({path!r}, {directory!r}): folder {folder} does not exist; "
                             f"create it or fix the path")
         prefix = "/" + path.strip("/")
         self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index))
 
     def images(self, path: str = "/img", directory: str | None = None, sources: list[str] = (),
-               cache_dir: str | None = ".velo-image-cache", memory_mb: int = 64,
+               cache_dir: str | None = ".salama-image-cache", memory_mb: int = 64,
                max_pixels: int = 40_000_000, max_source_mb: int = 20) -> None:
         """Serve optimised images at `path`, made and cached in Rust.
 
@@ -1693,8 +1693,8 @@ class Velo:
         browser's Accept header; EXIF rotation applied; results cached in memory
         (`memory_mb`) and on disk; ETag/304; `?v=...` in the URL makes it cacheable for a
         year. Images over `max_pixels` or `max_source_mb` get 413.
-        Pages: `veloapi.img_tag(...)` in Python, or `<script src="/_velo/img.js">` and
-        `veloImg(src, {width, height, alt})` in JavaScript (srcset, sizes, lazy loading)."""
+        Pages: `salama.img_tag(...)` in Python, or `<script src="/_salama/img.js">` and
+        `salamaImg(src, {width, height, alt})` in JavaScript (srcset, sizes, lazy loading)."""
         from . import images as _img
 
         caller = sys._getframe(1).f_globals.get("__file__")
@@ -1708,23 +1708,23 @@ class Velo:
         if directory is not None:
             folder = resolve(directory)
             if not folder.is_dir():
-                raise VeloError(f"images({path!r}, directory={directory!r}): folder {folder} does not exist")
+                raise SalamaError(f"images({path!r}, directory={directory!r}): folder {folder} does not exist")
             folder = str(folder.resolve())
         for h in sources:
             if not h or "/" in h or ":" in h or h.lower() != h.strip().lower():
-                raise VeloError(f"images(sources=...): {h!r} must be a bare host name like 's4.anilist.co'")
+                raise SalamaError(f"images(sources=...): {h!r} must be a bare host name like 's4.anilist.co'")
         if folder is None and not sources:
-            raise VeloError("images() needs directory= or sources=")
+            raise SalamaError("images() needs directory= or sources=")
         prefix = "/" + path.strip("/")
         fetch = _img.make_fetcher(sources) if sources else None
         self._images.append((prefix, folder, [h.lower() for h in sources],
                              str(resolve(cache_dir)) if cache_dir else None, fetch,
                              int(max_pixels), int(max_source_mb) * 1024 * 1024, int(memory_mb) * 1024 * 1024))
-        if not any(r[1] == "/_velo/img.js" for r in self._routes):
+        if not any(r[1] == "/_salama/img.js" for r in self._routes):
             js = _img.JS_HELPER.replace("%PREFIX%", prefix)
 
-            @self.get("/_velo/img.js", cache=3600)
-            def _velo_img_js():
+            @self.get("/_salama/img.js", cache=3600)
+            def _salama_img_js():
                 return Response(body=js, media_type="text/javascript; charset=utf-8",
                                 headers={"cache-control": "public, max-age=3600"})
 
@@ -1737,7 +1737,7 @@ class Velo:
                  allow_headers: list[str] = ("*",), allow_credentials: bool = False, max_age: int = 600) -> None:
         """Native CORS: preflight answered in Rust, headers added in Rust."""
         if allow_credentials and "*" in allow_origins:
-            raise VeloError("add_cors(allow_origins=['*'], allow_credentials=True) would let any website read "
+            raise SalamaError("add_cors(allow_origins=['*'], allow_credentials=True) would let any website read "
                             "responses of logged-in users; list the allowed origins instead")
         self._cors = (list(allow_origins), list(allow_methods), list(allow_headers), allow_credentials, max_age)
 
@@ -1769,7 +1769,7 @@ class Velo:
         if is_async:
             for m in mws:
                 if not inspect.iscoroutinefunction(m):
-                    raise VeloError(f"middleware {m.__name__}() is a plain `def`, but route {name}() is `async def`; "
+                    raise SalamaError(f"middleware {m.__name__}() is a plain `def`, but route {name}() is `async def`; "
                                     f"write it as `async def {m.__name__}(request, call_next)` and "
                                     f"`await call_next(request)`")
 
@@ -1786,7 +1786,7 @@ class Velo:
                         if inspect.isawaitable(out):
                             out = await out
                     except HTTPException as e:
-                        return e._velo_as_response()
+                        return e._salama_as_response()
                     return to_response(out)
 
                 call = endpoint
@@ -1803,7 +1803,7 @@ class Velo:
                 try:
                     return to_response(handler(**values))
                 except HTTPException as e:
-                    return e._velo_as_response()
+                    return e._salama_as_response()
 
             call = endpoint
             for mw in mws:
@@ -1880,8 +1880,8 @@ class Velo:
             try:
                 kind = _constrain(_kind(tp), extra)
             except TypeError as e:
-                raise VeloError(f"{getattr(fn, '__name__', fn)}(): parameter '{name}' has type {_type_name(tp)}, "
-                                f"which Velo does not support yet ({e}). Use {_SUPPORTED_TYPES}") from None
+                raise SalamaError(f"{getattr(fn, '__name__', fn)}(): parameter '{name}' has type {_type_name(tp)}, "
+                                f"which Salama does not support yet ({e}). Use {_SUPPORTED_TYPES}") from None
             plan.append((name, source, kind, required, default if has_default else None))
         return plan, deps
 
@@ -2042,8 +2042,8 @@ class Velo:
             wb.close()
         relay_stop = threading.Event()
         threading.Thread(target=_bus_relay, args=([mb for mb, _ in buses], relay_stop), daemon=True,
-                         name="veloapi-cache-relay").start()
-        print(f"Velo master: {workers} worker processes on http://{host}:{port}  (docs: http://{host}:{port}/docs)")
+                         name="salama-cache-relay").start()
+        print(f"Salama master: {workers} worker processes on http://{host}:{port}  (docs: http://{host}:{port}/docs)")
         import signal
 
         def on_term(*_):
@@ -2068,7 +2068,7 @@ class Velo:
             sock.close()
 
     def _check_middleware(self) -> None:
-        """Raise VeloError for middleware/route mismatches before any process starts."""
+        """Raise SalamaError for middleware/route mismatches before any process starts."""
         for r in self._routes:
             if self._middleware:
                 self._with_middleware(r)
@@ -2080,14 +2080,14 @@ class Velo:
         if self._middleware:
             cached = [p for (m, p), meta in self._meta.items() if meta.get("cache")]
             if cached:
-                print(f"veloapi: warning: middleware does not run for answers served from the response cache "
+                print(f"salama: warning: middleware does not run for answers served from the response cache "
                       f"({', '.join(cached[:3])}{'...' if len(cached) > 3 else ''}); do not rely on middleware "
                       f"for access control on cache= routes", file=sys.stderr)
             routes = [r if r[0] == "WEBSOCKET" else self._with_middleware(r) for r in routes]
         routes = [(*r[:5], self._meta.get((r[0], r[1]), {}).get("cache", 0.0),
                    self._meta.get((r[0], r[1]), {}).get("vary", []),
                    self._meta.get((r[0], r[1]), {}).get("ws")) for r in routes]
-        velo_core.cache_configure(*self._cache_limits)
+        salama_core.cache_configure(*self._cache_limits)
         taken = {(r[0], r[1]) for r in routes}
         if ("GET", "/openapi.json") not in taken:
             routes.append(("GET", "/openapi.json", lambda: spec, [], False))
@@ -2106,10 +2106,10 @@ class Velo:
             for i in range(nloops):
                 event_loops.append(self._start_loop(i))
             if banner:
-                print(f"Velo serving {len(self._routes)} routes on http://{host}:{port} "
+                print(f"Salama serving {len(self._routes)} routes on http://{host}:{port} "
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
-            velo_core.images_configure(self._images)
-            velo_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, fd,
+            salama_core.images_configure(self._images)
+            salama_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, fd,
                             self._statics, self._gzip, self._limits)
         finally:
             _STOPPING.set()
@@ -2121,7 +2121,7 @@ class Velo:
                 try:
                     asyncio.run_coroutine_threadsafe(self._loop_exit(), loop).result(timeout=15)
                 except Exception as e:  # report, but keep shutting down
-                    print(f"veloapi: shutdown hook failed: {e!r}", file=sys.stderr)
+                    print(f"salama: shutdown hook failed: {e!r}", file=sys.stderr)
                 loop.call_soon_threadsafe(loop.stop)
             for fn in self._shutdown:
                 try:
@@ -2129,7 +2129,7 @@ class Velo:
                     if inspect.isawaitable(out):
                         asyncio.run(out)
                 except Exception as e:
-                    print(f"veloapi: on_shutdown hook failed: {e!r}", file=sys.stderr)
+                    print(f"salama: on_shutdown hook failed: {e!r}", file=sys.stderr)
             if main:
                 signal.signal(signal.SIGINT, old_sigint)
 
@@ -2148,11 +2148,11 @@ class Velo:
             loop = uvloop.new_event_loop()
         except ImportError:
             loop = asyncio.new_event_loop()
-        if os.environ.get("VELO_EAGER", "1") != "0":
+        if os.environ.get("SALAMA_EAGER", "1") != "0":
             # a handler that finishes without waiting (cache hit, validation error) completes
             # inside create_task, without another trip through the loop
             loop.set_task_factory(asyncio.eager_task_factory)
-        if os.environ.get("VELO_BATCH", "1") != "0":
+        if os.environ.get("SALAMA_BATCH", "1") != "0":
             _INBOXES[loop] = _Inbox(loop)
         _LOOPS.append(loop)
         ready = threading.Event()
@@ -2174,7 +2174,7 @@ class Velo:
             ready.set()
             loop.run_forever()
 
-        threading.Thread(target=main, name=f"veloapi-loop-{i}", daemon=True).start()
+        threading.Thread(target=main, name=f"salama-loop-{i}", daemon=True).start()
         ready.wait()
         if error:
             raise error[0]

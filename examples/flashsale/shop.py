@@ -1,4 +1,4 @@
-"""Flash-sale logic, the same for veloapi and FastAPI (no web framework in here).
+"""Flash-sale logic, the same for salama and FastAPI (no web framework in here).
 
 A buy is three steps:
   1. reserve  - one short transaction: take one item from stock and create a 'pending' order

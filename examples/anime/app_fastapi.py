@@ -80,8 +80,8 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Hanabi anime API (FastAPI)", version="0.1.0", lifespan=lifespan)
-# ANIME_CACHE=1: a simple in-process response cache (same rules and TTLs as veloapi's), so that
-# comparisons with veloapi's cache are fair. Off by default: plain FastAPI.
+# ANIME_CACHE=1: a simple in-process response cache (same rules and TTLs as salama's), so that
+# comparisons with salama's cache are fair. Off by default: plain FastAPI.
 CACHE = os.environ.get("ANIME_CACHE", "0") == "1"
 app.include_router(routes.make_router(fastapi, invalidate=SimpleCache.invalidate if CACHE else None))
 app.add_middleware(GZipMiddleware, minimum_size=1000)

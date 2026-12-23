@@ -1459,6 +1459,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "salama_core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "deadpool-postgres",
+ "fast_image_resize",
+ "flate2",
+ "futures-util",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "image",
+ "matchit",
+ "percent-encoding",
+ "pyo3",
+ "ravif",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-webpki",
+ "serde_json",
+ "sha1_smol",
+ "sha2",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "webp",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1830,38 +1862,6 @@ dependencies = [
  "aligned-vec",
  "num-traits",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "velo_core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "deadpool-postgres",
- "fast_image_resize",
- "flate2",
- "futures-util",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "image",
- "matchit",
- "percent-encoding",
- "pyo3",
- "ravif",
- "rustls",
- "rustls-native-certs",
- "rustls-webpki",
- "serde_json",
- "sha1_smol",
- "sha2",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "webp",
 ]
 
 [[package]]

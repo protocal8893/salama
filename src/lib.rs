@@ -1,4 +1,4 @@
-//! velo_core: Rust core for the Velo prototype.
+//! salama_core: Rust core for the Salama prototype.
 //!
 //! Python declares routes plus a "request plan" (which params each handler needs,
 //! where they come from and their types). Everything except running the handler
@@ -46,7 +46,7 @@ enum Source {
     Query,
     Header,
     Body,
-    /// the whole request as a `velo.Request` object (slow path, used by middleware too)
+    /// the whole request as a `salama.Request` object (slow path, used by middleware too)
     Request,
 }
 
@@ -140,7 +140,7 @@ struct App {
     limits: Limits,
 }
 
-/// Request limits (`Velo(max_body_bytes=..., ...)`).
+/// Request limits (`Salama(max_body_bytes=..., ...)`).
 #[derive(Clone, Copy)]
 struct Limits {
     max_body: usize,
@@ -900,7 +900,7 @@ enum Val {
     Missing,
 }
 
-/// Everything about the request a `velo.Request` object can expose.
+/// Everything about the request a `salama.Request` object can expose.
 struct ReqData {
     method: String,
     path: String,
@@ -911,14 +911,14 @@ struct ReqData {
     ws: Option<Arc<ws::WsShared>>,
 }
 
-#[pyclass(frozen, name = "Request", module = "velo")]
+#[pyclass(frozen, name = "Request", module = "salama")]
 struct PyRequest {
     d: Arc<ReqData>,
 }
 
 #[pymethods]
 impl PyRequest {
-    /// the WebSocket of a websocket route (used by veloapi.WebSocket)
+    /// the WebSocket of a websocket route (used by salama.WebSocket)
     fn _ws(&self) -> PyResult<ws::WsConn> {
         match &self.d.ws {
             Some(sh) => Ok(ws::WsConn { sh: sh.clone() }),
@@ -1444,8 +1444,8 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
             write_json(&v, out, depth + 1)?;
         }
         out.push(b']');
-    } else if let Ok(raw) = obj.getattr("__velo_raw_json__") {
-        // veloapi.RawJSON: JSON text made elsewhere (e.g. Postgres.fetch_json), written as is
+    } else if let Ok(raw) = obj.getattr("__salama_raw_json__") {
+        // salama.RawJSON: JSON text made elsewhere (e.g. Postgres.fetch_json), written as is
         out.extend_from_slice(raw.cast::<PyBytes>()?.as_bytes());
     } else if let Ok(d) = obj.getattr("__dict__") {
         // dataclass / pydantic model / plain object: encode its public fields
@@ -1817,7 +1817,7 @@ enum SyncMode {
 }
 
 static SYNC_MODE: std::sync::LazyLock<SyncMode> = std::sync::LazyLock::new(|| {
-    match std::env::var("VELO_SYNC_MODE").as_deref() {
+    match std::env::var("SALAMA_SYNC_MODE").as_deref() {
         Ok("inline") => SyncMode::Inline,
         _ => SyncMode::BlockInPlace,
     }
@@ -1825,7 +1825,7 @@ static SYNC_MODE: std::sync::LazyLock<SyncMode> = std::sync::LazyLock::new(|| {
 
 /// An exception from a handler: `HTTPException` becomes its response, anything else a logged 500.
 fn error_response(py: Python<'_>, e: PyErr) -> Resp {
-    if let Ok(as_response) = e.value(py).getattr("_velo_as_response") {
+    if let Ok(as_response) = e.value(py).getattr("_salama_as_response") {
         match as_response.call0().and_then(|r| encode_response(&r)) {
             Ok(r) => return r,
             Err(e2) => e2.print(py),
@@ -2079,13 +2079,13 @@ fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
         return Ok(respond(StatusCode::OK, "application/octet-stream", b.as_bytes().to_vec()));
     }
     if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>()) {
-        if out.hasattr("__velo_stream__")? {
+        if out.hasattr("__salama_stream__")? {
             return stream::encode_streaming(out);
         }
-        if out.hasattr("__velo_proxy__")? {
+        if out.hasattr("__salama_proxy__")? {
             return stream::encode_proxy(out);
         }
-        if out.hasattr("__velo_response__")? {
+        if out.hasattr("__salama_response__")? {
             return encode_response(out);
         }
     }
@@ -2094,7 +2094,7 @@ fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     Ok(respond(StatusCode::OK, "application/json", buf))
 }
 
-/// velo.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
+/// salama.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
 fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let status = StatusCode::from_u16(out.getattr("status_code")?.extract()?)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -2169,7 +2169,7 @@ impl Acceptor {
     fn thread(l: std::net::TcpListener) -> std::io::Result<Acceptor> {
         l.set_nonblocking(false)?;
         let (tx, rx) = tokio::sync::mpsc::channel(256);
-        std::thread::Builder::new().name("veloapi-accept".into()).spawn(move || loop {
+        std::thread::Builder::new().name("salama-accept".into()).spawn(move || loop {
             let r = l.accept().map(|(s, _)| s).and_then(|s| s.set_nonblocking(true).map(|_| s));
             let failed = r.is_err();
             if tx.blocking_send(r).is_err() {
@@ -2199,8 +2199,8 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
         // async runtime in each process loses the read wake-up of some accepted connections
         // (seen as ~1 request in 1,600 hanging while workers start). A plain blocking accept in a
         // thread of its own avoids it.
-        // (VELO_ACCEPT_THREAD=0 turns it off.)
-        Some(l) if cfg!(windows) && std::env::var("VELO_ACCEPT_THREAD").as_deref() != Ok("0") => Acceptor::thread(l)?,
+        // (SALAMA_ACCEPT_THREAD=0 turns it off.)
+        Some(l) if cfg!(windows) && std::env::var("SALAMA_ACCEPT_THREAD").as_deref() != Ok("0") => Acceptor::thread(l)?,
         // multi-process mode: every worker accepts on the same socket (made by the parent)
         Some(l) => Acceptor::Tokio(TcpListener::from_std(l)?),
         None => Acceptor::Tokio(TcpListener::bind(addr).await?),
@@ -2213,7 +2213,7 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
             Ok(stream) => stream,
             Err(e) => {
                 // out of file handles, connection reset before accept, ...: keep serving
-                eprintln!("veloapi: accept failed: {e}");
+                eprintln!("salama: accept failed: {e}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
@@ -2311,7 +2311,7 @@ fn serve(
 }
 
 #[pymodule(gil_used = false)]
-fn velo_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn salama_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(cache_configure, m)?)?;
     m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;

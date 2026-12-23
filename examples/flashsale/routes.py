@@ -1,4 +1,4 @@
-"""The shop's HTTP API, one definition for veloapi and FastAPI (fw is either module).
+"""The shop's HTTP API, one definition for salama and FastAPI (fw is either module).
 
 GET  /api/products/{id}            product, stock left, state (upcoming / live / sold_out)
 POST /api/products/{id}/buy        headers X-User-Id and Idempotency-Key; no body
@@ -41,7 +41,7 @@ def make_router(fw, db, psp, cache: bool = False):
         if token != ADMIN_TOKEN:
             raise HTTPException(403, "admin token required")
 
-    # the product page is read by everyone at the start of a sale: veloapi answers it from its
+    # the product page is read by everyone at the start of a sale: salama answers it from its
     # Rust cache for 1 s (stock shown may be 1 s old; buying always checks the database)
     @api.get("/products/{pid}", tags=["shop"], **({"cache": 1} if cache else {}))
     async def get_product(pid: int = pid_path()) -> dict:

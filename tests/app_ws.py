@@ -2,9 +2,9 @@
 import asyncio
 import sys
 
-from veloapi import Depends, Header, Velo, WebSocket, WebSocketDisconnect, publish, topics
+from salama import Depends, Header, Salama, WebSocket, WebSocketDisconnect, publish, topics
 
-app = Velo()
+app = Salama()
 STATE = {"closed": [], "errors": 0}
 
 

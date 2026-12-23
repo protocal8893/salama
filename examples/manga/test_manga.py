@@ -1,4 +1,4 @@
-"""End-to-end tests for the manga API: the same checks against app_velo.py and app_fastapi.py, then a
+"""End-to-end tests for the manga API: the same checks against app_salama.py and app_fastapi.py, then a
 comparison of their public GET answers (both run the same routes.py and SQL).
 
     python test_manga.py                   # each server gets a temporary SQLite copy of manga.db
@@ -57,9 +57,9 @@ def req(port, method, path, body=None, token=None, headers=None):
 
 def start(kind: str, port: int, db: str) -> subprocess.Popen:
     env = dict(os.environ, MANGA_DB=db, MANGA_REMOTE_COVERS="0", PYTHONUNBUFFERED="1")
-    if kind == "velo":
+    if kind == "salama":
         env.pop("MANGA_IMAGES", None)
-        cmd = [PY, "app_velo.py", str(port)]
+        cmd = [PY, "app_salama.py", str(port)]
     else:
         cmd = [PY, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning"]
     p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -110,7 +110,7 @@ def suite(kind: str, port: int) -> dict:
 
     # page images
     url = c["page_urls"][0]
-    if kind == "velo":
+    if kind == "salama":
         s, body, h = req(port, "GET", url + "?w=768", headers={"Accept": "image/webp,*/*"})
         check(f"{kind} page webp", s == 200 and h["content-type"] == "image/webp" and len(body) < 300_000, h.get("content-type"))
         s, body, h = req(port, "GET", url + "?w=768", headers={"Accept": "*/*"})
@@ -164,15 +164,15 @@ def main() -> None:
     tmp = Path(tempfile.mkdtemp())
     procs, results = [], {}
     try:
-        for kind, port in (("velo", 8190), ("fastapi", 8191)):
+        for kind, port in (("salama", 8190), ("fastapi", 8191)):
             db = SOURCE_DB
             if not IS_PG:
                 db = str(tmp / f"{kind}.db")
                 shutil.copy(SOURCE_DB, db)
             procs.append(start(kind, port, db))
             results[kind] = suite(kind, port)
-        for k in results["velo"]:
-            check(f"same answer: {k}", strip_urls(results["velo"][k]) == strip_urls(results["fastapi"][k]))
+        for k in results["salama"]:
+            check(f"same answer: {k}", strip_urls(results["salama"][k]) == strip_urls(results["fastapi"][k]))
     finally:
         for p in procs:
             p.terminate()

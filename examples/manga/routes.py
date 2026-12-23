@@ -1,7 +1,7 @@
 """The manga API, written once in FastAPI style (like the anime example).
 
-make_router(fastapi) and make_router(veloapi) build the same routes on either framework;
-app_velo.py and app_fastapi.py only add start-up, images, static files and gzip.
+make_router(fastapi) and make_router(salama) build the same routes on either framework;
+app_salama.py and app_fastapi.py only add start-up, images, static files and gzip.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def card(row: dict) -> dict:
 
 
 def make_router(fw, cache: bool = False, invalidate=None):
-    """fw is the fastapi or the veloapi module. cache=True (veloapi) declares CACHE_TTL routes
+    """fw is the fastapi or the salama module. cache=True (salama) declares CACHE_TTL routes
     with `cache=`; invalidate(path=... | prefix=...) runs after writes that change cached answers."""
     APIRouter, Depends, Header, HTTPException, Query = fw.APIRouter, fw.Depends, fw.Header, fw.HTTPException, fw.Query
 

@@ -1,6 +1,6 @@
 """All SQL used by the API (Postgres syntax with $n placeholders; db.py adapts it for SQLite).
 
-app_velo.py and app_fastapi.py both go through routes.py, so both run exactly these statements.
+app_salama.py and app_fastapi.py both go through routes.py, so both run exactly these statements.
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ ANIME_DETAIL = (
     "(SELECT min(e.id) FROM episodes e WHERE e.anime_id = a.id AND e.number = 1) AS first_episode_id "
     "FROM anime a WHERE a.id = $1")
 ANIME_EXISTS = "SELECT id FROM anime WHERE id = $1"
-ANIMES_EXIST = "SELECT id FROM anime WHERE id = ANY($1)"  # the same for many requests at once (veloapi.Loader)
+ANIMES_EXIST = "SELECT id FROM anime WHERE id = ANY($1)"  # the same for many requests at once (salama.Loader)
 WATCHLIST_STATUS = "SELECT status FROM watchlist WHERE user_id = $1 AND anime_id = $2"
 EPISODES = ("SELECT id, number, title, duration_sec, aired_at, views FROM episodes WHERE anime_id = $1 "
             "ORDER BY number")

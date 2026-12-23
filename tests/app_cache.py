@@ -3,9 +3,9 @@ import itertools
 import os
 import sys
 
-from veloapi import APIRouter, Header, HTTPException, Response, Velo
+from salama import APIRouter, Header, HTTPException, Response, Salama
 
-app = Velo(cache_entry_max_bytes=50_000)
+app = Salama(cache_entry_max_bytes=50_000)
 app.add_gzip(500)
 counter = itertools.count(1)
 

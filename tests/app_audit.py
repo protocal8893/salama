@@ -11,12 +11,12 @@ from pydantic import BaseModel
 
 import time
 
-from veloapi import DatabaseUnavailable, Depends, HTTPException, Postgres, Velo
+from salama import DatabaseUnavailable, Depends, HTTPException, Postgres, Salama
 
-app = Velo(max_body_bytes=1000, header_timeout=2, body_timeout=2)
+app = Salama(max_body_bytes=1000, header_timeout=2, body_timeout=2)
 EVENTS: list = []
 
-static = pathlib.Path(tempfile.mkdtemp(prefix="velo-audit-"))
+static = pathlib.Path(tempfile.mkdtemp(prefix="salama-audit-"))
 (static / "index.html").write_text("<p>hi</p>")
 (static / ".env").write_text("SECRET=1")
 (static / ".well-known").mkdir()

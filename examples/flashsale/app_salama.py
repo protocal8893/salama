@@ -1,14 +1,14 @@
-"""Flash-sale shop on veloapi.
+"""Flash-sale shop on salama.
 
-    python app_velo.py [PORT]          # http://127.0.0.1:8600/docs
-    WORKERS=4 python app_velo.py       # 4 processes (Python 3.14); on 3.14t one process uses all cores
+    python app_salama.py [PORT]          # http://127.0.0.1:8600/docs
+    WORKERS=4 python app_salama.py       # 4 processes (Python 3.14); on 3.14t one process uses all cores
 """
 import contextlib
 import os
 import sys
 
-import veloapi
-from veloapi import Velo
+import salama
+from salama import Salama
 
 import routes
 from db import PSP_POOL_SIZE, SCHEMA, make_db
@@ -26,12 +26,12 @@ async def lifespan(_app):
     await db.stop()
 
 
-app = Velo(title="Flash sale (veloapi)", version="0.1.0", lifespan=lifespan)
-app.include_router(routes.make_router(veloapi, db, psp, cache=os.environ.get("FS_CACHE", "1") != "0"))
+app = Salama(title="Flash sale (salama)", version="0.1.0", lifespan=lifespan)
+app.include_router(routes.make_router(salama, db, psp, cache=os.environ.get("FS_CACHE", "1") != "0"))
 
 
 async def create_schema() -> None:
-    from veloapi import Postgres
+    from salama import Postgres
     from db import URL
 
     pg = Postgres(URL, max_size=1)

@@ -1,9 +1,9 @@
-"""veloapi.Postgres through the server: python tests/app_pg.py PORT DSN"""
+"""salama.Postgres through the server: python tests/app_pg.py PORT DSN"""
 import sys
 
-from veloapi import Postgres, Velo
+from salama import Postgres, Salama
 
-app = Velo()
+app = Salama()
 db = Postgres(sys.argv[2], max_size=8)
 
 

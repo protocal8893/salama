@@ -7,7 +7,7 @@ Every answer is computed from the database: this app has no response cache.
 
     python loadtest/nplus1.py --site [--conns 8,64]
 
-The anime site itself (app_velo.py, Rust driver, response cache off) with ANIME_BATCH=0 and 1: does
+The anime site itself (app_salama.py, Rust driver, response cache off) with ANIME_BATCH=0 and 1: does
 sharing the "does this anime/episode exist" lookups between requests pay? Runs alternate; queries
 are counted by Postgres (committed transactions). Saves watch progress for one existing user.
 """
@@ -53,7 +53,7 @@ def wait_for(port: int, path: str) -> None:
 def site(port: int, seconds: int, conns: list[int]) -> None:
     import asyncio
 
-    from veloapi import Postgres
+    from salama import Postgres
 
     sys.path.insert(0, str(HERE.parent))
     import auth
@@ -95,7 +95,7 @@ def site(port: int, seconds: int, conns: list[int]) -> None:
             for batch in (("0", "1") if round_ % 2 == 0 else ("1", "0")):
                 env = {**os.environ, "ANIME_DB": dsn, "ANIME_DRIVER": "rust", "ANIME_CACHE": "0", "ANIME_IMAGES": "0", "ANIME_BATCH": batch,
                        "ANIME_SECRET": auth_secret, "WORKERS": "1"}
-                server = subprocess.Popen([sys.executable, "app_velo.py", str(port)], cwd=HERE.parent, env=env, stdout=subprocess.DEVNULL)
+                server = subprocess.Popen([sys.executable, "app_salama.py", str(port)], cwd=HERE.parent, env=env, stdout=subprocess.DEVNULL)
                 try:
                     wait_for(port, "/api/health")
                     for name, args in loads.items():

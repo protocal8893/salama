@@ -1,4 +1,4 @@
-"""Write-heavy load test of POST /api/events (Postgres), veloapi vs FastAPI.
+"""Write-heavy load test of POST /api/events (Postgres), salama vs FastAPI.
 
     python loadtest/run_events.py [setup ...]     (from examples/anime, ANIME_DB=postgresql://...)
 
@@ -35,10 +35,10 @@ BODY = json.dumps({"events": [{"type": "view", "anime_id": a} for a in (16498, 2
 
 # name: (framework, python, workers, driver)
 SETUPS = {
-    "velo-314-w1-rust": ("velo", "3.14", 1, "rust"),
-    "velo-314-w4-rust": ("velo", "3.14", 4, "rust"),
-    "velo-314t-w1-rust": ("velo", "3.14t", 1, "rust"),
-    "velo-314-w1-asyncpg": ("velo", "3.14", 1, "asyncpg"),
+    "salama-314-w1-rust": ("salama", "3.14", 1, "rust"),
+    "salama-314-w4-rust": ("salama", "3.14", 4, "rust"),
+    "salama-314t-w1-rust": ("salama", "3.14t", 1, "rust"),
+    "salama-314-w1-asyncpg": ("salama", "3.14", 1, "asyncpg"),
     "fastapi-314-w1": ("fastapi", "3.14", 1, "asyncpg"),
     "fastapi-314-w4": ("fastapi", "3.14", 4, "asyncpg"),
     "fastapi-314t-w1": ("fastapi", "3.14t", 1, "asyncpg"),
@@ -90,8 +90,8 @@ def oha(port: int, seconds: int) -> dict:
 def start(name: str, port: int, stop_file: Path) -> subprocess.Popen:
     fw, py, workers, driver = SETUPS[name]
     env = dict(os.environ, ANIME_DB=URL, ANIME_DRIVER=driver, PYTHONUNBUFFERED="1", WORKERS=str(workers))
-    if fw == "velo":
-        cmd = [str(PY[py]), "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [str(PY[py]), "app_salama.py", str(port)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--workers", str(workers),
                "--log-level", "warning", "--no-access-log"]
@@ -113,7 +113,7 @@ def start(name: str, port: int, stop_file: Path) -> subprocess.Popen:
 
 def run(name: str, port: int) -> dict:
     sql("TRUNCATE events")
-    stop_file = Path(tempfile.gettempdir()) / f"velo-events-stop-{port}"
+    stop_file = Path(tempfile.gettempdir()) / f"salama-events-stop-{port}"
     stop_file.unlink(missing_ok=True)
     p = start(name, port, stop_file)
     try:

@@ -1,12 +1,12 @@
-# Postgres with veloapi
+# Postgres with salama
 
 [ภาษาไทย](database.th.md)
 
-`veloapi.Postgres` is a Postgres driver written in Rust (tokio-postgres). One pool serves every
+`salama.Postgres` is a Postgres driver written in Rust (tokio-postgres). One pool serves every
 thread and event loop of the process; the API follows asyncpg, so code moves over unchanged.
 
 ```python
-from veloapi import Postgres
+from salama import Postgres
 
 db = Postgres("postgresql://user:pass@127.0.0.1:5432/shop", max_size=20)
 
@@ -168,7 +168,7 @@ All rows go to the server in one round trip and are applied all or none (inside
 
 ## Errors
 
-Errors from Postgres raise `veloapi.PgError` (a `RuntimeError`) with:
+Errors from Postgres raise `salama.PgError` (a `RuntimeError`) with:
 
 - `e.sqlstate`: the five-character code, e.g. `"23505"` (unique violation)
 - `e.constraint`: the constraint named in the message, e.g. `"orders_user_key"`
@@ -183,7 +183,7 @@ except PgError as e:
 ```
 
 When the database cannot be reached (down, restarting, no free connection in time), queries
-raise `veloapi.DatabaseUnavailable`, which answers **503** with `Retry-After` unless the handler
+raise `salama.DatabaseUnavailable`, which answers **503** with `Retry-After` unless the handler
 catches it. The pool reconnects on its own once the database is back.
 
 ## Types

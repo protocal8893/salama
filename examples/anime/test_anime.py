@@ -1,4 +1,4 @@
-"""End-to-end tests for the anime API: the same checks against app_velo.py and app_fastapi.py,
+"""End-to-end tests for the anime API: the same checks against app_salama.py and app_fastapi.py,
 then a comparison of their GET responses (both run the same routes.py and SQL).
 
     python test_anime.py                  # SQLite copy of anime.db (run load_db.py first)
@@ -66,8 +66,8 @@ def req(port: int, method: str, path: str, body=None, token: str | None = None, 
 
 def start(kind: str, port: int, db_url: str) -> subprocess.Popen:
     env = dict(os.environ, ANIME_DB=db_url, PYTHONUNBUFFERED="1")
-    if kind == "velo":
-        cmd = [PY, str(HERE / "app_velo.py"), str(port)]
+    if kind == "salama":
+        cmd = [PY, str(HERE / "app_salama.py"), str(port)]
     else:
         cmd = [PY, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning", "--app-dir", str(HERE)]
     p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -357,24 +357,24 @@ def main() -> None:
     servers = []
     try:
         urls = {}
-        for kind in ("velo", "fastapi"):
+        for kind in ("salama", "fastapi"):
             if IS_PG:
                 urls[kind] = SOURCE_DB
             else:
                 dst = tmp / f"{kind}.db"
                 src = sqlite3_backup(SOURCE_DB, dst)
                 urls[kind] = str(src)
-        ports = {"velo": 8421, "fastapi": 8422}
-        for kind in ("velo", "fastapi"):
+        ports = {"salama": 8421, "fastapi": 8422}
+        for kind in ("salama", "fastapi"):
             servers.append(start(kind, ports[kind], urls[kind]))
         # compare first, before the functional tests add rows
-        compare(ports["velo"], ports["fastapi"])
-        functional("veloapi", ports["velo"])
+        compare(ports["salama"], ports["fastapi"])
+        functional("salama", ports["salama"])
         functional("fastapi", ports["fastapi"])
         if not IS_PG:
             import sqlite3
 
-            with sqlite3.connect(urls["velo"]) as c:
+            with sqlite3.connect(urls["salama"]) as c:
                 h = c.execute("SELECT password_hash FROM users WHERE username = 'malee_senpai001'").fetchone()[0]
             check("login replaced the seeded PBKDF2 hash with scrypt", h.split("$")[0], "scrypt")
     finally:

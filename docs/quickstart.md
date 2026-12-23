@@ -2,7 +2,7 @@
 
 [ภาษาไทย](quickstart.th.md)
 
-veloapi lets you write web APIs the FastAPI way (decorators, type hints, Pydantic models), while
+salama lets you write web APIs the FastAPI way (decorators, type hints, Pydantic models), while
 HTTP, routing, validation and JSON encoding run in Rust. You only write Python.
 
 ## 1. Install
@@ -14,17 +14,17 @@ prebuilt for Windows, Linux and macOS.
 python -m venv .venv
 # Windows:      .venv\Scripts\activate
 # Linux/macOS:  source .venv/bin/activate
-pip install veloapi pydantic
+pip install salama pydantic
 ```
 
-> With [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install veloapi pydantic`
+> With [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install salama pydantic`
 
 ## 2. Create an app
 
-Let veloapi write a starter project:
+Let salama write a starter project:
 
 ```bash
-veloapi new myapi
+salama new myapi
 cd myapi
 ```
 
@@ -32,9 +32,9 @@ or write `main.py` yourself:
 
 ```python
 from pydantic import BaseModel
-from veloapi import Velo
+from salama import Salama
 
-app = Velo(title="My API")
+app = Salama(title="My API")
 
 
 class Item(BaseModel):
@@ -61,12 +61,12 @@ def create_item(item: Item) -> dict:
 ## 3. Run it
 
 ```bash
-veloapi run main:app --reload
+salama run main:app --reload
 ```
 
 - `main:app` means "the variable `app` in `main.py`".
 - `--reload` restarts the server when you save a `.py` file. Use it while developing.
-- `python -m veloapi run main:app` works too, if the `veloapi` command is not on your PATH.
+- `python -m salama run main:app` works too, if the `salama` command is not on your PATH.
 
 Open <http://127.0.0.1:8000/items/5?verbose=true>.
 
@@ -77,7 +77,7 @@ The raw OpenAPI 3.1 schema is at <http://127.0.0.1:8000/openapi.json>.
 
 ## 5. Validation for free
 
-Send a wrong type and veloapi answers `422` with the same error format as FastAPI, before your
+Send a wrong type and salama answers `422` with the same error format as FastAPI, before your
 function runs:
 
 ```bash
@@ -87,7 +87,7 @@ curl -X POST http://127.0.0.1:8000/items -H "content-type: application/json" -d 
 ## 6. Run in production
 
 ```bash
-veloapi run main:app --host 0.0.0.0 --port 8000
+salama run main:app --host 0.0.0.0 --port 8000
 ```
 
 `--workers` is chosen for you and the choice is printed at startup:
@@ -101,12 +101,12 @@ Set `--workers N` and `--threads N` yourself to override.
 
 ## When something is wrong
 
-veloapi checks your app at startup and tells you what to fix, for example:
+salama checks your app at startup and tells you what to fix, for example:
 
 ```
-veloapi: error: get_user(): the path '/users/{user_id}' has {user_id} but the function has
+salama: error: get_user(): the path '/users/{user_id}' has {user_id} but the function has
 no parameter 'user_id'; add `user_id: str` (or int) to get_user()
-veloapi: error: port 8000 is in use (another server is running on it); try --port 8001, or stop the other server
+salama: error: port 8000 is in use (another server is running on it); try --port 8001, or stop the other server
 ```
 
 Next: [moving an app from FastAPI](migrate-from-fastapi.md).

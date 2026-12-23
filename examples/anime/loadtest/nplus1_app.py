@@ -1,16 +1,16 @@
 """One page, five ways to load its related rows (see nplus1.py): python loadtest/nplus1_app.py PORT
 
 The page: N popular anime, each with its studios, its three newest reviews and their authors.
-/loop and /gather are the N+1 mistake, /children and /loader the two cures in veloapi, /sql does it
+/loop and /gather are the N+1 mistake, /children and /loader the two cures in salama, /sql does it
 all in one hand-written statement. All five answer the same JSON.
 """
 import asyncio
 import os
 import sys
 
-from veloapi import Postgres, Velo
+from salama import Postgres, Salama
 
-app = Velo()
+app = Salama()
 db = Postgres(os.environ.get("ANIME_DB", "postgresql://bench:bench@127.0.0.1:5432/anime"), max_size=20)
 queries = [0]
 _q = db._q

@@ -1,4 +1,4 @@
-"""The anime catalogue and its embedding index (shared by the veloapi and FastAPI apps).
+"""The anime catalogue and its embedding index (shared by the salama and FastAPI apps).
 
 Data: ../anime/seed/anime.json (AniList/Jikan, internal testing only, not in git).
 Embeddings are computed once and cached in a .npy file next to this one (not in git).

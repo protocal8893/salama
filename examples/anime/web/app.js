@@ -94,10 +94,10 @@ function requireLogin() {
 }
 
 // ---------- components ----------
-// Images go through veloapi's image mount when the server has one (/_velo/img.js defines veloImg):
+// Images go through salama's image mount when the server has one (/_salama/img.js defines salamaImg):
 // right size for the screen, AVIF/WebP, lazy loading, width/height reserved. Otherwise plain <img>.
 function poster(src, o) {
-  if (window.veloImg) return window.veloImg(src, o);
+  if (window.salamaImg) return window.salamaImg(src, o);
   const a = [`src="${esc(src)}"`, `alt="${esc(o.alt || "")}"`];
   if (o.cls) a.push(`class="${esc(o.cls)}"`);
   if (!o.priority) a.push('loading="lazy"');

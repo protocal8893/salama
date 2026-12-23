@@ -1,6 +1,6 @@
-"""End-to-end tests: start tests/app_deps.py and bench/app_velo.py, call them over HTTP.
+"""End-to-end tests: start tests/app_deps.py and bench/app_salama.py, call them over HTTP.
 
-Run: python tests/test_app.py   (needs veloapi installed: `maturin develop` or a wheel)
+Run: python tests/test_app.py   (needs salama installed: `maturin develop` or a wheel)
 """
 import json
 import os
@@ -43,7 +43,7 @@ def call(port: int, path: str, method: str = "GET", body: dict | None = None, he
 
 
 def have_postgres() -> bool:
-    if os.environ.get("VELO_SKIP_DB"):
+    if os.environ.get("SALAMA_SKIP_DB"):
         return False
     try:
         socket.create_connection(("127.0.0.1", 5432), 0.5).close()
@@ -53,18 +53,18 @@ def have_postgres() -> bool:
 
 
 def startup_errors(check) -> None:
-    """Mistakes in an app give a VeloError at startup that names the function and the fix."""
-    from veloapi import Request, Velo, VeloError
+    """Mistakes in an app give a SalamaError at startup that names the function and the fix."""
+    from salama import Request, Salama, SalamaError
 
     def error_of(build) -> str:
         try:
             build()
-        except VeloError as e:
+        except SalamaError as e:
             return str(e)
         return "(no error)"
 
     def unsupported():
-        app = Velo()
+        app = Salama()
 
         @app.get("/tags")
         def tags(t: set[int]) -> list:
@@ -75,7 +75,7 @@ def startup_errors(check) -> None:
           all(x in msg for x in ("tags()", "'t'", "set[int]", "Use int, float")), True)
 
     def missing_path_param():
-        app = Velo()
+        app = Salama()
 
         @app.get("/users/{user_id}")
         def get_user(id: int) -> dict:
@@ -86,7 +86,7 @@ def startup_errors(check) -> None:
           all(x in msg for x in ("get_user()", "{user_id}", "add `user_id")), True)
 
     def duplicate():
-        app = Velo()
+        app = Salama()
 
         @app.get("/users/{user_id}")
         def one(user_id: int) -> dict:
@@ -100,7 +100,7 @@ def startup_errors(check) -> None:
     check("error: duplicate route", all(x in msg for x in ("two()", "GET /users/{uid}", "one()")), True)
 
     def sync_middleware():
-        app = Velo()
+        app = Salama()
 
         @app.middleware("http")
         def log(request: Request, call_next):
@@ -119,7 +119,7 @@ def startup_errors(check) -> None:
     def port_in_use():
         busy = socket.create_server(("127.0.0.1", 8398))
         try:
-            Velo().run("127.0.0.1", 8398)
+            Salama().run("127.0.0.1", 8398)
         finally:
             busy.close()
 
@@ -161,7 +161,7 @@ def images_tests(check) -> None:
     """app.images(): formats, widths, limits, cache, paths, SSRF (tests/app_images.py)."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from veloapi import images, img_tag
+    from salama import images, img_tag
 
     port = 8314
     p = start(ROOT / "tests" / "app_images.py", port)
@@ -238,8 +238,8 @@ def images_tests(check) -> None:
             codes = list(pool.map(lambda _: raw_get(port, "/img/photo.png?w=500", ANY)[0], range(20)))
         after = json.loads(call(port, "/stats")[1])[0]["transforms"]
         check("images: 20 concurrent misses of one variant -> one transform", (codes, after - before), ([200] * 20, 1))
-        s, h, b = raw_get(port, "/_velo/img.js")
-        check("images: JS helper served", (s, b"veloImg" in b), (200, True))
+        s, h, b = raw_get(port, "/_salama/img.js")
+        check("images: JS helper served", (s, b"salamaImg" in b), (200, True))
         tag = img_tag("https://s4.anilist.co/a/b.jpg", "Poster", width=180, height=270)
         check("img_tag: srcset, sizes, size, lazy",
               all(x in tag for x in ('src="/img/s4.anilist.co/a/b.jpg?w=256"', 'srcset="/img/s4.anilist.co/a/b.jpg?w=256 256w, /img/s4.anilist.co/a/b.jpg?w=384 384w"',
@@ -330,7 +330,7 @@ def phase1_tests(check) -> None:
         check("static: folder serves its index.html", (s, b"sub index" in b), (200, True))
         traversal = [raw_get(port, path)[0] for path in
                      ("/../app_phase1.py", "/%2e%2e/app_phase1.py", "/..%2fapp_phase1.py", "/sub/..%5c..%5capp_phase1.py",
-                      "/C:%5cWindows%5cwin.ini", "/%2e%2e%2f%2e%2e%2fbench%2fapp_velo.py")]
+                      "/C:%5cWindows%5cwin.ini", "/%2e%2e%2f%2e%2e%2fbench%2fapp_salama.py")]
         check("static: no path traversal", traversal, [404] * len(traversal))
         s, h, b = raw_get(port, "/api/nope")
         check("unknown API path is still a JSON 404", (s, json.loads(b)), (404, {"detail": "Not Found"}))
@@ -445,28 +445,28 @@ def cache_tests(check) -> None:
         p.wait()
 
     # declaration errors
-    import veloapi
+    import salama
 
-    a = veloapi.Velo()
+    a = salama.Salama()
     for kw, label in (({"cache": 10}, "POST"), ({"cache": 0}, "GET"), ({"vary": ["x"]}, "GET")):
         try:
             a.route(label, "/x", **kw)(lambda: 1)
             got = "accepted"
-        except veloapi.VeloError:
-            got = "VeloError"
-        check(f"cache: bad declaration {label} {kw} rejected", got, "VeloError")
+        except salama.SalamaError:
+            got = "SalamaError"
+        check(f"cache: bad declaration {label} {kw} rejected", got, "SalamaError")
 
 
 def pg_tests(check) -> None:
-    """veloapi.Postgres (Rust driver): types, parameters, errors, threads, RawJSON in responses."""
+    """salama.Postgres (Rust driver): types, parameters, errors, threads, RawJSON in responses."""
     import asyncio
     import datetime as dt
     import threading
 
-    import veloapi
+    import salama
 
     dsn = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
-    db = veloapi.Postgres(dsn, max_size=8)
+    db = salama.Postgres(dsn, max_size=8)
     utc = dt.timezone.utc
 
     async def types():
@@ -491,16 +491,16 @@ def pg_tests(check) -> None:
                 errs.append("no error")
             except RuntimeError as e:
                 errs.append(str(e).split(" (")[0][:30])
-        await db.execute("CREATE TABLE IF NOT EXISTS velo_pg_test (id int PRIMARY KEY, note text)")
-        await db.execute("DELETE FROM velo_pg_test")
-        changed = [await db.execute("INSERT INTO velo_pg_test VALUES ($1, $2)", i, f"n{i}") for i in range(3)]
-        updated = await db.execute("UPDATE velo_pg_test SET note = 'x'")
+        await db.execute("CREATE TABLE IF NOT EXISTS salama_pg_test (id int PRIMARY KEY, note text)")
+        await db.execute("DELETE FROM salama_pg_test")
+        changed = [await db.execute("INSERT INTO salama_pg_test VALUES ($1, $2)", i, f"n{i}") for i in range(3)]
+        updated = await db.execute("UPDATE salama_pg_test SET note = 'x'")
         dup = "no error"
         try:
-            await db.execute("INSERT INTO velo_pg_test VALUES (1, 'again')")
+            await db.execute("INSERT INTO salama_pg_test VALUES (1, 'again')")
         except RuntimeError as e:
             dup = "23505" if "23505" in str(e) else str(e)
-        await db.execute("DROP TABLE velo_pg_test")
+        await db.execute("DROP TABLE salama_pg_test")
         none_row = await db.fetchrow("SELECT 1 WHERE false")
         return row, js, params, many, many_json, errs, changed, updated, dup, none_row
 
@@ -543,55 +543,55 @@ def pg_tests(check) -> None:
     check("pg: 8 threads x 200 concurrent queries, one pool", (results.count(True), failures), (8, []))
 
     async def tx_tests():
-        await db.execute("CREATE TABLE IF NOT EXISTS velo_tx_test (id int PRIMARY KEY, note text)")
-        await db.execute("TRUNCATE velo_tx_test")
+        await db.execute("CREATE TABLE IF NOT EXISTS salama_tx_test (id int PRIMARY KEY, note text)")
+        await db.execute("TRUNCATE salama_tx_test")
         out = {}
         # executemany: 2000 rows, all or nothing
-        n = await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(i, f"r{i}") for i in range(2000)])
-        out["many"] = (n, await db.fetchval("SELECT count(*) FROM velo_tx_test"))
+        n = await db.executemany("INSERT INTO salama_tx_test VALUES ($1, $2)", [(i, f"r{i}") for i in range(2000)])
+        out["many"] = (n, await db.fetchval("SELECT count(*) FROM salama_tx_test"))
         try:
-            await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(5000, "a"), (5001, "b"), (1, "duplicate")])
+            await db.executemany("INSERT INTO salama_tx_test VALUES ($1, $2)", [(5000, "a"), (5001, "b"), (1, "duplicate")])
             out["many_fail"] = "no error"
         except RuntimeError as e:
-            out["many_fail"] = ("23505" in str(e), await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 5000"))
-        out["many_empty"] = await db.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [])
+            out["many_fail"] = ("23505" in str(e), await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id >= 5000"))
+        out["many_empty"] = await db.executemany("INSERT INTO salama_tx_test VALUES ($1, $2)", [])
         # commit
         async with db.transaction() as tx:
-            await tx.execute("INSERT INTO velo_tx_test VALUES (9001, 'c')")
-            inside = await tx.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001")
-            outside = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001")  # another connection
-        out["commit"] = (inside, outside, await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9001"))
+            await tx.execute("INSERT INTO salama_tx_test VALUES (9001, 'c')")
+            inside = await tx.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9001")
+            outside = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9001")  # another connection
+        out["commit"] = (inside, outside, await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9001"))
         # rollback on exception
         try:
             async with db.transaction() as tx:
-                await tx.execute("INSERT INTO velo_tx_test VALUES (9002, 'r')")
+                await tx.execute("INSERT INTO salama_tx_test VALUES (9002, 'r')")
                 raise ValueError("boom")
         except ValueError:
             pass
-        out["rollback"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9002")
+        out["rollback"] = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9002")
         # a failing statement inside: the block raises, nothing is kept
         try:
             async with db.transaction() as tx:
-                await tx.execute("INSERT INTO velo_tx_test VALUES (9003, 'x')")
-                await tx.execute("INSERT INTO velo_tx_test VALUES (9003, 'x')")
+                await tx.execute("INSERT INTO salama_tx_test VALUES (9003, 'x')")
+                await tx.execute("INSERT INTO salama_tx_test VALUES (9003, 'x')")
         except RuntimeError:
             pass
-        out["failed_stmt"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9003")
+        out["failed_stmt"] = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9003")
         # executemany inside a transaction joins it
         try:
             async with db.transaction() as tx:
-                await tx.executemany("INSERT INTO velo_tx_test VALUES ($1, $2)", [(9100 + i, "m") for i in range(10)])
+                await tx.executemany("INSERT INTO salama_tx_test VALUES ($1, $2)", [(9100 + i, "m") for i in range(10)])
                 raise ValueError
         except ValueError:
             pass
-        out["many_in_tx"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 9100")
+        out["many_in_tx"] = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id >= 9100")
         # isolation level, and the connections all came back to the pool
         async with db.transaction("serializable") as tx:
             out["isolation"] = await tx.fetchval("SHOW transaction_isolation")
         # cancelled in the middle: connection discarded, pool still works
         async def slow():
             async with db.transaction() as tx:
-                await tx.execute("INSERT INTO velo_tx_test VALUES (9200, 's')")
+                await tx.execute("INSERT INTO salama_tx_test VALUES (9200, 's')")
                 await tx.fetchval("SELECT pg_sleep(5)")
         task = asyncio.create_task(slow())
         await asyncio.sleep(0.5)
@@ -601,26 +601,26 @@ def pg_tests(check) -> None:
         except asyncio.CancelledError:
             pass
         await asyncio.sleep(0.3)
-        out["cancelled"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id = 9200")
+        out["cancelled"] = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id = 9200")
         # 20 transactions at once on a pool of 8 (they wait for a connection, no deadlock)
         async def bump(i):
             async with db.transaction() as tx:
-                await tx.execute("INSERT INTO velo_tx_test VALUES ($1, 'p')", 9300 + i)
+                await tx.execute("INSERT INTO salama_tx_test VALUES ($1, 'p')", 9300 + i)
                 await tx.fetchval("SELECT pg_sleep(0.05)")
         await asyncio.wait_for(asyncio.gather(*(bump(i) for i in range(20))), 30)
-        out["parallel"] = await db.fetchval("SELECT count(*) FROM velo_tx_test WHERE id >= 9300")
+        out["parallel"] = await db.fetchval("SELECT count(*) FROM salama_tx_test WHERE id >= 9300")
         try:
             async with db.transaction("nonsense"):
                 pass
         except ValueError:
             out["bad_isolation"] = "ValueError"
-        await db.execute("DROP TABLE velo_tx_test")
+        await db.execute("DROP TABLE salama_tx_test")
         return out
 
     async def decimal_tests():
         from decimal import Decimal
 
-        ddb = veloapi.Postgres(dsn, max_size=2, numeric="decimal")
+        ddb = salama.Postgres(dsn, max_size=2, numeric="decimal")
         try:
             vals = ["0", "-0.00", "7.5000", "123456789012345678901234567890.123456789", "-0.000001", "10000", "1e3"]
             got = [await ddb.fetchval("SELECT $1::numeric", Decimal(v)) for v in vals]
@@ -643,44 +643,44 @@ def pg_tests(check) -> None:
     async def retry_tests():
         # two serializable transactions that read then write the same row: one gets 40001 and is
         # run again by run_in_transaction; with plain transaction() the error reaches the caller
-        await db.execute("DROP TABLE IF EXISTS velo_retry_test")
-        await db.execute("CREATE TABLE velo_retry_test (id int PRIMARY KEY, n int NOT NULL)")
-        await db.execute("INSERT INTO velo_retry_test VALUES (1, 0)")
+        await db.execute("DROP TABLE IF EXISTS salama_retry_test")
+        await db.execute("CREATE TABLE salama_retry_test (id int PRIMARY KEY, n int NOT NULL)")
+        await db.execute("INSERT INTO salama_retry_test VALUES (1, 0)")
         calls = [0]
         both_read = asyncio.Barrier(2)
 
         async def bump(tx):
             calls[0] += 1
-            n = await tx.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+            n = await tx.fetchval("SELECT n FROM salama_retry_test WHERE id = 1")
             if calls[0] <= 2:
                 await both_read.wait()  # the first two attempts overlap for sure
-            await tx.execute("UPDATE velo_retry_test SET n = $1 WHERE id = 1", n + 1)
+            await tx.execute("UPDATE salama_retry_test SET n = $1 WHERE id = 1", n + 1)
             return n
 
         await asyncio.gather(*(db.run_in_transaction(bump, isolation="serializable") for _ in range(2)))
-        final = await db.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+        final = await db.fetchval("SELECT n FROM salama_retry_test WHERE id = 1")
         try:
-            await db.execute("INSERT INTO velo_retry_test VALUES (1, 0)")
+            await db.execute("INSERT INTO salama_retry_test VALUES (1, 0)")
             err = None
-        except veloapi.PgError as e:
+        except salama.PgError as e:
             err = (e.sqlstate, e.constraint, isinstance(e, RuntimeError))
         no_retry = None
         both_read2 = asyncio.Barrier(2)
 
         async def bump_once():
             async with db.transaction("serializable") as tx:
-                n = await tx.fetchval("SELECT n FROM velo_retry_test WHERE id = 1")
+                n = await tx.fetchval("SELECT n FROM salama_retry_test WHERE id = 1")
                 await both_read2.wait()
-                await tx.execute("UPDATE velo_retry_test SET n = $1 WHERE id = 1", n + 1)
+                await tx.execute("UPDATE salama_retry_test SET n = $1 WHERE id = 1", n + 1)
 
         res = await asyncio.gather(bump_once(), bump_once(), return_exceptions=True)
         no_retry = sorted(getattr(r, "sqlstate", None) or "ok" for r in res)
-        await db.execute("DROP TABLE velo_retry_test")
+        await db.execute("DROP TABLE salama_retry_test")
         return final, calls[0], err, no_retry
 
     final, calls, err, no_retry = asyncio.run(retry_tests())
     check("pg: run_in_transaction retries a serialization failure", (final, calls), (2, 3))
-    check("pg: PgError has sqlstate and constraint", err, ("23505", "velo_retry_test_pkey", True))
+    check("pg: PgError has sqlstate and constraint", err, ("23505", "salama_retry_test_pkey", True))
     check("pg: without retry the 40001 reaches the caller", no_retry, ["40001", "ok"])
 
     out = asyncio.run(tx_tests())
@@ -716,10 +716,10 @@ def pg_loader_tests(check) -> None:
     import asyncio
     import threading
 
-    import veloapi
+    import salama
 
     dsn = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
-    db = veloapi.Postgres(dsn, max_size=4)
+    db = salama.Postgres(dsn, max_size=4)
     sent: list[tuple] = []
     real = db._q
 
@@ -778,9 +778,9 @@ def pg_loader_tests(check) -> None:
         t1.cancel()
         out["cancelled"] = (await t2, t1.cancelled() or await asyncio.gather(t1, return_exceptions=True) != [u(1)])
         async with db.transaction() as tx:  # on the transaction's connection: sees its own changes
-            await tx.execute("CREATE TEMP TABLE velo_l (id int, v int) ON COMMIT DROP")
-            await tx.execute("INSERT INTO velo_l VALUES (1, 10), (2, 20)")
-            out["transaction"] = await tx.loader("SELECT id, v FROM velo_l WHERE id = ANY($1)").load_many([2, 1])
+            await tx.execute("CREATE TEMP TABLE salama_l (id int, v int) ON COMMIT DROP")
+            await tx.execute("INSERT INTO salama_l VALUES (1, 10), (2, 20)")
+            out["transaction"] = await tx.loader("SELECT id, v FROM salama_l WHERE id = ANY($1)").load_many([2, 1])
         parents = [{"id": 1}, {"id": 3}, {"id": 2}, {"id": 1}, {"id": None}]
         same, n = await count(db.fetch_children(parents, "kids", KIDS, 2, key="parent"))
         out["children"] = ([[k["n"] for k in p["kids"]] for p in parents], n, same is parents, parents[0]["kids"] is parents[3]["kids"])
@@ -869,7 +869,7 @@ def cli_tests(check) -> None:
 
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     # file path + module:attr, workers chosen automatically
-    p = start_cmd([sys.executable, "-m", "veloapi", "run", str(ROOT / "tests" / "app_features.py") + ":app",
+    p = start_cmd([sys.executable, "-m", "salama", "run", str(ROOT / "tests" / "app_features.py") + ":app",
                    "--port", "8305", "--workers", "2"], 8305, env=env)
     try:
         time.sleep(1.5)
@@ -882,17 +882,17 @@ def cli_tests(check) -> None:
         p.terminate()
         p.wait(10)
 
-    r = subprocess.run([sys.executable, "-m", "veloapi", "run", "no_such_module:app"], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-m", "salama", "run", "no_such_module:app"], capture_output=True, text=True,
                        cwd=ROOT / "tests")
     check("CLI: missing module is a clear error", (r.returncode, "cannot find module 'no_such_module'" in r.stderr),
           (2, True))
 
-    tmp = Path(tempfile.mkdtemp(prefix="veloapi-test-"))
+    tmp = Path(tempfile.mkdtemp(prefix="salama-test-"))
     try:
-        r = subprocess.run([sys.executable, "-m", "veloapi", "new", "myapi"], capture_output=True, text=True, cwd=tmp)
-        check("CLI: veloapi new creates main.py", (r.returncode, (tmp / "myapi" / "main.py").is_file()), (0, True))
+        r = subprocess.run([sys.executable, "-m", "salama", "new", "myapi"], capture_output=True, text=True, cwd=tmp)
+        check("CLI: salama new creates main.py", (r.returncode, (tmp / "myapi" / "main.py").is_file()), (0, True))
         main_py = tmp / "myapi" / "main.py"
-        p = start_cmd([sys.executable, "-m", "veloapi", "run", "main:app", "--port", "8306", "--reload"], 8306,
+        p = start_cmd([sys.executable, "-m", "salama", "run", "main:app", "--port", "8306", "--reload"], 8306,
                       cwd=tmp / "myapi", env=env)
         try:
             check("starter app answers", json.loads(call(8306, "/")[1]), {"message": "Hello from myapi!"})
@@ -919,30 +919,30 @@ def audit_tests(check) -> None:
     import socket
     import threading
 
-    from veloapi import Header, Request, Velo, VeloError
+    from salama import Header, Request, Salama, SalamaError
 
     def raises(f):
         try:
             f()
-        except VeloError:
+        except SalamaError:
             return True
         return False
 
-    a = Velo()
+    a = Salama()
     check("audit: CORS '*' + credentials refused", raises(lambda: a.add_cors(allow_origins=["*"], allow_credentials=True)), True)
 
     def header_cached():
-        @Velo().get("/x", cache=10)
+        @Salama().get("/x", cache=10)
         def x(x_key: str = Header("")) -> dict:
             return {}
 
     def header_vary():
-        @Velo().get("/x", cache=10, vary=["X-Key"])
+        @Salama().get("/x", cache=10, vary=["X-Key"])
         def x(x_key: str = Header("")) -> dict:
             return {}
 
     def request_cached():
-        @Velo().get("/x", cache=10)
+        @Salama().get("/x", cache=10)
         def x(request: Request) -> dict:
             return {}
 
@@ -1209,7 +1209,7 @@ def main() -> None:
     finally:
         p.terminate()
 
-    p = start(ROOT / "bench" / "app_velo.py", 8302)
+    p = start(ROOT / "bench" / "app_salama.py", 8302)
     try:
         check("json", call(8302, "/json"), (200, '{"message":"Hello, World!"}'))
         s, b = call(8302, "/items", "POST", {"name": "pen", "price": 2.5, "quantity": 4})

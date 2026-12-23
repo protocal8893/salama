@@ -1,4 +1,4 @@
-"""Benchmark app on FastAPI. Same endpoints and model as app_velo.py.
+"""Benchmark app on FastAPI. Same endpoints and model as app_salama.py.
 
 Handlers are `async def`, FastAPI's fastest path (sync `def` goes through a threadpool).
 """

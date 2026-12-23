@@ -1,8 +1,8 @@
 """Realistic mixed load test for the anime API (needs `oha` on PATH: cargo install oha).
 
-    python loadtest/run_load.py --server velo-workers --python ../../.venv/Scripts/python.exe
+    python loadtest/run_load.py --server salama-workers --python ../../.venv/Scripts/python.exe
     python loadtest/run_load.py --server fastapi --workers 4
-    python loadtest/run_load.py --server velo        # one process, threads (best on 3.14t)
+    python loadtest/run_load.py --server salama        # one process, threads (best on 3.14t)
 
 Traffic is split into groups that run at the same time, each with its share of connections:
 
@@ -130,8 +130,8 @@ def server_cmd(kind: str, python: str, port: int, workers: int) -> tuple[list[st
     if kind == "fastapi":
         return [python, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--workers", str(workers),
                 "--log-level", "warning", "--no-access-log", "--http", "httptools"], env
-    env["WORKERS"] = str(workers if kind == "velo-workers" else 1)
-    return [python, "app_velo.py", str(port)], env
+    env["WORKERS"] = str(workers if kind == "salama-workers" else 1)
+    return [python, "app_salama.py", str(port)], env
 
 
 def server_errors(log: Path) -> dict:
@@ -328,7 +328,7 @@ def run(args) -> dict:
     total_ok = sum(x["ok"] for x in groups.values())
     cores = os.cpu_count() or 1
     summary = {
-        "server": args.server, "workers": args.workers if args.server != "velo" else 1,
+        "server": args.server, "workers": args.workers if args.server != "salama" else 1,
         "python": subprocess.run([args.python, "-c", "import sys; print(sys.version.split()[0] + ('t' if not getattr(sys, '_is_gil_enabled', lambda: True)() else ''))"],
                                  capture_output=True, text=True).stdout.strip(),
         "db": "postgres" if db_url.startswith("postgres") else "sqlite", "duration_s": args.duration,
@@ -351,7 +351,7 @@ def run(args) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", choices=["velo", "velo-workers", "fastapi"], default="velo-workers")
+    ap.add_argument("--server", choices=["salama", "salama-workers", "fastapi"], default="salama-workers")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--conns", type=int, default=64)

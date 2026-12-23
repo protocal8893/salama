@@ -120,7 +120,7 @@ for path in ["/../../../../Windows/win.ini", "/..%2f..%2f..%2fWindows/win.ini", 
              "/..%5c..%5c..%5cWindows%5cwin.ini", "/..\\..\\..\\Windows\\win.ini", "/C:/Windows/win.ini",
              "/C:%5cWindows%5cwin.ini", "/index.html::$DATA", "/index.html%3a%3a$DATA", "/CON", "/aux.js", "/NUL.txt",
              "//127.0.0.1/c$/Windows/win.ini", "/%5c%5c127.0.0.1%5cc$%5cWindows%5cwin.ini", "/index.html%00.png",
-             "/.%2e/.%2e/app_velo.py", "/../app_velo.py", "/%2e%2e%5capp_velo.py", "/web/../app_velo.py", "/INDEX.HTML",
+             "/.%2e/.%2e/app_salama.py", "/../app_salama.py", "/%2e%2e%5capp_salama.py", "/web/../app_salama.py", "/INDEX.HTML",
              "/index.html.", "/index.html%20", "/app.js~"]:
     status, secs = get(path)
     leaked = ""
@@ -132,7 +132,7 @@ for path in ["/../../../../Windows/win.ini", "/..%2f..%2f..%2fWindows/win.ini", 
         while chunk := s.recv(65536):
             data += chunk
         s.close()
-        if b"[fonts]" in data or b"for 16-bit app support" in data or b"import veloapi" in data or b"Velo(" in data:
+        if b"[fonts]" in data or b"for 16-bit app support" in data or b"import salama" in data or b"Salama(" in data:
             leaked = "LEAK: file outside web/ was served"
     check(f"static {path[:40]}", status, secs, leaked)
 

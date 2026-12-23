@@ -1,4 +1,4 @@
-"""Image optimisation helpers (see `Velo.images`).
+"""Image optimisation helpers (see `Salama.images`).
 
 The Rust core resizes, converts and caches; this module holds the safe remote fetcher and the
 helpers that write <img> tags with srcset/sizes/width/height/lazy loading for you.
@@ -22,17 +22,17 @@ def transform(data: bytes, width: int | None = None, format: str = "auto",
     """Resize/convert image bytes in Rust (same code as the image mount): returns
     (bytes, content_type). format: "avif", "webp", "jpeg" or "auto". Never enlarges; applies
     EXIF rotation; raises ValueError for broken or oversized images."""
-    from . import velo_core
+    from . import salama_core
 
-    return velo_core.image_transform(data, width, format, max_pixels)
+    return salama_core.image_transform(data, width, format, max_pixels)
 
 
 def stats() -> list[dict]:
     """Counters of this process's image mounts."""
-    from . import velo_core
+    from . import salama_core
 
     keys = ("path", "memory_hits", "disk_hits", "transforms", "errors", "memory_entries", "memory_bytes")
-    return [dict(zip(keys, row)) for row in velo_core.images_stats()]
+    return [dict(zip(keys, row)) for row in salama_core.images_stats()]
 
 
 # ---------------------------------------------------------------- remote fetch (SSRF-safe)
@@ -73,7 +73,7 @@ def make_fetcher(allowed_hosts, timeout: float = 10.0):
         try:
             path = urllib.parse.quote(u.path or "/", safe="/-_.~%!$&'()*+,;=:@")
             conn.request("GET", path + (f"?{u.query}" if u.query else ""),
-                         headers={"User-Agent": "veloapi-images/1", "Accept": "image/*"})
+                         headers={"User-Agent": "salama-images/1", "Accept": "image/*"})
             r = conn.getresponse()
             if r.status == 404:
                 raise LookupError("not found at the source")
@@ -162,8 +162,8 @@ def img_tag(src: str, alt: str = "", *, width: int | None = None, height: int | 
     return "<img " + " ".join(f'{k}="{html.escape(str(v), quote=True)}"' for k, v in a.items()) + ">"
 
 
-# The same helpers for plain-JavaScript pages: served at /_velo/img.js by Velo.images().
-JS_HELPER = r"""// veloapi image helper: veloImg(src, {alt, width, height, sizes, priority, cls, prefix})
+# The same helpers for plain-JavaScript pages: served at /_salama/img.js by Salama.images().
+JS_HELPER = r"""// salama image helper: salamaImg(src, {alt, width, height, sizes, priority, cls, prefix})
 (function (g) {
   var WIDTHS = [32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048];
   var PREFIX = "%PREFIX%";
@@ -186,7 +186,7 @@ JS_HELPER = r"""// veloapi image helper: veloImg(src, {alt, width, height, sizes
     }
     return out.length ? out : [WIDTHS[WIDTHS.length - 1]];
   }
-  function veloImg(src, o) {
+  function salamaImg(src, o) {
     o = o || {};
     if (!src) return "";
     var ws = widths(o.width), pre = o.prefix;
@@ -201,7 +201,7 @@ JS_HELPER = r"""// veloapi image helper: veloImg(src, {alt, width, height, sizes
     if (o.blur) a.push('style="background:center/cover url(&quot;' + esc(url(src, 32, pre)) + '&quot;)"');
     return "<img " + a.join(" ") + ">";
   }
-  g.veloImg = veloImg;
-  g.veloImgUrl = url;
+  g.salamaImg = salamaImg;
+  g.salamaImgUrl = url;
 })(typeof window !== "undefined" ? window : globalThis);
 """

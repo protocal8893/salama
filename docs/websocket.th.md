@@ -1,4 +1,4 @@
-# WebSocket ด้วย veloapi
+# WebSocket ด้วย salama
 
 [English](websocket.md)
 
@@ -7,9 +7,9 @@ masking, ping, การปิดการเชื่อมต่อ, จำก
 ส่วน Python รันแค่ handler ของคุณ
 
 ```python
-from veloapi import Velo, WebSocket, WebSocketDisconnect
+from salama import Salama, WebSocket, WebSocketDisconnect
 
-app = Velo()
+app = Salama()
 
 @app.websocket("/ws/echo")
 async def echo(ws: WebSocket):
@@ -66,8 +66,8 @@ handler ต้องเป็น `async def` และมีพารามิ�
 | `origins` | `None` (รับทุกที่) | header `Origin` ที่อนุญาต เช่น `["https://example.com"]` ที่อื่นได้ HTTP 403 ควรตั้งเมื่อ browser ส่ง cookie มาที่ endpoint นี้ (กัน cross-site WebSocket hijacking) |
 | `inbox` | 64 | ข้อความขาเข้าที่รอ handler อ่าน ถ้าเต็ม Rust จะหยุดอ่าน socket client ที่ส่งเร็วกว่า handler อ่านจึงถูก TCP ชะลอแทนที่จะกินหน่วยความจำ |
 
-จำนวน WebSocket ที่เปิดพร้อมกันถูกจำกัดด้วย `Velo(max_connections=...)` (ค่าเริ่มต้น 10,000)
-นับแยกจาก connection HTTP ถ้าเกินจะได้ HTTP 503 ส่วน `veloapi.websocket_stats()` บอกจำนวน
+จำนวน WebSocket ที่เปิดพร้อมกันถูกจำกัดด้วย `Salama(max_connections=...)` (ค่าเริ่มต้น 10,000)
+นับแยกจาก connection HTTP ถ้าเกินจะได้ HTTP 503 ส่วน `salama.websocket_stats()` บอกจำนวน
 `open`, `accepted` และ `dropped` ของ process นี้
 
 ## client ช้า
@@ -86,7 +86,7 @@ client ที่เน็ตไม่ดีอ่านได้ช้ากว�
 ## กระจายข้อความ: publish / subscribe
 
 ```python
-import veloapi
+import salama
 
 @app.websocket("/ws/room/{room}")
 async def chat(ws: WebSocket, room: str):
@@ -97,18 +97,18 @@ async def chat(ws: WebSocket, room: str):
 
 @app.post("/rooms/{room}/announce")
 def announce(room: str, text: str) -> dict:
-    return {"sent": veloapi.publish(room, text)}   # เรียกจาก route, thread หรือ task ไหนก็ได้
+    return {"sent": salama.publish(room, text)}   # เรียกจาก route, thread หรือ task ไหนก็ได้
 ```
 
-`veloapi.publish(topic, data)` รับ `str`, `bytes` หรืออะไรก็ได้ที่เป็น JSON ได้ frame ถูกสร้างครั้ง
+`salama.publish(topic, data)` รับ `str`, `bytes` หรืออะไรก็ได้ที่เป็น JSON ได้ frame ถูกสร้างครั้ง
 เดียวแล้วใส่คิวของผู้ subscribe ทุกคนใน Rust โดยไม่ถือ GIL เรียก Python ครั้งเดียวถึง client
-นับพัน connection ที่ปิดแล้วจะออกจาก topic เอง และ `veloapi.topics()` บอกจำนวนผู้ subscribe
+นับพัน connection ที่ปิดแล้วจะออกจาก topic เอง และ `salama.topics()` บอกจำนวนผู้ subscribe
 ต่อ topic
 
 เมื่อใช้ `app.run(workers=N)` การ `publish()` จะไปถึงผู้ subscribe ใน worker process อื่นด้วย
 โดยส่งผ่าน process หลักแบบเดียวกับการล้าง cache (เครื่องเดียวไม่ต้องใช้ Redis) ถ้าหลายเครื่อง
 ต้องมี broker ของตัวเอง (Redis pub/sub, NATS, Postgres LISTEN/NOTIFY) แล้วให้ตัวที่ฟังอยู่
-เรียก `veloapi.publish()`
+เรียก `salama.publish()`
 
 ## ย้ายมาจาก FastAPI
 

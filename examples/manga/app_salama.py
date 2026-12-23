@@ -1,14 +1,14 @@
-"""Manga reading site on veloapi.
+"""Manga reading site on salama.
 
-    python app_velo.py [PORT]                       # http://127.0.0.1:8100
-    MANGA_IMAGES=static python app_velo.py          # original page files, no image pipeline (comparison)
+    python app_salama.py [PORT]                       # http://127.0.0.1:8100
+    MANGA_IMAGES=static python app_salama.py          # original page files, no image pipeline (comparison)
 """
 import contextlib
 import os
 import sys
 
-import veloapi
-from veloapi import Velo
+import salama
+from salama import Salama
 
 import pages
 import routes
@@ -23,10 +23,10 @@ async def lifespan(_app):
 
 
 CACHE = os.environ.get("MANGA_CACHE", "1") != "0"
-app = Velo(title="Yomu manga API (veloapi)", version="0.1.0", lifespan=lifespan)
-app.include_router(routes.make_router(veloapi, cache=CACHE, invalidate=lambda **kw: app.cache.invalidate(**kw)))
+app = Salama(title="Yomu manga API (salama)", version="0.1.0", lifespan=lifespan)
+app.include_router(routes.make_router(salama, cache=CACHE, invalidate=lambda **kw: app.cache.invalidate(**kw)))
 
-if pages.MODE == "velo":
+if pages.MODE == "salama":
     # pages and covers: resized for the screen, AVIF/WebP for browsers that take them, cached
     app.images("/pages", directory=str(pages.PAGES_DIR), cache_dir=".image-cache/pages", memory_mb=256)
     if pages.COVERS_DIR.is_dir():

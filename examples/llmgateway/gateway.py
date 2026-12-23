@@ -1,4 +1,4 @@
-"""LLM gateway logic shared by the veloapi and FastAPI apps.
+"""LLM gateway logic shared by the salama and FastAPI apps.
 
 Clients call the gateway with their own API key; the gateway checks the key, applies that
 key's limits, forwards the request to an upstream LLM API (trying the next one when one fails
@@ -11,7 +11,7 @@ Config (environment):
                   GW_MODE=python (the Rust relay speaks plain http:// only). Not tested here:
                   the tests and benchmarks use the free mock LLM (bench/src/bin/mockllm.rs).
   GW_KEYS         client keys: "key:requests_per_minute:max_streams,..." (default k1 unlimited-ish, demo small)
-  GW_MODE         veloapi only: "rust" relays the upstream stream in Rust (no Python per token),
+  GW_MODE         salama only: "rust" relays the upstream stream in Rust (no Python per token),
                   "python" (default) relays with httpx in Python, like the FastAPI app
   GW_CACHE        1: identical requests are answered from memory (streamed, no upstream call)
   GW_USAGE_LOG    file to append one JSON line per request to (default: none)
@@ -235,7 +235,7 @@ _CLIENTS: dict = {}
 
 
 def client() -> httpx.AsyncClient:
-    """One httpx client per event loop (veloapi runs several loops; a client belongs to one)."""
+    """One httpx client per event loop (salama runs several loops; a client belongs to one)."""
     loop = asyncio.get_running_loop()
     c = _CLIENTS.get(loop)
     if c is None:
@@ -354,13 +354,13 @@ async def _relay_text(r: httpx.Response, slot: Slot, prompt_tokens: int, upstrea
         slot.release(prompt_tokens, tokens, outcome, upstream=upstream, ms=round((time.monotonic() - t0) * 1e3))
 
 
-# ------------------------------------------------------------------ the Rust relay (veloapi only)
+# ------------------------------------------------------------------ the Rust relay (salama only)
 
 ERROR_EVENT = 'data: {"error":{"message":"the upstream stopped answering","type":"upstream_error"}}\n\n'
 
 
-def proxy_stream(veloapi, payload: dict, slot: Slot, prompt_tokens: int, cache_key: str | None):
-    """veloapi.ProxyStream: Rust relays the bytes; Python runs once, at the end (on_done)."""
+def proxy_stream(salama, payload: dict, slot: Slot, prompt_tokens: int, cache_key: str | None):
+    """salama.ProxyStream: Rust relays the bytes; Python runs once, at the end (on_done)."""
 
     def on_done(stats: dict, captured: bytes | None) -> None:
         outcome = stats["outcome"]
@@ -371,7 +371,7 @@ def proxy_stream(veloapi, payload: dict, slot: Slot, prompt_tokens: int, cache_k
         slot.release(prompt_tokens, stats["matches"], outcome, upstream=stats["upstream"], ms=round(stats["total_ms"]))
 
     urls = [b + "/v1/chat/completions" for b in UPSTREAMS]
-    return veloapi.ProxyStream(
+    return salama.ProxyStream(
         urls[0], fallback=urls[1:], json=payload, headers=upstream_headers(),
         first_byte_timeout=FIRST_BYTE, idle_timeout=IDLE, count=TOKEN_MARK, done_marker=DONE_MARK,
         capture=4 * 1024 * 1024 if cache_key is not None else 0,

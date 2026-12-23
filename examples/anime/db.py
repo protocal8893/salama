@@ -1,8 +1,8 @@
-"""Database access shared by app_velo.py and app_fastapi.py.
+"""Database access shared by app_salama.py and app_fastapi.py.
 
 ANIME_DB=postgresql://user:pass@host/db  -> Postgres through asyncpg (one pool per event loop)
 ANIME_DB=path/to/file.db (default anime.db next to this file) -> SQLite (one connection per thread)
-ANIME_DRIVER=rust (with a Postgres ANIME_DB) -> veloapi.Postgres: one pool in Rust for the whole
+ANIME_DRIVER=rust (with a Postgres ANIME_DB) -> salama.Postgres: one pool in Rust for the whole
 process (tokio-postgres), and fetch_json() for rows that go out unchanged
 
 All SQL is written for Postgres with $1, $2 ... placeholders; for SQLite they become ?1, ?2 ...
@@ -79,7 +79,7 @@ def _pg_args(args: tuple) -> tuple:
 
 
 class RustPgDB:
-    """Postgres through veloapi.Postgres: one Rust pool shared by every event loop and thread."""
+    """Postgres through salama.Postgres: one Rust pool shared by every event loop and thread."""
 
     kind = "postgres-rust"
 
@@ -89,7 +89,7 @@ class RustPgDB:
         self.lock = threading.Lock()
 
     async def start(self) -> None:
-        from veloapi import Postgres
+        from salama import Postgres
 
         with self.lock:
             if self.db is None:
@@ -118,8 +118,8 @@ class RustPgDB:
         await self.db.execute(sql, *_pg_args(args))
 
     def loader(self, sql: str, **kw):
-        """See veloapi.Loader. Usable before start(): it only calls fetch(), when there are keys."""
-        from veloapi import Loader
+        """See salama.Loader. Usable before start(): it only calls fetch(), when there are keys."""
+        from salama import Loader
 
         return Loader(self, sql, (), kw.get("key", "id"), kw.get("many", False), 1000)
 

@@ -1,4 +1,4 @@
-# Yomu: manga reading test site on veloapi
+# Yomu: manga reading test site on salama
 
 **Internal testing only.** Titles, descriptions, covers and banners come from AniList (see
 `seed/NOTICE.md`); readers, bookmarks and progress are made up. The reader pages are **generated
@@ -9,7 +9,7 @@ or the `seed/` folder in a repository.
 ห้ามเปิดเว็บนี้สู่สาธารณะ และห้าม commit โฟลเดอร์ `seed/`
 
 The point of this example is images: a chapter is 16–24 large pages, and many readers at once means
-a lot of image traffic. veloapi serves pages through `app.images()` (resized to the reader's width,
+a lot of image traffic. salama serves pages through `app.images()` (resized to the reader's width,
 AVIF/WebP picked from the browser's `Accept`, cached); the FastAPI version serves the original JPEGs
 with `StaticFiles`, as a typical FastAPI site would.
 
@@ -20,7 +20,7 @@ with `StaticFiles`, as a typical FastAPI site would.
 | `load_db.py` | build the database (`--users N` adds made-up readers); SQLite or Postgres via `MANGA_DB` |
 | `queries.py`, `routes.py` | SQL and the API, written once for both frameworks |
 | `pages.py` | which page file each chapter page uses, and image URLs for each mode |
-| `app_velo.py`, `app_fastapi.py` | the two servers (ports 8100 and 8101 by default) |
+| `app_salama.py`, `app_fastapi.py` | the two servers (ports 8100 and 8101 by default) |
 | `web/` | front end: home, browse/search, manga page, reader (scroll or page-by-page), bookshelf, history |
 | `test_manga.py` | 73 checks on both servers, plus "same answer" for the public GET routes |
 | `run_bench.py` | image-heavy load test with `oha` |
@@ -31,17 +31,17 @@ with `StaticFiles`, as a typical FastAPI site would.
 python fetch_manga.py                 # once (or unzip manga-seed.zip into seed/)
 python gen_pages.py seed/pages 400    # once, ~1 minute
 python load_db.py --users 2000        # SQLite file manga.db
-python app_velo.py                    # http://127.0.0.1:8100
+python app_salama.py                    # http://127.0.0.1:8100
 uvicorn app_fastapi:app --port 8101   # same site on FastAPI
 python test_manga.py
 ```
 
-Environment: `MANGA_DB` (file or postgresql:// URL), `MANGA_CACHE=0` (veloapi response cache off),
+Environment: `MANGA_DB` (file or postgresql:// URL), `MANGA_CACHE=0` (salama response cache off),
 `WORKERS=N`, `MANGA_REMOTE_COVERS=0` (no fetching covers from AniList).
 
 ## Linux results (4 cores, client on the same machine, SQLite, 64 connections)
 
-| | veloapi 3.14t (1 process) | veloapi 3.14 (4 workers) | FastAPI 3.14 (4 workers) | FastAPI 3.14 (1) |
+| | salama 3.14t (1 process) | salama 3.14 (4 workers) | FastAPI 3.14 (4 workers) | FastAPI 3.14 (1) |
 |---|---|---|---|---|
 | reader pages, req/s | 45,346 | **82,606** | 2,475 | 350 |
 | bytes per page | 80 KB (AVIF) | 70 KB (AVIF) | 423 KB (JPEG) | 423 KB |
@@ -54,5 +54,5 @@ Environment: `MANGA_DB` (file or postgresql:// URL), `MANGA_CACHE=0` (veloapi re
 - First view of a page costs a conversion (about 18–24 pages/s on this machine, ~66 CPU-seconds for 400
   pages); after that it is served from memory or the disk cache.
 - Pages are 5–6x smaller, so a reader on a phone network loads a chapter about 5x faster too.
-- With the cache off, the home page is bound by Python work in the route (42 cards); there veloapi is only
+- With the cache off, the home page is bound by Python work in the route (42 cards); there salama is only
   ~1.2x FastAPI and its p99 is higher. The chapter API is ~2.5x.

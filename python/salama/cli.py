@@ -1,6 +1,6 @@
-"""Command line: `veloapi run main:app`, `veloapi new myapi`, `veloapi --version`.
+"""Command line: `salama run main:app`, `salama new myapi`, `salama --version`.
 
-Also available as `python -m veloapi ...`.
+Also available as `python -m salama ...`.
 """
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import sys
 import time
 from pathlib import Path
 
-_STARTER = '''"""My API, built with Velo. Run it:  veloapi run main:app  then open http://127.0.0.1:8000/docs"""
+_STARTER = '''"""My API, built with Salama. Run it:  salama run main:app  then open http://127.0.0.1:8000/docs"""
 from pydantic import BaseModel
 
-from veloapi import Velo
+from salama import Salama
 
-app = Velo(title="{name}")
+app = Salama(title="{name}")
 
 
 class Item(BaseModel):
@@ -47,7 +47,7 @@ if __name__ == "__main__":
 
 
 def _fail(msg: str) -> None:
-    print(f"veloapi: error: {msg}", file=sys.stderr)
+    print(f"salama: error: {msg}", file=sys.stderr)
     sys.exit(2)
 
 
@@ -68,7 +68,7 @@ def _split_target(target: str) -> tuple[str, str, Path]:
 
 def load_app(target: str):
     """Import the app by import string, so worker processes can import it the same way."""
-    from . import Velo, VeloError
+    from . import Salama, SalamaError
 
     mod_name, attr, folder = _split_target(target)
     sys.path.insert(0, str(folder))
@@ -76,18 +76,18 @@ def load_app(target: str):
         module = importlib.import_module(mod_name)
     except ModuleNotFoundError as e:
         if e.name == mod_name:
-            _fail(f"cannot find module '{mod_name}' in {folder}; run veloapi from the folder that "
-                  f"contains {mod_name}.py, or pass the file path (veloapi run path/to/{mod_name}.py:{attr})")
+            _fail(f"cannot find module '{mod_name}' in {folder}; run salama from the folder that "
+                  f"contains {mod_name}.py, or pass the file path (salama run path/to/{mod_name}.py:{attr})")
         raise
-    except VeloError as e:
+    except SalamaError as e:
         _fail(str(e))
     app = getattr(module, attr, None)
     if app is None:
-        found = [k for k, v in vars(module).items() if isinstance(v, Velo)]
-        hint = f"; did you mean '{mod_name}:{found[0]}'?" if found else "; create it with `app = Velo()`"
+        found = [k for k, v in vars(module).items() if isinstance(v, Salama)]
+        hint = f"; did you mean '{mod_name}:{found[0]}'?" if found else "; create it with `app = Salama()`"
         _fail(f"module '{mod_name}' has no attribute '{attr}'{hint}")
-    if not isinstance(app, Velo):
-        _fail(f"'{mod_name}:{attr}' is a {type(app).__name__}, not a Velo app")
+    if not isinstance(app, Salama):
+        _fail(f"'{mod_name}:{attr}' is a {type(app).__name__}, not a Salama app")
     return app
 
 
@@ -100,9 +100,9 @@ def _choose_workers(requested: int | None) -> int:
         return max(1, requested)
     if getattr(sys, "_is_gil_enabled", lambda: True)():
         n = _cpu_count()
-        print(f"veloapi: Python with the GIL -> {n} worker processes, one per CPU (set --workers to change)")
+        print(f"salama: Python with the GIL -> {n} worker processes, one per CPU (set --workers to change)")
         return n
-    print("veloapi: free-threaded Python -> 1 process with many threads (set --workers to change)")
+    print("salama: free-threaded Python -> 1 process with many threads (set --workers to change)")
     return 1
 
 
@@ -132,12 +132,12 @@ def _stop(proc: subprocess.Popen) -> None:
 def _reload_loop(args: argparse.Namespace) -> None:
     """Run the server in a child process; restart it when a .py file changes (polling, no extra packages)."""
     _, _, folder = _split_target(args.app)
-    cmd = [sys.executable, "-m", "veloapi", "run", args.app, "--host", args.host, "--port", str(args.port),
+    cmd = [sys.executable, "-m", "salama", "run", args.app, "--host", args.host, "--port", str(args.port),
            "--workers", "1", "--threads", str(args.threads)]
-    print(f"veloapi: --reload: watching {folder} for .py changes (runs 1 process)")
+    print(f"salama: --reload: watching {folder} for .py changes (runs 1 process)")
     seen = _snapshot(folder)
     # The child exits when this process goes away (its stdin pipe closes), even if killed.
-    env = dict(os.environ, VELOAPI_SUPERVISED="1")
+    env = dict(os.environ, SALAMA_SUPERVISED="1")
 
     def spawn() -> subprocess.Popen:
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, env=env)
@@ -150,7 +150,7 @@ def _reload_loop(args: argparse.Namespace) -> None:
             if now != seen:
                 changed = sorted({p.name for p in set(now) ^ set(seen)}
                                  | {p.name for p in now if p in seen and now[p] != seen[p]})
-                print(f"veloapi: {', '.join(changed)} changed, restarting")
+                print(f"salama: {', '.join(changed)} changed, restarting")
                 seen = now
                 _stop(proc)
                 proc = spawn()
@@ -166,18 +166,18 @@ def _new(name: str) -> None:
         _fail(f"folder '{name}' already exists and is not empty; pick another name")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "main.py").write_text(_STARTER.format(name=folder.name), encoding="utf-8")
-    print(f"Created {folder / 'main.py'}\n\nNext:\n  cd {name}\n  veloapi run main:app --reload\n"
+    print(f"Created {folder / 'main.py'}\n\nNext:\n  cd {name}\n  salama run main:app --reload\n"
           f"  then open http://127.0.0.1:8000/docs")
 
 
 def main(argv: list[str] | None = None) -> None:
-    from . import VeloError, __version__
+    from . import SalamaError, __version__
 
-    ap = argparse.ArgumentParser(prog="veloapi", description="Velo: FastAPI-style Python APIs with a Rust core.")
-    ap.add_argument("--version", action="version", version=f"veloapi {__version__} (Python {sys.version.split()[0]})")
+    ap = argparse.ArgumentParser(prog="salama", description="Salama: FastAPI-style Python APIs with a Rust core.")
+    ap.add_argument("--version", action="version", version=f"salama {__version__} (Python {sys.version.split()[0]})")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    run = sub.add_parser("run", help="serve an app, e.g. `veloapi run main:app`")
+    run = sub.add_parser("run", help="serve an app, e.g. `salama run main:app`")
     run.add_argument("app", help="module:attribute or file.py:attribute, e.g. main:app (attribute defaults to 'app')")
     run.add_argument("--host", default="127.0.0.1", help="0.0.0.0 accepts other machines (default 127.0.0.1)")
     run.add_argument("--port", type=int, default=8000)
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--threads", type=int, default=0, help="Rust threads per process (0 = auto)")
     run.add_argument("--reload", action="store_true", help="restart when a .py file changes (for development)")
 
-    new = sub.add_parser("new", help="create a starter project, e.g. `veloapi new myapi`")
+    new = sub.add_parser("new", help="create a starter project, e.g. `salama new myapi`")
     new.add_argument("name")
 
     args = ap.parse_args(argv)
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.reload:
         _reload_loop(args)
         return
-    if os.environ.pop("VELOAPI_SUPERVISED", None):
+    if os.environ.pop("SALAMA_SUPERVISED", None):
         def exit_with_supervisor() -> None:
             sys.stdin.buffer.read()  # returns at EOF: the --reload supervisor stopped or died
             os._exit(0)
@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     workers = _choose_workers(args.workers)
     try:
         app.run(args.host, args.port, threads=args.threads, workers=workers)
-    except VeloError as e:
+    except SalamaError as e:
         _fail(str(e))
 
 

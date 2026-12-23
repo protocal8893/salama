@@ -1,9 +1,9 @@
 """Small app exercising dependencies, used by test_app.py."""
 import sys
 
-from veloapi import Depends, Header, Velo
+from salama import Depends, Header, Salama
 
-app = Velo()
+app = Salama()
 events: list[str] = []
 
 

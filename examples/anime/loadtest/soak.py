@@ -1,7 +1,7 @@
 """Long load test: runs loadtest/run_load.py for --minutes and samples the server processes'
 memory, handles/file descriptors and threads every --every seconds, to see leaks.
 
-    python loadtest/soak.py --minutes 10 --server velo-workers --workers 4 [run_load options]
+    python loadtest/soak.py --minutes 10 --server salama-workers --workers 4 [run_load options]
 
 Writes the samples and the load result as one JSON line to --out (default loadtest/soak.jsonl)
 and prints a small table.
@@ -31,7 +31,7 @@ def server_procs(port: int) -> list[dict]:
     if sys.platform == "win32":
         ps = (
             "$all = Get-CimInstance Win32_Process; "
-            f"$root = $all | ? {{ $_.CommandLine -match '(app_velo.py {port}|--port {port})' }}; "
+            f"$root = $all | ? {{ $_.CommandLine -match '(app_salama.py {port}|--port {port})' }}; "
             "$ids = @($root.ProcessId); $added = $true; "
             "while ($added) { $added = $false; foreach ($p in $all) { if ($ids -contains $p.ParentProcessId -and -not ($ids -contains $p.ProcessId)) { $ids += $p.ProcessId; $added = $true } } }; "
             "$ids | % { $g = Get-Process -Id $_ -ErrorAction SilentlyContinue; if ($g -and $g.ProcessName -ne 'oha') { "
@@ -48,7 +48,7 @@ def server_procs(port: int) -> list[dict]:
             continue
         try:
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-            if f"app_velo.py {port}" not in cmd and f"--port {port}" not in cmd and "multiprocessing" not in cmd:
+            if f"app_salama.py {port}" not in cmd and f"--port {port}" not in cmd and "multiprocessing" not in cmd:
                 continue
             st = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
             rows.append({"pid": int(pid), "name": st["Name"].strip(), "rss": int(st["VmRSS"].split()[0]) * 1024,

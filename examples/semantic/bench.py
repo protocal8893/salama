@@ -1,4 +1,4 @@
-"""Benchmark of the semantic search API: veloapi vs FastAPI, 3.14 vs 3.14t, def vs async, cache.
+"""Benchmark of the semantic search API: salama vs FastAPI, 3.14 vs 3.14t, def vs async, cache.
 
     python bench.py model            # model only, no server: queries/s with 1..N threads
     python bench.py server [names]   # each server setup in turn (see SETUPS), oha load, CPU and RAM
@@ -31,17 +31,17 @@ OUT = HERE / "bench-results.jsonl"
 
 # name: (framework, python, workers, threads, handler, cache)
 SETUPS = {
-    "velo-314-w1-def": ("velo", "3.14", 1, 0, "def", "0"),
-    "velo-314-w1-async": ("velo", "3.14", 1, 0, "async", "0"),
-    "velo-314-w2-def": ("velo", "3.14", 2, 0, "def", "0"),
-    "velo-314t-def": ("velo", "3.14t", 1, 8, "def", "0"),
-    "velo-314t-async": ("velo", "3.14t", 1, 8, "async", "0"),
+    "salama-314-w1-def": ("salama", "3.14", 1, 0, "def", "0"),
+    "salama-314-w1-async": ("salama", "3.14", 1, 0, "async", "0"),
+    "salama-314-w2-def": ("salama", "3.14", 2, 0, "def", "0"),
+    "salama-314t-def": ("salama", "3.14t", 1, 8, "def", "0"),
+    "salama-314t-async": ("salama", "3.14t", 1, 8, "async", "0"),
     "fastapi-314-w1-def": ("fastapi", "3.14", 1, 0, "def", "0"),
     "fastapi-314-w1-async": ("fastapi", "3.14", 1, 0, "async", "0"),
     "fastapi-314-w2-def": ("fastapi", "3.14", 2, 0, "def", "0"),
     "fastapi-314t-def": ("fastapi", "3.14t", 1, 0, "def", "0"),
-    "velo-314-w1-def-cache": ("velo", "3.14", 1, 0, "def", "1"),
-    "velo-314t-def-cache": ("velo", "3.14t", 1, 8, "def", "1"),
+    "salama-314-w1-def-cache": ("salama", "3.14", 1, 0, "def", "1"),
+    "salama-314t-def-cache": ("salama", "3.14t", 1, 8, "def", "1"),
     "fastapi-314-w1-def-cache": ("fastapi", "3.14", 1, 0, "def", "1"),
 }
 
@@ -67,8 +67,8 @@ def start(name: str, port: int) -> subprocess.Popen:
     fw, py, workers, threads, handler, cache = SETUPS[name]
     env = dict(os.environ, PYTHONUNBUFFERED="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                SEM_HANDLER=handler, SEM_CACHE=cache, WORKERS=str(workers), THREADS=str(threads))
-    if fw == "velo":
-        cmd = [str(PY[py]), "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [str(PY[py]), "app_salama.py", str(port)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning",
                "--workers", str(workers), "--no-access-log"]
@@ -96,7 +96,7 @@ def start(name: str, port: int) -> subprocess.Popen:
 
 
 def stop(p: subprocess.Popen) -> None:
-    if os.name == "nt":  # uvicorn --workers / veloapi workers: end the whole tree
+    if os.name == "nt":  # uvicorn --workers / salama workers: end the whole tree
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
         p.terminate()

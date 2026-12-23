@@ -1,7 +1,7 @@
 """Correctness tests for the flash-sale shop, run against real servers and Postgres.
 
-    python test_flashsale.py            # veloapi (Rust driver) and FastAPI (asyncpg), every strategy
-    python test_flashsale.py --quick    # veloapi + the recommended strategy only
+    python test_flashsale.py            # salama (Rust driver) and FastAPI (asyncpg), every strategy
+    python test_flashsale.py --quick    # salama + the recommended strategy only
 
 Each scenario starts the server, opens a sale and sends hundreds of buys at once (more buyers than
 items, the same request twice, the same user with several keys, payments that fail or time out),
@@ -36,8 +36,8 @@ def check(name: str, got, want) -> None:
 
 def start(fw: str, port: int, env_extra: dict) -> subprocess.Popen:
     env = {**os.environ, **env_extra}
-    if fw == "velo":
-        cmd = [PY, "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [PY, "app_salama.py", str(port)]
     else:
         cmd = [PY, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning"]
         if env.get("WORKERS", "1") != "1":
@@ -207,10 +207,10 @@ async def main() -> None:
     pg = await asyncpg.connect(url)
     from db import SCHEMA
     await pg.execute(SCHEMA)
-    setups = [("velo", "update", "0", "1")]
+    setups = [("salama", "update", "0", "1")]
     if not quick:
-        setups += [("velo", "for_update", "0", "1"), ("velo", "serializable", "0", "1"), ("velo", "update", "1", "1"),
-                   ("velo", "update", "0", "2"),
+        setups += [("salama", "for_update", "0", "1"), ("salama", "serializable", "0", "1"), ("salama", "update", "1", "1"),
+                   ("salama", "update", "0", "2"),
                    ("fastapi", "update", "0", "1"), ("fastapi", "serializable", "0", "1"), ("fastapi", "update", "0", "2")]
     port = 8620
     for fw, strategy, gate, workers in setups:

@@ -1,7 +1,7 @@
 """Load test for the manga site: many readers at once means many large page images.
 
     python run_bench.py                       # every setup, pages and API
-    python run_bench.py velo-314t fastapi-314-w4
+    python run_bench.py salama-314t fastapi-314-w4
 
 Per setup:
   pages-cold  every page once at the reader's width with an empty image cache (conversion cost)
@@ -35,8 +35,8 @@ ACCEPT = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"  # Chrome's
 WIDTH = int(os.environ.get("BENCH_WIDTH", "768"))  # 820 px column on a 1x screen -> ?w=768 ... 1024
 
 SETUPS = {  # name: (framework, python, workers)
-    "velo-314t": ("velo", "314t", 1),
-    "velo-314-w4": ("velo", "314", 4),
+    "salama-314t": ("salama", "314t", 1),
+    "salama-314-w4": ("salama", "314", 4),
     "fastapi-314-w4": ("fastapi", "314", 4),
     "fastapi-314": ("fastapi", "314", 1),
 }
@@ -51,9 +51,9 @@ def usage(pid: int) -> tuple[float, float]:
 def start(name: str) -> subprocess.Popen:
     fw, py, workers = SETUPS[name]
     env = dict(os.environ, MANGA_DB=DB, MANGA_REMOTE_COVERS="0", WORKERS=str(workers), PYTHONUNBUFFERED="1")
-    if fw == "velo":
+    if fw == "salama":
         env.pop("MANGA_IMAGES", None)
-        cmd = [str(PY[py]), "app_velo.py", str(PORT)]
+        cmd = [str(PY[py]), "app_salama.py", str(PORT)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(PORT), "--log-level", "warning",
                "--no-access-log", "--backlog", "4096"] + (["--workers", str(workers)] if workers > 1 else [])
@@ -92,7 +92,7 @@ def run(name: str) -> list[dict]:
     shutil.rmtree(HERE / ".image-cache", ignore_errors=True)
     p = start(name)
     base = f"http://127.0.0.1:{PORT}"
-    pages_url = (f"{base}/pages/p0[0-3][0-9][0-9][.]jpg[?]w={WIDTH}" if fw == "velo" else f"{base}/static/pages/p0[0-3][0-9][0-9][.]jpg")
+    pages_url = (f"{base}/pages/p0[0-3][0-9][0-9][.]jpg[?]w={WIDTH}" if fw == "salama" else f"{base}/static/pages/p0[0-3][0-9][0-9][.]jpg")
     max_ch = int(subprocess.run([sys.executable, "-c", "import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute('select max(id) from chapters').fetchone()[0])", DB],
                                 capture_output=True, text=True).stdout.strip() or 1000) if not DB.startswith("postgres") else 20000
     out = []
@@ -101,7 +101,7 @@ def run(name: str) -> list[dict]:
         # pages-cold: request every page once, 8 at a time, with an empty cache
         t0 = time.time()
         c0, _ = usage(p.pid)
-        urls = [(f"/pages/p{i:04d}.jpg?w={WIDTH}" if fw == "velo" else f"/static/pages/p{i:04d}.jpg") for i in range(400)]
+        urls = [(f"/pages/p{i:04d}.jpg?w={WIDTH}" if fw == "salama" else f"/static/pages/p{i:04d}.jpg") for i in range(400)]
         sizes = []
         lock = threading.Lock()
 
@@ -126,7 +126,7 @@ def run(name: str) -> list[dict]:
         out.append({"setup": name, "test": "pages-cold", "seconds": round(wall, 2), "pages_s": round(400 / wall, 1),
                     "bytes_avg": round(sum(s for s, _ in sizes) / len(sizes)), "types": types, "cpu_s": round(c1 - c0, 1), "ram_mb": round(ram)})
         print(json.dumps(out[-1]), flush=True)
-        if fw == "velo":  # let the background AVIF conversions finish, then one more pass to load them
+        if fw == "salama":  # let the background AVIF conversions finish, then one more pass to load them
             time.sleep(5)
             for _ in range(60):
                 time.sleep(5)

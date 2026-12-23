@@ -1,4 +1,4 @@
-# WebSockets with veloapi
+# WebSockets with salama
 
 [ภาษาไทย](websocket.th.md)
 
@@ -7,9 +7,9 @@ masking, pings, close handshakes, size limits, send queues and broadcasting. Pyt
 your handler.
 
 ```python
-from veloapi import Velo, WebSocket, WebSocketDisconnect
+from salama import Salama, WebSocket, WebSocketDisconnect
 
-app = Velo()
+app = Salama()
 
 @app.websocket("/ws/echo")
 async def echo(ws: WebSocket):
@@ -67,8 +67,8 @@ What happens without you writing it:
 | `origins` | `None` (any) | allowed `Origin` headers, e.g. `["https://example.com"]`; others get HTTP 403. Set it when browsers send cookies to this endpoint (cross-site WebSocket hijacking) |
 | `inbox` | 64 | received messages waiting for the handler. When full, Rust stops reading the socket, so a client sending faster than the handler reads is slowed down by TCP instead of filling memory |
 
-Open WebSockets are limited by `Velo(max_connections=...)` (default 10,000), counted apart from
-HTTP connections; over the limit a new one gets HTTP 503. `veloapi.websocket_stats()` gives this
+Open WebSockets are limited by `Salama(max_connections=...)` (default 10,000), counted apart from
+HTTP connections; over the limit a new one gets HTTP 503. `salama.websocket_stats()` gives this
 process's `open`, `accepted` and `dropped` counts.
 
 ## Slow clients
@@ -89,7 +89,7 @@ it is disconnected).
 ## Broadcasting: publish / subscribe
 
 ```python
-import veloapi
+import salama
 
 @app.websocket("/ws/room/{room}")
 async def chat(ws: WebSocket, room: str):
@@ -100,18 +100,18 @@ async def chat(ws: WebSocket, room: str):
 
 @app.post("/rooms/{room}/announce")
 def announce(room: str, text: str) -> dict:
-    return {"sent": veloapi.publish(room, text)}   # from any route, thread or task
+    return {"sent": salama.publish(room, text)}   # from any route, thread or task
 ```
 
-`veloapi.publish(topic, data)` takes `str`, `bytes` or anything JSON. The frame is built once
+`salama.publish(topic, data)` takes `str`, `bytes` or anything JSON. The frame is built once
 and handed to every subscriber's queue in Rust, without the GIL: one Python call reaches
-thousands of clients. A connection leaves its topics when it closes. `veloapi.topics()` gives
+thousands of clients. A connection leaves its topics when it closes. `salama.topics()` gives
 the subscriber count per topic.
 
 With `app.run(workers=N)`, `publish()` also reaches the subscribers in the other worker
 processes: the message goes through the master process, as cache invalidations do (no Redis
 needed on one machine). Several machines need a broker of your own (Redis pub/sub, NATS,
-Postgres LISTEN/NOTIFY) whose listener calls `veloapi.publish()`.
+Postgres LISTEN/NOTIFY) whose listener calls `salama.publish()`.
 
 ## Coming from FastAPI
 

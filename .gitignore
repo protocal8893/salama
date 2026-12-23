@@ -21,7 +21,7 @@ examples/semantic/models/
 examples/semantic/*.npy
 examples/semantic/*.npz
 .env
-.velo-image-cache/
+.salama-image-cache/
 examples/anime/.image-cache/
 tests/_images_tmp/
 examples/semantic/bench-results.jsonl

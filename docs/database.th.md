@@ -1,12 +1,12 @@
-# ใช้ Postgres กับ veloapi
+# ใช้ Postgres กับ salama
 
 [English](database.md)
 
-`veloapi.Postgres` คือ driver Postgres ที่เขียนด้วย Rust (tokio-postgres) pool เดียวใช้ร่วมกันทุกเธรด
+`salama.Postgres` คือ driver Postgres ที่เขียนด้วย Rust (tokio-postgres) pool เดียวใช้ร่วมกันทุกเธรด
 และทุก event loop ใน process หน้าตาเหมือน asyncpg ย้ายโค้ดมาได้เลยไม่ต้องแก้
 
 ```python
-from veloapi import Postgres
+from salama import Postgres
 
 db = Postgres("postgresql://user:pass@127.0.0.1:5432/shop", max_size=20)
 
@@ -167,7 +167,7 @@ await db.executemany("INSERT INTO views (product_id, at) VALUES ($1, $2)", rows)
 
 ## Error
 
-error จาก Postgres จะโยน `veloapi.PgError` (เป็น `RuntimeError`) ที่มี:
+error จาก Postgres จะโยน `salama.PgError` (เป็น `RuntimeError`) ที่มี:
 
 - `e.sqlstate`: รหัส 5 ตัว เช่น `"23505"` (ข้อมูลซ้ำกับ unique)
 - `e.constraint`: ชื่อ constraint ที่ระบุในข้อความ เช่น `"orders_user_key"`
@@ -182,7 +182,7 @@ except PgError as e:
 ```
 
 ถ้าติดต่อฐานข้อมูลไม่ได้ (ล่ม, กำลัง restart, ไม่มี connection ว่างทันเวลา) จะโยน
-`veloapi.DatabaseUnavailable` ซึ่งตอบ **503** พร้อม `Retry-After` ถ้า handler ไม่ได้จับไว้
+`salama.DatabaseUnavailable` ซึ่งตอบ **503** พร้อม `Retry-After` ถ้า handler ไม่ได้จับไว้
 และ pool จะต่อใหม่เองเมื่อฐานข้อมูลกลับมา
 
 ## ชนิดข้อมูล

@@ -703,7 +703,7 @@ pub fn ws_topic_sizes() -> Vec<(String, usize)> {
 
 // ------------------------------------------------------------------ the Python side
 
-#[pyclass(frozen, module = "veloapi.velo_core")]
+#[pyclass(frozen, module = "salama.salama_core")]
 pub struct WsConn {
     pub sh: Arc<WsShared>,
 }

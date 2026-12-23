@@ -1,10 +1,10 @@
-# Build veloapi wheels for every platform, test them, and publish to PyPI on version tags.
+# Build salama wheels for every platform, test them, and publish to PyPI on version tags.
 #
 # Based on `maturin generate-ci github` (maturin 1.16), changed to:
 #   - build for CPython 3.14 and 3.14t (free-threaded). No abi3: it does not support free-threaded builds.
 #   - platforms: Linux x86_64 + aarch64 (manylinux), Windows x64, macOS x86_64 + arm64, plus an sdist.
 #   - run tests/test_app.py against the installed wheel (not the source tree) on every platform
-#     and both Pythons; the database test is skipped (VELO_SKIP_DB=1).
+#     and both Pythons; the database test is skipped (SALAMA_SKIP_DB=1).
 #   - publish with PyPI trusted publishing (no API token) when a tag like v0.1.0 is pushed.
 #
 # One-time setup on pypi.org: add a "trusted publisher" for this GitHub repository with
@@ -59,7 +59,7 @@ jobs:
       - name: Test the wheel (3.14 and 3.14t)
         shell: bash
         env:
-          VELO_SKIP_DB: "1"
+          SALAMA_SKIP_DB: "1"
           PYTHONUTF8: "1"
         run: |
           set -e
@@ -68,11 +68,11 @@ jobs:
             rm -rf .venv-test
             uv venv -p "$py" .venv-test
             if [ -f .venv-test/Scripts/python.exe ]; then PY=.venv-test/Scripts/python.exe; else PY=.venv-test/bin/python; fi
-            uv pip install -p "$PY" --no-index --find-links dist veloapi
+            uv pip install -p "$PY" --no-index --find-links dist salama
             uv pip install -p "$PY" pydantic asyncpg
-            # run from another folder so `import veloapi` cannot pick up the source tree
+            # run from another folder so `import salama` cannot pick up the source tree
             (cd tests && "../$PY" test_app.py)
-            "$PY" -m veloapi --version
+            "$PY" -m salama --version
             echo "::endgroup::"
           done
 
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/veloapi/
+      url: https://pypi.org/project/salama/
     permissions:
       id-token: write      # trusted publishing
       attestations: write  # build provenance

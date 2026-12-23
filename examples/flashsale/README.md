@@ -6,13 +6,13 @@ A shop where 1,000 items go on sale at a set time and tens of thousands of peopl
 the same moment. It has to be exactly right: never sell more than the stock, never charge anyone
 twice, one item per person, and a payment that fails or times out gives the item back.
 
-The same routes run on veloapi (Rust Postgres driver) and on FastAPI + asyncpg.
+The same routes run on salama (Rust Postgres driver) and on FastAPI + asyncpg.
 
 ## API
 
 | | |
 |---|---|
-| `GET /api/products/{id}` | product, stock left, state (upcoming / live / sold_out); veloapi caches it 1 s |
+| `GET /api/products/{id}` | product, stock left, state (upcoming / live / sold_out); salama caches it 1 s |
 | `POST /api/products/{id}/buy` | headers `X-User-Id`, `Idempotency-Key`; 201 paid, 200 same request again, 202 still paying, 402 payment failed, 409 `sold_out` / `already_bought` / `not_started`, 503 `busy` (serializable only) |
 | `GET /api/orders/{id}` | the buyer's own order |
 | `POST /api/admin/reset` | new sale (stock, price, start time); `X-Admin-Token` |
@@ -58,7 +58,7 @@ product are answered without a query for 0.5 s (the database is still the judge)
 ## Run
 
 ```
-python app_velo.py 8600                       # or: WORKERS=4 python app_velo.py 8600
+python app_salama.py 8600                       # or: WORKERS=4 python app_salama.py 8600
 uvicorn app_fastapi:app --port 8601           # the FastAPI version
 python test_flashsale.py                      # correctness under concurrency, both frameworks
 cd loadgen && cargo build --release --offline && cd ..
@@ -81,27 +81,27 @@ nothing oversold, nobody with two, every paid order charged once, no charge on a
 
 | setup | sold out | done | req/s | p50 | p99 | CPU | RAM |
 |---|---|---|---|---|---|---|---|
-| veloapi, 3.14, 1 process | 15.0 s | 43 s | 510 | 5.2 s | 9.1 s | 0.6 | 114 MB |
-| veloapi, 3.14, 4 processes | 10.2 s | 29 s | 758 | 0.8 s | 7.6 s | 1.4 | 260 MB |
-| veloapi, 3.14t, 1 process | 8.5 s | 29 s | 748 | 0.7 s | 7.8 s | 0.8 | 134 MB |
+| salama, 3.14, 1 process | 15.0 s | 43 s | 510 | 5.2 s | 9.1 s | 0.6 | 114 MB |
+| salama, 3.14, 4 processes | 10.2 s | 29 s | 758 | 0.8 s | 7.6 s | 1.4 | 260 MB |
+| salama, 3.14t, 1 process | 8.5 s | 29 s | 748 | 0.7 s | 7.8 s | 0.8 | 134 MB |
 | FastAPI, 3.14, 1 process | 32.5 s | 100 s | 204 | 9.0 s | 22.5 s | 0.9 | 256 MB |
 | FastAPI, 3.14t, 1 process | 21.8 s | 67 s | 328 | 5.2 s | 16.5 s | 0.9 | 282 MB |
 | FastAPI, 3.14, 4 processes | crashed | | | | | | |
-| veloapi 4 proc., `for_update` | 7.5 s | 29 s | 767 | 2.4 s | 5.5 s | 1.2 | 262 MB |
-| veloapi 4 proc., `serializable` | 10.6 s | 20 s | 1,103 | 0.9 s | 10.7 s | 1.9 | 261 MB |
-| veloapi 4 proc., gate | 5.4 s | 7 s | 3,124 | 0.14 s | 4.6 s | 1.8 | 260 MB |
-| veloapi 3.14t, gate | **4.4 s** | **6.5 s** | **3,402** | 0.19 s | 3.6 s | 1.7 | 136 MB |
+| salama 4 proc., `for_update` | 7.5 s | 29 s | 767 | 2.4 s | 5.5 s | 1.2 | 262 MB |
+| salama 4 proc., `serializable` | 10.6 s | 20 s | 1,103 | 0.9 s | 10.7 s | 1.9 | 261 MB |
+| salama 4 proc., gate | 5.4 s | 7 s | 3,124 | 0.14 s | 4.6 s | 1.8 | 260 MB |
+| salama 3.14t, gate | **4.4 s** | **6.5 s** | **3,402** | 0.19 s | 3.6 s | 1.7 | 136 MB |
 
 FastAPI with `--workers 4` on Windows: uvicorn's worker processes use the `select()` event loop,
 which takes at most 512 sockets; at 2,000 connections a worker failed ("too many file descriptors
-in select()") and requests hung. (Linux has no such limit.) veloapi took 2,000 connections in
+in select()") and requests hung. (Linux has no such limit.) salama took 2,000 connections in
 every setup without an error.
 
 **400 connections (so that FastAPI with 4 processes can run), three runs each**
 
 | setup | sold out | done | req/s | p50 | p99 | CPU | RAM |
 |---|---|---|---|---|---|---|---|
-| veloapi, 3.14, 4 processes | 4.3-6.0 s | 12-16 s | 1,340-1,860 | 160-220 ms | 1.7-3.4 s | 1.7-2.5 | 210 MB |
+| salama, 3.14, 4 processes | 4.3-6.0 s | 12-16 s | 1,340-1,860 | 160-220 ms | 1.7-3.4 s | 1.7-2.5 | 210 MB |
 | FastAPI, 3.14, 4 processes | 4.5-8.5 s | 23-32 s | 690-950 | 330-360 ms | 1.8-2.1 s | 2.2-2.8 | 310 MB |
 
 In one FastAPI run, 99 requests got no answer within 30 s.
@@ -115,8 +115,8 @@ voided before the charge arrived; all 91 items went back on sale and were sold a
 - Correctness comes from the database, not from the framework: a `CHECK`, two unique indexes, a
   conditional `UPDATE` and idempotent payments. Every version, strategy and load was exactly right.
 - Most buyers are told "sold out". Answering them fast is what decides how a sale feels: the
-  per-process gate (no query once sold out) took veloapi from 29 s to 6.5 s to answer everyone.
-- veloapi answered 2-4x faster than FastAPI under the spike, and held 2,000 connections where
+  per-process gate (no query once sold out) took salama from 29 s to 6.5 s to answer everyone.
+- salama answered 2-4x faster than FastAPI under the spike, and held 2,000 connections where
   uvicorn's multi-process mode on Windows broke.
 - Free-threaded 3.14t: one process did as well as four 3.14 processes, with half the memory.
 - The three strategies were all correct; their speed differs less than the run-to-run noise on
@@ -130,7 +130,7 @@ voided before the charge arrived; all 91 items went back on sale and were sold a
 
 ร้านที่เปิดขายของ 1,000 ชิ้นตามเวลา แล้วมีคนหลายหมื่นกด "ซื้อ" พร้อมกัน ต้องถูกต้อง 100%:
 ห้ามขายเกินสต็อก ห้ามตัดเงินใครซ้ำ คนละ 1 ชิ้น และถ้าจ่ายเงินไม่ผ่านหรือ timeout ต้องคืนของเข้าสต็อก
-routes ชุดเดียวรันได้ทั้ง veloapi (driver Postgres ใน Rust) และ FastAPI + asyncpg
+routes ชุดเดียวรันได้ทั้ง salama (driver Postgres ใน Rust) และ FastAPI + asyncpg
 
 **ถูกต้องได้อย่างไร:** ให้ฐานข้อมูลบังคับกฎเอง โค้ดจึงทำผิดไม่ได้
 - `CHECK (stock >= 0)` ขายเกินไม่ได้แน่นอน
@@ -143,21 +143,21 @@ routes ชุดเดียวรันได้ทั้ง veloapi (driver Po
 
 | แบบ (2,000 connection) | ขายหมดใน | ตอบครบทุกคนใน |
 |---|---|---|
-| veloapi 3.14t + ตัวกันหน้า DB | **4.4 วิ** | **6.5 วิ** |
-| veloapi 3.14t | 8.5 วิ | 29 วิ |
-| veloapi 3.14, 4 process | 10.2 วิ | 29 วิ |
+| salama 3.14t + ตัวกันหน้า DB | **4.4 วิ** | **6.5 วิ** |
+| salama 3.14t | 8.5 วิ | 29 วิ |
+| salama 3.14, 4 process | 10.2 วิ | 29 วิ |
 | FastAPI 3.14t | 21.8 วิ | 67 วิ |
 | FastAPI 3.14, 1 process | 32.5 วิ | 100 วิ |
 | FastAPI 3.14, 4 process | ล่ม (uvicorn หลาย process บน Windows รับได้ไม่เกิน 512 socket) | |
 
-ที่ 400 connection (FastAPI 4 process รับไหว) วัดอย่างละ 3 รอบ: veloapi ตอบครบใน 12-16 วิ
+ที่ 400 connection (FastAPI 4 process รับไหว) วัดอย่างละ 3 รอบ: salama ตอบครบใน 12-16 วิ
 ส่วน FastAPI 23-32 วิ และมีรอบหนึ่งที่ FastAPI ไม่ตอบ 99 คำขอภายใน 30 วิ
 
 **สรุป**
 - ความถูกต้องมาจากฐานข้อมูล ไม่ใช่ framework ทุกแบบถูกต้องหมด
 - คนส่วนใหญ่จะได้คำตอบว่า "ของหมด" การตอบกลุ่มนี้ให้เร็วคือสิ่งที่ทำให้การขายรู้สึกลื่น
-  ตัวกันหน้า DB (หมดแล้วไม่ต้อง query) ลดเวลาตอบทุกคนของ veloapi จาก 29 วิ เหลือ 6.5 วิ
-- veloapi ตอบเร็วกว่า FastAPI 2-4 เท่า และรับ 2,000 connection ได้ทุกแบบ
+  ตัวกันหน้า DB (หมดแล้วไม่ต้อง query) ลดเวลาตอบทุกคนของ salama จาก 29 วิ เหลือ 6.5 วิ
+- salama ตอบเร็วกว่า FastAPI 2-4 เท่า และรับ 2,000 connection ได้ทุกแบบ
 - 3.14t process เดียวทำได้เท่า 3.14 สี่ process โดยใช้ RAM ครึ่งเดียว
 - ใช้ `UPDATE ... WHERE stock > 0` (แบบ `update`): เขียนง่ายที่สุด ถูกต้อง และล็อกแถวสั้นที่สุด
 - อย่าให้การเรียก service ภายนอก (เช่นระบบจ่ายเงิน) ใช้ connection pool เดียวกับคนที่แห่เข้ามาซื้อ:

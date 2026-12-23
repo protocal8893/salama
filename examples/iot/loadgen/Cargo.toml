@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# its own workspace (not part of the veloapi crate)
+# its own workspace (not part of the salama crate)
 [workspace]
 
 [[bin]]

@@ -5,9 +5,9 @@ python tests/app_features.py PORT [WORKERS]
 import os
 import sys
 
-from veloapi import JSONResponse, PlainTextResponse, Request, Response, Velo
+from salama import JSONResponse, PlainTextResponse, Request, Response, Salama
 
-app = Velo()
+app = Salama()
 app.add_cors(allow_origins=["https://good.example"], allow_credentials=True)
 
 

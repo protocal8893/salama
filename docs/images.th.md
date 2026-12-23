@@ -2,14 +2,14 @@
 
 เว็บส่วนใหญ่ช้าเพราะรูปภาพ: ไฟล์ใหญ่เกินกว่าที่จอต้องใช้ เป็น format เก่า และโหลดพร้อมกันหมด
 ถ้าแก้เองต้องย่อรูปทุกรูปหลายขนาด แปลง format เขียน `srcset` กับ `sizes` และจำใส่ lazy loading
-veloapi ทำทั้งหมดนี้ให้
+salama ทำทั้งหมดนี้ให้
 
 ## ฝั่ง server: บรรทัดเดียว
 
 ```python
-from veloapi import Velo
+from salama import Salama
 
-app = Velo()
+app = Salama()
 app.images("/img", directory="images")                 # ไฟล์ในโฟลเดอร์ ./images
 app.images("/img", sources=["s4.anilist.co"])          # หรือรูปจากเว็บอื่น (เฉพาะ host ที่อนุญาต)
 app.images("/img", directory="images", sources=["cdn.example.com"])  # ใช้ทั้งสองแบบ
@@ -23,17 +23,17 @@ app.images("/img", directory="images", sources=["cdn.example.com"])  # ใช้
 template ใน Python:
 
 ```python
-from veloapi import img_tag
+from salama import img_tag
 img_tag("poster.jpg", "โปสเตอร์", width=180, height=270)
 img_tag(hero_url, "แบนเนอร์", width=1200, height=400, priority=True)   # รูปใหญ่บนสุดของหน้า
 ```
 
-JavaScript ธรรมดา (`app.images` เสิร์ฟ helper ไว้ที่ `/_velo/img.js`):
+JavaScript ธรรมดา (`app.images` เสิร์ฟ helper ไว้ที่ `/_salama/img.js`):
 
 ```html
-<script src="/_velo/img.js"></script>
+<script src="/_salama/img.js"></script>
 <script>
-  card.innerHTML = veloImg(anime.poster_url, { width: 180, height: 270, alt: anime.title });
+  card.innerHTML = salamaImg(anime.poster_url, { width: 180, height: 270, alt: anime.title });
 </script>
 ```
 
@@ -72,7 +72,7 @@ JavaScript ธรรมดา (`app.images` เสิร์ฟ helper ไว้�
 ## ใช้จาก Python ได้ด้วย
 
 ```python
-from veloapi import images
+from salama import images
 data, content_type = images.transform(upload_bytes, width=800, format="webp")  # "avif", "webp", "jpeg", "auto"
 images.stats()   # จำนวน hit, hit จากดิสก์, จำนวนที่แปลง, error และ memory ที่ใช้
 ```

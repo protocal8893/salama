@@ -1,7 +1,7 @@
 """Flash-sale spike benchmark: 1,000 items, thousands of buyers released at the same moment.
 
     python run_bench.py                         # every setup below
-    python run_bench.py velo-314-w4 fastapi-314-w4 --conns 5000
+    python run_bench.py salama-314-w4 fastapi-314-w4 --conns 5000
 
 For each setup: start the server, open a new sale, run loadgen (Rust: opens every connection,
 then releases all buyers at once), wait for payments in flight to finish, then check the
@@ -28,18 +28,18 @@ DB_CONNS = 40  # database connections in total for every setup (split between th
 
 # name: (framework, python, workers, strategy, gate)
 SETUPS = {
-    "velo-314-w1": ("velo", "314", 1, "update", "0"),
-    "velo-314-w4": ("velo", "314", 4, "update", "0"),
-    "velo-314t": ("velo", "314t", 1, "update", "0"),
+    "salama-314-w1": ("salama", "314", 1, "update", "0"),
+    "salama-314-w4": ("salama", "314", 4, "update", "0"),
+    "salama-314t": ("salama", "314t", 1, "update", "0"),
     "fastapi-314-w1": ("fastapi", "314", 1, "update", "0"),
     "fastapi-314-w4": ("fastapi", "314", 4, "update", "0"),
     "fastapi-314t": ("fastapi", "314t", 1, "update", "0"),
-    "velo-314-w4-for_update": ("velo", "314", 4, "for_update", "0"),
-    "velo-314-w4-serializable": ("velo", "314", 4, "serializable", "0"),
-    "velo-314-w4-gate": ("velo", "314", 4, "update", "1"),
-    "velo-314t-gate": ("velo", "314t", 1, "update", "1"),
+    "salama-314-w4-for_update": ("salama", "314", 4, "for_update", "0"),
+    "salama-314-w4-serializable": ("salama", "314", 4, "serializable", "0"),
+    "salama-314-w4-gate": ("salama", "314", 4, "update", "1"),
+    "salama-314t-gate": ("salama", "314t", 1, "update", "1"),
     # 2% of payments hang (the charge goes through, the answer never comes): void + refund + resell
-    "velo-314-w4-chaos": ("velo", "314", 4, "update", "0"),
+    "salama-314-w4-chaos": ("salama", "314", 4, "update", "0"),
     "fastapi-314-w4-chaos": ("fastapi", "314", 4, "update", "0"),
 }
 # the mock payment provider: 30 ms, 5% declined, a real-world timeout (3 s); no hangs except in *-chaos
@@ -75,8 +75,8 @@ def start(name: str, port: int) -> subprocess.Popen:
     fw, py, workers, strategy, gate = SETUPS[name]
     env = dict(os.environ, PYTHONUNBUFFERED="1", WORKERS=str(workers), FS_STRATEGY=strategy, FS_GATE=gate,
                FS_POOL=str(DB_CONNS // workers), **{**PAYMENTS, **(CHAOS if name.endswith("-chaos") else {})})
-    if fw == "velo":
-        cmd = [str(PY[py]), "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [str(PY[py]), "app_salama.py", str(port)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning",
                "--no-access-log", "--backlog", "8192"] + (["--workers", str(workers)] if workers > 1 else [])

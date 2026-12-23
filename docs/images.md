@@ -2,15 +2,15 @@
 
 Most pages are slow because of their images: files far bigger than the screen needs, in old
 formats, all loaded at once. Fixing that by hand means resizing every picture several times,
-converting formats, writing `srcset` and `sizes`, and remembering lazy loading. veloapi does all
+converting formats, writing `srcset` and `sizes`, and remembering lazy loading. salama does all
 of it for you.
 
 ## One line on the server
 
 ```python
-from veloapi import Velo
+from salama import Salama
 
-app = Velo()
+app = Salama()
 app.images("/img", directory="images")                 # files in ./images
 app.images("/img", sources=["s4.anilist.co"])          # or pictures from another site (allowed hosts only)
 app.images("/img", directory="images", sources=["cdn.example.com"])  # both
@@ -25,17 +25,17 @@ app.images("/img", directory="images", sources=["cdn.example.com"])  # both
 Python templates:
 
 ```python
-from veloapi import img_tag
+from salama import img_tag
 img_tag("poster.jpg", "Poster", width=180, height=270)
 img_tag(hero_url, "Banner", width=1200, height=400, priority=True)   # the big image at the top
 ```
 
-Plain JavaScript (`app.images` serves the helper at `/_velo/img.js`):
+Plain JavaScript (`app.images` serves the helper at `/_salama/img.js`):
 
 ```html
-<script src="/_velo/img.js"></script>
+<script src="/_salama/img.js"></script>
 <script>
-  card.innerHTML = veloImg(anime.poster_url, { width: 180, height: 270, alt: anime.title });
+  card.innerHTML = salamaImg(anime.poster_url, { width: 180, height: 270, alt: anime.title });
 </script>
 ```
 
@@ -76,7 +76,7 @@ Both write an `<img>` with:
 ## Also usable from Python
 
 ```python
-from veloapi import images
+from salama import images
 data, content_type = images.transform(upload_bytes, width=800, format="webp")  # "avif", "webp", "jpeg", "auto"
 images.stats()   # hits, disk hits, conversions, errors, memory use
 ```

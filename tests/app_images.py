@@ -5,7 +5,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from veloapi import Velo, velo_core
+from salama import Salama, salama_core
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE / "_images_tmp"
@@ -57,7 +57,7 @@ def make_files() -> None:
     (ROOT / "img" / "photo.png").write_bytes(png(1000, 600))
     (ROOT / "img" / "noise.png").write_bytes(noise_png(512, 512))
     (ROOT / "img" / "alpha.png").write_bytes(png(300, 200, rgba=True))
-    jpeg, _ = velo_core.image_transform(png(400, 200), None, "jpeg", 40_000_000)
+    jpeg, _ = salama_core.image_transform(png(400, 200), None, "jpeg", 40_000_000)
     (ROOT / "img" / "photo.jpg").write_bytes(bytes(jpeg))
     (ROOT / "img" / "rotated.jpg").write_bytes(with_orientation(bytes(jpeg), 6))  # 400x200 shown as 200x400
     (ROOT / "img" / "sub" / "small.png").write_bytes(png(50, 30))
@@ -69,14 +69,14 @@ def make_files() -> None:
 
 
 make_files()
-app = Velo()
+app = Salama()
 app.images("/img", directory=str(ROOT / "img"), sources=["localhost"], cache_dir=str(ROOT / "cache"),
            max_pixels=4_000_000, max_source_mb=1)
 
 
 @app.get("/stats")
 def stats() -> list:
-    from veloapi import images
+    from salama import images
 
     return images.stats()
 

@@ -1,9 +1,9 @@
-"""TLS of veloapi.Postgres against a throwaway Postgres: python tests/pg_tls.py  (also run by test_app.py)
+"""TLS of salama.Postgres against a throwaway Postgres: python tests/pg_tls.py  (also run by test_app.py)
 
 Makes its own server in a temporary folder: a fresh cluster on 127.0.0.1 and a free port, with a test
 CA and certificates made by openssl that nothing else trusts. Neither the system's certificates nor
 the Postgres on port 5432 are touched, and everything is stopped and deleted at the end.
-Skipped when the Postgres programs (VELO_PG_BIN, examples/anime/.pg or PATH) or openssl are missing.
+Skipped when the Postgres programs (SALAMA_PG_BIN, examples/anime/.pg or PATH) or openssl are missing.
 """
 import asyncio
 import os
@@ -22,7 +22,7 @@ SSL_INFO = "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
 def find_tools():
     """(folder with initdb and pg_ctl, openssl) or None."""
     exe = ".exe" if os.name == "nt" else ""
-    dirs = [os.environ.get("VELO_PG_BIN"), ROOT / "examples" / "anime" / ".pg" / "pgsql" / "bin"]
+    dirs = [os.environ.get("SALAMA_PG_BIN"), ROOT / "examples" / "anime" / ".pg" / "pgsql" / "bin"]
     if shutil.which("initdb"):
         dirs.append(Path(shutil.which("initdb")).parent)
     dirs += sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True)
@@ -43,7 +43,7 @@ def run(*cmd, **kw) -> None:
 
 def make_certs(ssl: str, d: Path) -> None:
     conf = d / "openssl.cnf"
-    conf.write_text("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = velo test\n"
+    conf.write_text("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = salama test\n"
                     "[ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = keyCertSign,digitalSignature\n"
                     "[local]\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n"
                     "[other]\nsubjectAltName = DNS:db.example.test\n"
@@ -59,7 +59,7 @@ def make_certs(ssl: str, d: Path) -> None:
                 "-set_serial", str(100 + len(name)), "-days", days, "-extfile", conf, "-extensions", ext,
                 "-out", d / f"{name}.crt", env=env)
 
-    cert("ca", "ca", "/CN=velo test CA")
+    cert("ca", "ca", "/CN=salama test CA")
     cert("otherca", "ca", "/CN=some other CA")
     cert("good", "local", "/CN=localhost", "ca")
     cert("wrongname", "other", "/CN=db.example.test", "ca")
@@ -74,7 +74,7 @@ class Server:
             self.port = s.getsockname()[1]
         pw = d / "pw.txt"
         pw.write_text("test-only")
-        run(self.bin / "initdb", "-D", self.data, "-U", "velo", "-E", "UTF8", "--locale=C", "--auth=scram-sha-256",
+        run(self.bin / "initdb", "-D", self.data, "-U", "salama", "-E", "UTF8", "--locale=C", "--auth=scram-sha-256",
             f"--pwfile={pw}", "--no-sync")
         self.up = False
 
@@ -102,25 +102,25 @@ class Server:
 
 
 def tls_tests(check) -> None:
-    import veloapi
+    import salama
 
     tools = find_tools()
     if tools is None:
         print("SKIP pg tls (needs the Postgres programs and openssl)")
         return
-    d = Path(tempfile.mkdtemp(prefix="velo-tls-"))
+    d = Path(tempfile.mkdtemp(prefix="salama-tls-"))
     server = None
 
     def dsn(params: str = "", host: str = "localhost") -> str:
-        return f"postgresql://velo:test-only@{host}:{server.port}/postgres{'?' + params if params else ''}"
+        return f"postgresql://salama:test-only@{host}:{server.port}/postgres{'?' + params if params else ''}"
 
     def ask(url: str, sql: str = SSL_INFO):
         """The first row, or the reason why there is no connection."""
         async def go():
-            db = veloapi.Postgres(url, max_size=1)
+            db = salama.Postgres(url, max_size=1)
             try:
                 return await db.fetchrow(sql)
-            except veloapi.DatabaseUnavailable as e:
+            except salama.DatabaseUnavailable as e:
                 return str(e)
             finally:
                 db.close()
@@ -148,7 +148,7 @@ def tls_tests(check) -> None:
         check("tls: prefer (the default) and require encrypt", (ask(dsn()), ask(dsn("sslmode=require"))), (tls13, tls13))
         check("tls: verify-ca / verify-full with the right CA", (ask(dsn("sslmode=verify-ca&" + ca("ca"))), ask(dsn("sslmode=verify-full&" + ca("ca")))), (tls13, tls13))
         check("tls: verify-full by IP address", ask(dsn("sslmode=verify-full&" + ca("ca"), "127.0.0.1")), tls13)
-        kv = f"host=localhost port={server.port} user=velo password='test-only' dbname=postgres sslmode = verify-full sslrootcert='{(d / 'ca.crt').as_posix()}'"
+        kv = f"host=localhost port={server.port} user=salama password='test-only' dbname=postgres sslmode = verify-full sslrootcert='{(d / 'ca.crt').as_posix()}'"
         check("tls: key=value DSN", ask(kv), tls13)
         check("tls: hostaddr alone, verify-full checks the address", ask(kv.replace("host=localhost", "hostaddr=127.0.0.1")), tls13)
         check("tls: wrong CA: verify-ca, verify-full and require + sslrootcert are refused",
@@ -157,7 +157,7 @@ def tls_tests(check) -> None:
         check("tls: channel_binding=require (SCRAM-SHA-256-PLUS)", ask(dsn("sslmode=require&channel_binding=require")), tls13)
 
         async def busy():
-            db = veloapi.Postgres(dsn("sslmode=verify-full&" + ca("ca")), max_size=4)
+            db = salama.Postgres(dsn("sslmode=verify-full&" + ca("ca")), max_size=4)
             try:
                 big = await db.fetchval("SELECT repeat('x', 3000000)")
                 sums = await asyncio.gather(*(db.fetchval("SELECT $1::int + 1", i) for i in range(500)))
@@ -185,7 +185,7 @@ def tls_tests(check) -> None:
 
         def bad(params: str) -> str:
             try:
-                veloapi.Postgres(dsn(params)).close()
+                salama.Postgres(dsn(params)).close()
                 return "no error"
             except ValueError as e:
                 return str(e)

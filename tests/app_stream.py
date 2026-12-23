@@ -9,9 +9,9 @@ import time
 
 from pydantic import BaseModel
 
-from veloapi import EventSourceResponse, ProxyStream, StreamingResponse, Velo
+from salama import EventSourceResponse, ProxyStream, StreamingResponse, Salama
 
-app = Velo()
+app = Salama()
 app.add_gzip(10)
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8330
 ME = f"http://127.0.0.1:{PORT}"
@@ -146,7 +146,7 @@ def sse_sync():
 
 @app.get("/gc/hang")
 async def gc_hang():
-    """waits on a future nothing else refers to: only veloapi's own reference keeps the task"""
+    """waits on a future nothing else refers to: only salama's own reference keeps the task"""
     await asyncio.get_running_loop().create_future()
 
 
@@ -173,7 +173,7 @@ async def up_sse(n: int = 5, delay: float = 0.02):
 
 @app.post("/up/fail")
 def up_fail():
-    from veloapi import JSONResponse
+    from salama import JSONResponse
     return JSONResponse({"error": "down"}, status_code=503)
 
 

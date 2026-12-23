@@ -1,9 +1,9 @@
-# ส่งคำตอบแบบ streaming ด้วย veloapi
+# ส่งคำตอบแบบ streaming ด้วย salama
 
 [English](streaming.md)
 
 ส่งคำตอบทีละส่วน เช่น token จาก LLM, server-sent events, ความคืบหน้างาน, ไฟล์ export ขนาดใหญ่
-veloapi มีเครื่องมือ 3 แบบ:
+salama มีเครื่องมือ 3 แบบ:
 
 | | ส่งอะไร | Python ทำงานทุก chunk ไหม |
 |---|---|---|
@@ -15,7 +15,7 @@ veloapi มีเครื่องมือ 3 แบบ:
 
 ```python
 import asyncio
-from veloapi import StreamingResponse
+from salama import StreamingResponse
 
 @app.get("/count")
 async def count():
@@ -46,7 +46,7 @@ async def count():
 ## Server-sent events
 
 ```python
-from veloapi import EventSourceResponse
+from salama import EventSourceResponse
 
 @app.get("/events")
 async def events():
@@ -72,7 +72,7 @@ gateway ที่อยู่หน้า LLM, วิดีโอ หรือ�
 ระหว่างนั้น
 
 ```python
-from veloapi import ProxyStream
+from salama import ProxyStream
 
 @app.post("/v1/chat/completions")
 def chat(body: ChatIn):
@@ -110,5 +110,5 @@ def chat(body: ChatIn):
 ## ผลการวัด
 
 `examples/llmgateway` คือ LLM gateway เต็มรูปแบบ (API key, จำกัดการใช้, บันทึกการใช้, upstream สำรอง,
-cache) บน veloapi และ FastAPI พร้อมทดสอบโหลดหลายพัน stream พร้อมกัน ดูตัวเลขได้ใน README ของ
+cache) บน salama และ FastAPI พร้อมทดสอบโหลดหลายพัน stream พร้อมกัน ดูตัวเลขได้ใน README ของ
 ตัวอย่างนั้น

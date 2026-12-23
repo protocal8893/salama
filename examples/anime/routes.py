@@ -1,7 +1,7 @@
 """The anime API, written once in FastAPI style.
 
-make_router(fastapi) and make_router(veloapi) build the same routes on either framework:
-app_fastapi.py and app_velo.py only add start-up, static files and gzip.
+make_router(fastapi) and make_router(salama) build the same routes on either framework:
+app_fastapi.py and app_salama.py only add start-up, static files and gzip.
 """
 from __future__ import annotations
 
@@ -171,22 +171,22 @@ CACHE_TTL = {
 
 
 def make_router(fw, cache: bool = False, invalidate=None):
-    """fw is the fastapi or the veloapi module.
+    """fw is the fastapi or the salama module.
 
-    cache=True (veloapi): declare the CACHE_TTL routes with `cache=`. invalidate(path=... | prefix=...)
-    is called after writes that change cached answers (with any response cache, veloapi's or not)."""
+    cache=True (salama): declare the CACHE_TTL routes with `cache=`. invalidate(path=... | prefix=...)
+    is called after writes that change cached answers (with any response cache, salama's or not)."""
     APIRouter, Depends, Header, HTTPException, Query = fw.APIRouter, fw.Depends, fw.Header, fw.HTTPException, fw.Query
     def ID():  # ids are Postgres int4: larger ones get 422, not a database error
         return fw.Path(ge=1, le=2_147_483_647)  # a new marker per parameter (FastAPI keeps state in it)
     api = APIRouter(prefix="/api")
 
-    # rows that go out unchanged are encoded to JSON in Rust (veloapi + ANIME_DRIVER=rust)
-    raw = fw.__name__ == "veloapi" and hasattr(DB, "fetch_json")
+    # rows that go out unchanged are encoded to JSON in Rust (salama + ANIME_DRIVER=rust)
+    raw = fw.__name__ == "salama" and hasattr(DB, "fetch_json")
 
     # Every page of an anime first checks that it exists, every progress save looks up the episode.
     # ANIME_BATCH=1: requests that arrive together share one such query. Off by default: fewer
     # queries, but no clear gain in requests/s here (loadtest/nplus1.py --site).
-    batch = fw.__name__ == "veloapi" and hasattr(DB, "loader") and os.environ.get("ANIME_BATCH", "0") == "1"
+    batch = fw.__name__ == "salama" and hasattr(DB, "loader") and os.environ.get("ANIME_BATCH", "0") == "1"
     anime_loader = DB.loader(Q.ANIMES_EXIST) if batch else None
     duration_loader = DB.loader(Q.EPISODE_DURATIONS) if batch else None
 

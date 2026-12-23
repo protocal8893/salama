@@ -1,4 +1,4 @@
-"""Tests of the semantic search API on veloapi and FastAPI, sync and async handlers.
+"""Tests of the semantic search API on salama and FastAPI, sync and async handlers.
 
     python test_semantic.py            # quick: the small stand-in model (SEM_MODEL=hash)
     python test_semantic.py --model    # also the real model (Thai and English queries)
@@ -35,8 +35,8 @@ def get(port: int, path: str):
 
 def start(fw: str, port: int, env: dict) -> subprocess.Popen:
     env = dict(os.environ, PYTHONUNBUFFERED="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", **env)
-    if fw == "velo":
-        cmd = [PY, "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [PY, "app_salama.py", str(port)]
     else:
         cmd = [PY, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning"]
     p = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -89,7 +89,7 @@ def model_tests(port: int, label: str) -> None:
 def main() -> None:
     with_model = "--model" in sys.argv or "--model-only" in sys.argv
     port = 8410
-    for fw in (() if "--model-only" in sys.argv else ("velo", "fastapi")):
+    for fw in (() if "--model-only" in sys.argv else ("salama", "fastapi")):
         for handler in ("def", "async"):
             for cache in ("0", "1"):
                 label = f"{fw} {handler} cache={cache}"
@@ -103,7 +103,7 @@ def main() -> None:
                     p.wait(10)
                 port += 1
     if with_model:
-        for fw in ("velo", "fastapi"):
+        for fw in ("salama", "fastapi"):
             p = start(fw, port, {"SEM_HANDLER": "def"})
             try:
                 model_tests(port, f"{fw} real model")

@@ -1,7 +1,7 @@
 """Load test: thousands of long streaming answers through the gateway at once.
 
     python run_bench.py                          # the default set (takes a while)
-    python run_bench.py velo-rust-314t:1000      # one setup at one size
+    python run_bench.py salama-rust-314t:1000      # one setup at one size
     python run_bench.py --storm --stall          # disconnect storm / stalled upstream runs
 
 Each stream: a chat request with stream=true; the mock LLM answers TOKENS tokens at TPS a second
@@ -35,11 +35,11 @@ TOKENS = int(os.environ.get("TOKENS", "1000"))
 # name: (framework, python, workers, relay)
 SETUPS = {
     "direct": ("mock", None, 0, None),  # no gateway: the mock's own numbers, the baseline
-    "velo-rust-314": ("velo", "314", 1, "rust"),
-    "velo-rust-314t": ("velo", "314t", 1, "rust"),
-    "velo-py-314": ("velo", "314", 1, "python"),
-    "velo-py-314-w4": ("velo", "314", 4, "python"),
-    "velo-py-314t": ("velo", "314t", 1, "python"),
+    "salama-rust-314": ("salama", "314", 1, "rust"),
+    "salama-rust-314t": ("salama", "314t", 1, "rust"),
+    "salama-py-314": ("salama", "314", 1, "python"),
+    "salama-py-314-w4": ("salama", "314", 4, "python"),
+    "salama-py-314t": ("salama", "314t", 1, "python"),
     "fastapi-314": ("fastapi", "314", 1, "python"),
     "fastapi-314-w4": ("fastapi", "314", 4, "python"),
     "fastapi-314t": ("fastapi", "314t", 1, "python"),
@@ -102,7 +102,7 @@ def spawn(cmd: list, port: int, env: dict | None = None) -> subprocess.Popen:
 def stop(p: subprocess.Popen | None) -> None:
     if p is None or p.poll() is not None:
         return
-    if os.name == "nt":  # the whole tree (uvicorn / veloapi workers)
+    if os.name == "nt":  # the whole tree (uvicorn / salama workers)
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
         p.terminate()
@@ -116,8 +116,8 @@ def start_gateway(name: str, idle: float = 60) -> subprocess.Popen:
     fw, py, workers, relay = SETUPS[name]
     env = dict(os.environ, PYTHONUNBUFFERED="1", WORKERS=str(workers), GW_MODE=relay, GW_IDLE=str(idle),
                LLM_UPSTREAMS=f"http://127.0.0.1:{MOCK_PORT}", GW_KEYS="k1:100000000:100000")
-    if fw == "velo":
-        cmd = [str(PY[py]), "app_velo.py", str(GW_PORT)]
+    if fw == "salama":
+        cmd = [str(PY[py]), "app_salama.py", str(GW_PORT)]
     else:
         cmd = [str(PY[py]), "-m", "uvicorn", "app_fastapi:app", "--port", str(GW_PORT), "--log-level", "warning",
                "--no-access-log", "--backlog", "8192", "--timeout-keep-alive", "120"] + (["--workers", str(workers)] if workers > 1 else [])
@@ -201,9 +201,9 @@ def main() -> None:
     plan = args or DEFAULT
     jobs = [(p.split(":")[0], int(p.split(":")[1]), 0.0, 0.0) for p in plan] if (args or not ({"--storm", "--stall"} & set(sys.argv))) else []
     if "--storm" in sys.argv:
-        jobs += [(s, 3000, 0.5, 0.0) for s in ("velo-rust-314t", "velo-py-314t", "velo-py-314", "fastapi-314", "fastapi-314t")]
+        jobs += [(s, 3000, 0.5, 0.0) for s in ("salama-rust-314t", "salama-py-314t", "salama-py-314", "fastapi-314", "fastapi-314t")]
     if "--stall" in sys.argv:
-        jobs += [(s, 1000, 0.0, 0.2) for s in ("velo-rust-314t", "velo-py-314t", "velo-py-314", "fastapi-314", "fastapi-314t")]
+        jobs += [(s, 1000, 0.0, 0.2) for s in ("salama-rust-314t", "salama-py-314t", "salama-py-314", "fastapi-314", "fastapi-314t")]
     for name, n, storm, stall in jobs:
         print(f"== {name} {n} streams" + (f" storm {storm}" if storm else "") + (f" stall {stall}" if stall else ""), flush=True)
         try:

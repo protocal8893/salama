@@ -14,16 +14,16 @@ from fastapi.responses import JSONResponse, PlainTextResponse, HTMLResponse
 app = FastAPI(title="Shop")
 
 # after
-from veloapi import Velo, APIRouter, Depends, Header, HTTPException, Path, Query, Request
-from veloapi import JSONResponse, PlainTextResponse, HTMLResponse, Response
-app = Velo(title="Shop")
+from salama import Salama, APIRouter, Depends, Header, HTTPException, Path, Query, Request
+from salama import JSONResponse, PlainTextResponse, HTMLResponse, Response
+app = Salama(title="Shop")
 ```
 
-Run with `veloapi run main:app` instead of `uvicorn main:app`.
+Run with `salama run main:app` instead of `uvicorn main:app`.
 
 ## 2. What works the same
 
-| FastAPI | veloapi |
+| FastAPI | salama |
 |---|---|
 | `@app.get / post / put / patch / delete` with `response_model=`, `status_code=`, `tags=` | same |
 | `APIRouter(prefix=, tags=)` and `app.include_router(router)` | same |
@@ -47,14 +47,14 @@ Run with `veloapi run main:app` instead of `uvicorn main:app`.
   `app.add_middleware(CORSMiddleware, ...)`. It runs in Rust and costs almost nothing.
 - **Middleware does not wrap 404 and 422.** Rust answers unknown paths and invalid input before
   any Python runs, so a middleware never sees those responses. If a route is `async def`, every
-  middleware must be `async def` too (veloapi tells you at startup).
+  middleware must be `async def` too (salama tells you at startup).
 - **Static files:** `app.mount_static("/", "web")` instead of
   `app.mount("/", StaticFiles(directory="web", html=True))`. Files are served from Rust with
   `ETag` / `Last-Modified` / `304`, only where no route matches. A relative folder is relative to
   the file that calls `mount_static`.
 - **GZip:** `app.add_gzip(minimum_size=1000)` instead of `app.add_middleware(GZipMiddleware, ...)`.
   It runs in Rust (default compression level 6, FastAPI uses 9).
-- **Startup and shutdown:** `Velo(lifespan=lifespan)` takes the same `asynccontextmanager` as
+- **Startup and shutdown:** `Salama(lifespan=lifespan)` takes the same `asynccontextmanager` as
   FastAPI, but enters it once on *every* event loop (create one database pool per loop there; code
   after `yield` closes it). Also `@app.on_loop_startup`, `@app.on_loop_shutdown` (per loop) and
   `@app.on_shutdown` (once per process). They run on Ctrl+C and SIGTERM, in every worker.
@@ -62,9 +62,9 @@ Run with `veloapi run main:app` instead of `uvicorn main:app`.
   server moves that thread's other connections to another thread (tokio `block_in_place`), so a
   slow handler (`time.sleep`, a blocking client) does not hold up other requests. Measured: with
   8 requests sleeping in `def` handlers, a fast route still answers 18,000–26,000 req/s (about
-  100 without this). `VELO_SYNC_MODE=inline` runs them on the thread directly (a few % faster for
+  100 without this). `SALAMA_SYNC_MODE=inline` runs them on the thread directly (a few % faster for
   tiny handlers, but one slow handler stalls its thread). `async def` is still better for I/O.
-- **Pydantic models are filled, not re-validated.** veloapi checks field types and the
+- **Pydantic models are filled, not re-validated.** salama checks field types and the
   constraints `ge/gt/le/lt/min_length/max_length` in Rust, then builds the model with
   `model_construct`. `pattern=`, `@field_validator` and other custom validators are **not** run
   yet: check those in the handler for now.
@@ -73,7 +73,7 @@ Run with `veloapi run main:app` instead of `uvicorn main:app`.
   `Decimal`, `time`) give a startup error naming the parameter; use `str` and convert in the handler.
 - **`response_model` uses pydantic** to validate and filter the result (like FastAPI). Routes
   without it skip that step and encode the return value directly in Rust, which is faster.
-- **Request limits are built in** (uvicorn has none for the body): `Velo(max_body_bytes=16 MB,
+- **Request limits are built in** (uvicorn has none for the body): `Salama(max_body_bytes=16 MB,
   header_timeout=30, body_timeout=60, max_connections=10_000)` are the defaults. A bigger body gets
   `413`; a client must send its headers within `header_timeout` seconds (this also closes idle
   keep-alive connections) and its body within `body_timeout` (else `408`). More than
@@ -84,14 +84,14 @@ Run with `veloapi run main:app` instead of `uvicorn main:app`.
   memory); responses over 8 MB are not gzipped.
 - **Windows, `workers=N`:** each worker accepts connections in a thread of its own; registering the
   shared socket with the async runtime lost some connections while workers started.
-  `VELO_ACCEPT_THREAD=0` switches back.
+  `SALAMA_ACCEPT_THREAD=0` switches back.
 - **Safer defaults:** `add_cors(allow_origins=["*"], allow_credentials=True)` is refused (any site
   could read logged-in answers). Static mounts never serve hidden files (`.env`, `.git/...`; only
   `/.well-known/` is allowed). `HEAD` works on every GET route.
 
-## 4. Extra in veloapi: response cache
+## 4. Extra in salama: response cache
 
-FastAPI has no built-in response cache. In veloapi add `cache=SECONDS` to a GET route:
+FastAPI has no built-in response cache. In salama add `cache=SECONDS` to a GET route:
 
 ```python
 @app.get("/api/home", cache=30)
@@ -109,12 +109,12 @@ async def news(accept_language: str = Header("en")): ...
 - Requests with `Authorization`, `Proxy-Authorization` or `Cookie` skip the cache (their answer
   can be personal) unless that header is in `vary`. A cached route that reads another header
   (`x_api_key: str = Header()`) must list it in `vary`, and cannot take a `Request` parameter:
-  veloapi refuses such a route at startup, because the cached answer would be served to everyone.
-  Do not use middleware for access control on cached routes (a hit skips it; veloapi warns).
+  salama refuses such a route at startup, because the cached answer would be served to everyone.
+  Do not use middleware for access control on cached routes (a hit skips it; salama warns).
 - After a write, drop stale entries: `app.cache.invalidate(path="/api/anime/1")` (every query of
   that path) or `app.cache.invalidate(prefix="/api/anime/")`; `app.cache.clear()`;
   `app.cache.stats()` gives hits, misses, entries, bytes.
-- Limits: `Velo(cache_max_bytes=64 MB, cache_entry_max_bytes=1 MB)` (defaults) and 10,000
+- Limits: `Salama(cache_max_bytes=64 MB, cache_entry_max_bytes=1 MB)` (defaults) and 10,000
   entries; when full, the entries that expire soonest are dropped first (a tenth at a time).
 - An `invalidate()` that happens while a miss of that path is running wins: the older answer is
   not stored.
@@ -129,15 +129,15 @@ async def news(accept_language: str = Header("en")): ...
 ### Postgres driver in Rust (optional)
 
 When the database cannot be reached (down, restarting, no free connection within 30 s) a query
-raises `veloapi.DatabaseUnavailable`, an `HTTPException` that answers `503` with `Retry-After: 5`
+raises `salama.DatabaseUnavailable`, an `HTTPException` that answers `503` with `Retry-After: 5`
 (catch it to answer differently). A failed new connection is tried once more after 100 ms first.
 
 
-`veloapi.Postgres` is a connection pool written in Rust (tokio-postgres), one per process, shared by
+`salama.Postgres` is a connection pool written in Rust (tokio-postgres), one per process, shared by
 every thread and event loop; it also works in plain asyncio code and FastAPI. Its methods follow
 asyncpg: `fetch` (list of dicts), `fetchrow`, `fetchval`, `execute` (rows changed), with `$1, $2`
 placeholders and prepared statements cached per connection. `fetch_json` / `fetchrow_json` encode
-the rows as JSON in Rust and return a `RawJSON` that veloapi writes into the response as is, alone
+the rows as JSON in Rust and return a `RawJSON` that salama writes into the response as is, alone
 or nested (`{"items": await db.fetch_json(...)}`).
 
 ```python
@@ -151,7 +151,7 @@ async def genres():
 Column types: bool, int2/4/8, float4/8, numeric (as float), text/varchar, timestamptz (UTC
 datetimes, written as `...Z`), timestamp, date, json/jsonb, text[] and int[]; cast others in SQL.
 Errors raise `RuntimeError` with the server message and SQLSTATE (e.g. `23505` for a unique
-violation). `VELO_PG_THREADS` sets the driver's threads (default: half the CPUs).
+violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPUs).
 
 ## 5. Not available yet
 

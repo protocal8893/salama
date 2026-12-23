@@ -1,4 +1,4 @@
-"""The IoT dashboard's logic, shared by the veloapi and FastAPI apps.
+"""The IoT dashboard's logic, shared by the salama and FastAPI apps.
 
 Devices send readings: {"d": "dev-17", "s": 3, "t": 1766361600123.4, "temp": 21.5, "hum": 40.2}
 (d: device id, s: site 0..SITES-1, t: the device's clock in ms since 1970, temp in °C, hum in %),
@@ -15,7 +15,7 @@ TEMP_MAX. Viewers (/ws/dashboard) get:
 
 Environment: IOT_SITES (8), IOT_WINDOW (10 s), IOT_TEMP_MAX (60), IOT_TICK (0.25 s),
 IOT_DB (a postgresql:// URL: store every reading, written in batches with executemany),
-IOT_DRIVER (rust | asyncpg; default rust on veloapi, asyncpg on FastAPI).
+IOT_DRIVER (rust | asyncpg; default rust on salama, asyncpg on FastAPI).
 """
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def parse(raw: str | bytes) -> list[tuple]:
 
 
 class Aggregator:
-    """Rolling per-site statistics and alerts. Thread-safe (veloapi may call it from several
+    """Rolling per-site statistics and alerts. Thread-safe (salama may call it from several
     event loops at once, in parallel on free-threaded Python)."""
 
     def __init__(self, sites: int = SITES, window: int = WINDOW, temp_max: float = TEMP_MAX):
@@ -181,9 +181,9 @@ class Store:
 
     async def open(self) -> None:
         if self.driver == "rust":
-            import veloapi
+            import salama
 
-            self.db = veloapi.Postgres(self.url, max_size=4)
+            self.db = salama.Postgres(self.url, max_size=4)
             await self.db.execute(SCHEMA)
         else:
             import asyncpg

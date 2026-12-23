@@ -1,6 +1,6 @@
 """Database access for the flash-sale shop: the same small interface on two drivers.
 
-FS_DRIVER=rust (default with veloapi) -> veloapi.Postgres, one pool in Rust for the process
+FS_DRIVER=rust (default with salama) -> salama.Postgres, one pool in Rust for the process
 FS_DRIVER=asyncpg                     -> asyncpg, one pool per event loop (what FastAPI apps use)
 
 Both offer fetchrow / fetchval / execute and run_in_transaction(fn, *args, isolation=...), which
@@ -67,7 +67,7 @@ class RustDB:
         self.lock = threading.Lock()
 
     async def start(self) -> None:
-        from veloapi import Postgres
+        from salama import Postgres
 
         with self.lock:
             if self.db is None:

@@ -1,4 +1,4 @@
-"""Tests for the IoT dashboard, on veloapi and on FastAPI (the same checks for both).
+"""Tests for the IoT dashboard, on salama and on FastAPI (the same checks for both).
 
     python test_iot.py            # both frameworks; with IOT_TEST_DB=postgresql://... also storage
 """
@@ -79,8 +79,8 @@ def app_tests(fw: str, port: int, py: str) -> None:
     db = os.environ.get("IOT_TEST_DB")
     if db:
         env["IOT_DB"] = db
-    if fw == "velo":
-        cmd = [py, "app_velo.py", str(port)]
+    if fw == "salama":
+        cmd = [py, "app_salama.py", str(port)]
     else:
         cmd = [py, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--log-level", "warning"]
     log = open(HERE / f".server-{port}.log", "wb")
@@ -168,7 +168,7 @@ def app_tests(fw: str, port: int, py: str) -> None:
 def main() -> None:
     logic_tests()
     py = sys.executable
-    app_tests("velo", 8771, py)
+    app_tests("salama", 8771, py)
     app_tests("fastapi", 8772, py)
     print("all passed" if not failures else f"{failures} failed")
     sys.exit(1 if failures else 0)

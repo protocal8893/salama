@@ -1,4 +1,4 @@
-//! `veloapi.Postgres`: a Postgres pool in Rust (tokio-postgres + deadpool), shared by every thread
+//! `salama.Postgres`: a Postgres pool in Rust (tokio-postgres + deadpool), shared by every thread
 //! and event loop of the process.
 //!
 //! Queries run on a small tokio runtime of their own. Parameters are taken from Python while the
@@ -18,12 +18,12 @@ use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, P
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 
 pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    // VELO_PG_THREADS, default half the CPUs (at least 2): they decode rows and build results
+    // SALAMA_PG_THREADS, default half the CPUs (at least 2): they decode rows and build results
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    let threads = std::env::var("VELO_PG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cpus / 2).max(2));
+    let threads = std::env::var("SALAMA_PG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cpus / 2).max(2));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
-        .thread_name("velo-pg")
+        .thread_name("salama-pg")
         // Give each runtime thread a Python thread state for its whole life. Without it every
         // Python::attach (one per query result) creates and destroys a thread state, which is
         // costly, above all on free-threaded Python.
@@ -35,11 +35,11 @@ pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| 
         })
         .enable_all()
         .build()
-        .expect("tokio runtime for veloapi.Postgres")
+        .expect("tokio runtime for salama.Postgres")
 });
 
-/// The pool behind one `veloapi.Postgres(url)`.
-#[pyclass(frozen, module = "veloapi.velo_core")]
+/// The pool behind one `salama.Postgres(url)`.
+#[pyclass(frozen, module = "salama.salama_core")]
 pub struct PgPool {
     pool: Pool,
     /// numeric columns as exact decimal text (Python Decimal) instead of float
@@ -592,7 +592,7 @@ fn connect_fail(e: &deadpool_postgres::PoolError) -> Fail {
 
 /// A connection taken out of the pool for a transaction (`async with db.transaction()`): every
 /// query of the transaction runs on it, then `pg_release` gives it back.
-#[pyclass(frozen, module = "veloapi.velo_core")]
+#[pyclass(frozen, module = "salama.salama_core")]
 pub struct PgConn {
     client: Arc<tokio::sync::Mutex<Option<deadpool_postgres::Object>>>,
 }

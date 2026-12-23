@@ -1,9 +1,9 @@
-# Streaming responses with veloapi
+# Streaming responses with salama
 
 [ภาษาไทย](streaming.th.md)
 
 Send a response a piece at a time: LLM tokens, server-sent events, progress, large exports.
-veloapi has three tools for this:
+salama has three tools for this:
 
 | | what it streams | Python per chunk |
 |---|---|---|
@@ -15,7 +15,7 @@ veloapi has three tools for this:
 
 ```python
 import asyncio
-from veloapi import StreamingResponse
+from salama import StreamingResponse
 
 @app.get("/count")
 async def count():
@@ -48,7 +48,7 @@ and adds the following:
 ## Server-sent events
 
 ```python
-from veloapi import EventSourceResponse
+from salama import EventSourceResponse
 
 @app.get("/events")
 async def events():
@@ -75,7 +75,7 @@ does this in Rust: it opens the upstream request and forwards each piece as it a
 is not called per chunk and does not hold the GIL meanwhile.
 
 ```python
-from veloapi import ProxyStream
+from salama import ProxyStream
 
 @app.post("/v1/chat/completions")
 def chat(body: ChatIn):
@@ -114,5 +114,5 @@ def chat(body: ChatIn):
 ## Measured
 
 `examples/llmgateway` is a full LLM gateway (API keys, limits, usage, fallback, cache) on
-veloapi and FastAPI, with load tests up to thousands of concurrent streams. The README there
+salama and FastAPI, with load tests up to thousands of concurrent streams. The README there
 has the numbers.

@@ -1,4 +1,4 @@
-"""Benchmark Velo against FastAPI with oha.
+"""Benchmark Salama against FastAPI with oha.
 
 Usage:
     python bench/run_bench.py --python .venv/bin/python [--cores 2] [--duration 10] [--conns 64]
@@ -10,8 +10,8 @@ On other systems pinning is skipped; results are then noisier.
 Servers compared:
   fastapi-uvicorn : FastAPI + uvicorn (uvloop, httptools), N worker processes
   fastapi-granian : FastAPI + Granian (Rust server), N worker processes
-  velo            : Velo, 1 process, N Rust threads
-  velo-workers    : Velo, N processes x 1 Rust thread (for Python with the GIL)
+  salama            : Salama, 1 process, N Rust threads
+  salama-workers    : Salama, N processes x 1 Rust thread (for Python with the GIL)
 
 Set BENCH_MIDDLEWARE=cors|python to measure middleware cost (both frameworks).
 """
@@ -83,15 +83,15 @@ def server_cmd(name: str, py: str, port: int, workers: int, py_ver: str = "") ->
     if name == "fastapi-granian":
         return [py, "-m", "granian", "--interface", "asgi", "--port", str(port), "--workers", str(workers),
                 "--log-level", "warning", "--no-ws", "app_fastapi:app"], env
-    if name == "velo-workers":
-        env["VELO_WORKERS"] = str(workers)
-        env["VELO_THREADS"] = "1"
-        return [py, str(HERE / "app_velo.py"), str(port)], env
-    if name == "velo":
-        env["VELO_THREADS"] = str(workers)
+    if name == "salama-workers":
+        env["SALAMA_WORKERS"] = str(workers)
+        env["SALAMA_THREADS"] = "1"
+        return [py, str(HERE / "app_salama.py"), str(port)], env
+    if name == "salama":
+        env["SALAMA_THREADS"] = str(workers)
         if "free-threaded" in py_ver:
-            env.setdefault("VELO_LOOPS", str(workers))
-        return [py, str(HERE / "app_velo.py"), str(port)], env
+            env.setdefault("SALAMA_LOOPS", str(workers))
+        return [py, str(HERE / "app_salama.py"), str(port)], env
     raise ValueError(name)
 
 
@@ -118,7 +118,7 @@ def main() -> None:
     ap.add_argument("--cores", type=int, default=2, help="CPU cores (and workers/threads) for the server")
     ap.add_argument("--duration", type=int, default=10)
     ap.add_argument("--conns", type=int, default=64)
-    ap.add_argument("--servers", default="fastapi-uvicorn,fastapi-granian,velo")
+    ap.add_argument("--servers", default="fastapi-uvicorn,fastapi-granian,salama")
     ap.add_argument("--scenarios", default="", help="comma-separated subset of scenario names")
     ap.add_argument("--client-cpus", default=None, help="override CPU list for oha, e.g. '2'")
     ap.add_argument("--out", default=str(HERE / "results.json"))
@@ -145,7 +145,7 @@ def main() -> None:
         try:
             try:
                 wait_port(port)
-                wait_http(port)  # velo-workers: the master listens before its workers can answer
+                wait_http(port)  # salama-workers: the master listens before its workers can answer
             except RuntimeError:
                 log.seek(0)
                 print(f"--- {name} output ---\n{log.read().decode(errors='replace')[-3000:]}", file=sys.stderr)
@@ -165,7 +165,7 @@ def main() -> None:
                 # leaves uvicorn/granian workers running on the port. Kill the whole tree.
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
             else:
-                proc.terminate()  # velo-workers master also stops its workers on SIGTERM
+                proc.terminate()  # salama-workers master also stops its workers on SIGTERM
             try:
                 proc.wait(5)
             except subprocess.TimeoutExpired:

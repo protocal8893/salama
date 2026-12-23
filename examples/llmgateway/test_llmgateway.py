@@ -1,7 +1,7 @@
-"""Tests for the LLM gateway, on veloapi (Python relay and Rust relay) and FastAPI.
+"""Tests for the LLM gateway, on salama (Python relay and Rust relay) and FastAPI.
 
     python test_llmgateway.py            # every setup
-    python test_llmgateway.py --quick    # veloapi, Rust relay only
+    python test_llmgateway.py --quick    # salama, Rust relay only
 
 Starts the mock LLMs (bench/target/release/mockllm.exe; build it with
 `cargo build --release` in bench/) and the gateways itself, and stops them at the end.
@@ -185,10 +185,10 @@ def main() -> None:
         env = {**os.environ, "LLM_UPSTREAMS": f"http://127.0.0.1:{DEAD},http://127.0.0.1:{BAD},http://127.0.0.1:{GOOD}",
                "GW_KEYS": "k1:1000000:1000,rl:3:10,c2:1000:2", "GW_IDLE": "1", "GW_FIRST_BYTE": "3", "GW_CACHE": "1",
                "PYTHONUNBUFFERED": "1"}
-        setups = [("veloapi rust relay", 8781, [sys.executable, "app_velo.py", "8781"], {"GW_MODE": "rust"})]
+        setups = [("salama rust relay", 8781, [sys.executable, "app_salama.py", "8781"], {"GW_MODE": "rust"})]
         if not quick:
             setups += [
-                ("veloapi python relay", 8782, [sys.executable, "app_velo.py", "8782"], {"GW_MODE": "python"}),
+                ("salama python relay", 8782, [sys.executable, "app_salama.py", "8782"], {"GW_MODE": "python"}),
                 ("fastapi", 8783, [sys.executable, "-m", "uvicorn", "app_fastapi:app", "--port", "8783", "--log-level", "warning"], {}),
             ]
         for name, port, cmd, extra in setups:
