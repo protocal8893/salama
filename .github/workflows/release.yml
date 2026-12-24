@@ -36,19 +36,44 @@ jobs:
           - { os: macos, runner: macos-latest, target: aarch64 }
     steps:
       - uses: actions/checkout@v6
+      # On Linux the manylinux container brings its own Pythons.
       - uses: actions/setup-python@v6
-        if: matrix.os != 'linux'  # on Linux the manylinux container brings its own Pythons
+        id: py314
+        if: matrix.os != 'linux'
         with:
-          python-version: |
-            3.14
-            3.14t
+          python-version: "3.14"
+      - uses: actions/setup-python@v6
+        id: py314t
+        if: matrix.os != 'linux'
+        with:
+          python-version: "3.14t"
+      # Windows has no python3.14.exe, so the name "3.14" can end up as 3.14t: pass exact paths.
+      - name: Find both Pythons (Windows)
+        id: pythons
+        if: matrix.os == 'windows'
+        shell: bash
+        env:
+          GIL: ${{ steps.py314.outputs.python-path }}
+          FT: ${{ steps.py314t.outputs.python-path }}
+        run: |
+          gil=$(cygpath -m "$GIL"); ft=$(cygpath -m "$FT")
+          "$gil" -c "import sys; assert sys._is_gil_enabled(), sys.version"
+          "$ft" -c "import sys; assert not sys._is_gil_enabled(), sys.version"
+          echo "list=$gil $ft" >> "$GITHUB_OUTPUT"
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter 3.14 3.14t
+          args: --release --out dist --interpreter ${{ steps.pythons.outputs.list || '3.14 3.14t' }}
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: ${{ matrix.os == 'linux' && 'auto' || '' }}
+      - name: Check that both wheels were built
+        shell: bash
+        run: |
+          ls -l dist
+          for tag in cp314-cp314 cp314-cp314t; do
+            ls dist/salama-*-$tag-*.whl > /dev/null || { echo "::error::no $tag wheel was built"; exit 1; }
+          done
       - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
@@ -64,11 +89,12 @@ jobs:
         run: |
           set -e
           failed=""
-          for py in 3.14 3.14t; do
+          for py in 3.14+gil 3.14+freethreaded; do
             echo "::group::tests on Python $py"
             rm -rf .venv-test
             uv venv -p "$py" .venv-test
             if [ -f .venv-test/Scripts/python.exe ]; then PY=.venv-test/Scripts/python.exe; else PY=.venv-test/bin/python; fi
+            "$PY" -c "import sys; assert sys._is_gil_enabled() == ('$py' == '3.14+gil'), sys.version"
             uv pip install -p "$PY" --no-index --find-links dist salama
             uv pip install -p "$PY" pydantic asyncpg httpx websockets
             # run from another folder so `import salama` cannot pick up the source tree
@@ -110,6 +136,15 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
+      # A file name can be uploaded to PyPI only once: stop here if anything is missing.
+      - name: Check the files (5 platforms x 2 Pythons + sdist, version = tag)
+        run: |
+          ls -l dist
+          v="${GITHUB_REF_NAME#v}"
+          n=$(ls dist/salama-"$v"-*.whl | wc -l)
+          if [ "$n" != 10 ] || [ ! -f "dist/salama-$v.tar.gz" ]; then
+            echo "::error::expected 10 wheels and an sdist of version $v, found $n wheels"; exit 1
+          fi
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/*
