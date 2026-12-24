@@ -1089,6 +1089,88 @@ def form_tests(check) -> None:
     check("form: JSON body and form together is an error at startup", got, True)
 
 
+def security_tests(check) -> None:
+    """salama.security: OAuth2, Bearer, Basic, API keys, scopes."""
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP security (needs httpx)")
+        return
+    sys.path.insert(0, str(ROOT / "tests"))
+    import app_security
+    from security_cases import failures, openapi_security
+
+    from salama import Depends, Salama, SalamaError, Security
+    from salama.security import APIKeyHeader, HTTPBasicCredentials
+
+    with TestClient(app_security.app) as c:
+        for name, got, expected in failures(c):
+            check(f"security: {name}", got, expected)
+        schemes, ops = openapi_security(c.get("/openapi.json").json())
+        check("security: openapi schemes", [schemes[n] for n in ("OAuth2PasswordBearer", "HTTPBearer", "APIKeyHeader")], [
+            {"type": "oauth2", "flows": {"password": {"scopes": {"me": "Read yourself", "items": "Read items"}, "tokenUrl": "token"}}},
+            {"type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "A token"},
+            {"type": "apiKey", "in": "header", "name": "X-API-Key"}])
+        check("security: openapi routes", [ops[n] for n in ("post /token", "get /plain", "get /items", "get /two")],
+              [None, [{"OAuth2PasswordBearer": []}], [{"OAuth2PasswordBearer": ["items", "me"]}],
+               [{"OAuth2PasswordBearer": ["me", "items"]}]])
+        check("security: /docs can sign in at another server", c.get("/docs/oauth2-redirect").status_code, 200)
+
+    app_security.app.dependency_overrides[app_security.oauth2] = lambda: "bob"
+    try:
+        with TestClient(app_security.app) as c:
+            check("security: dependency_overrides", [c.get("/me").json()["name"], c.get("/items").status_code], ["bob", 403])
+    finally:
+        app_security.app.dependency_overrides.clear()
+
+    app = Salama()
+
+    @app.get("/open")
+    def open_():
+        return 1
+
+    with TestClient(app) as c:
+        check("security: no redirect page without a login server", c.get("/docs/oauth2-redirect").status_code, 404)
+        check("security: none in openapi", "components" in c.get("/openapi.json").json(), False)
+    try:
+        @app.get("/cached", cache=5)
+        def cached(k: str = Security(APIKeyHeader(name="x"))):
+            return k
+        got = "no error"
+    except SalamaError:
+        got = "refused"
+    check("security: a protected route cannot be in the shared cache", got, "refused")
+    try:
+        Security(open_, scopes="items")
+        got = "no error"
+    except SalamaError as e:
+        got = "takes a list" in str(e)
+    check("security: scopes='items' is an error", got, True)
+    check("security: the password is not in logs", "hunter2" in repr(HTTPBasicCredentials("ann", "hunter2")), False)
+
+    try:
+        import websockets
+    except ImportError:
+        print("SKIP security: websocket (needs websockets)")
+        return
+    import asyncio
+    p = start(ROOT / "tests" / "app_security.py", 8327)
+    try:
+        async def talk(query):
+            try:
+                async with websockets.connect("ws://127.0.0.1:8327/ws" + query) as ws:
+                    return await ws.recv()
+            except websockets.InvalidStatus as e:
+                return e.response.status_code
+            except websockets.ConnectionClosed as e:
+                return ("closed", e.rcvd and e.rcvd.code)
+        check("security: websocket with a key", asyncio.run(talk("?key=k")), "k")
+        check("security: websocket without one", asyncio.run(talk("")), 401)
+    finally:
+        p.terminate()
+        p.wait(5)
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -1609,7 +1691,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

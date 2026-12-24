@@ -12,6 +12,7 @@ salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 - Quickstart: [English](https://github.com/protocal8893/salama/blob/main/docs/quickstart.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/quickstart.th.md)
 - Moving from FastAPI: [English](https://github.com/protocal8893/salama/blob/main/docs/migrate-from-fastapi.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/migrate-from-fastapi.th.md)
 - Postgres: [English](https://github.com/protocal8893/salama/blob/main/docs/database.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/database.th.md)
+- Logins and API keys: [English](https://github.com/protocal8893/salama/blob/main/docs/security.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/security.th.md)
 - Forms and file uploads: [English](https://github.com/protocal8893/salama/blob/main/docs/forms.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/forms.th.md)
 - WebSockets: [English](https://github.com/protocal8893/salama/blob/main/docs/websocket.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/websocket.th.md)
 
@@ -211,7 +212,6 @@ python bench\run_bench.py --python .venv\Scripts\python.exe --cores 2 --duration
 
 ## ข้อจำกัดของต้นแบบ
 - HTTP/1.1 + WebSocket เท่านั้น ไม่มี TLS / HTTP/2
-- ยังไม่มี form, file upload, `fastapi.security`
 - `Request.body` อ่านเป็นก้อนเดียว (ยังไม่ stream)
 - โหมดหลาย process ใช้ socket เดียวกัน บน Linux การกระจายงานไปแต่ละ process อาจไม่เท่ากันเมื่อโหลดต่ำ
 - ตัวห่อ `Depends` ยังเป็น closure ทั่วไป ยังไม่ได้ generate โค้ดเฉพาะ route แบบ Elysia

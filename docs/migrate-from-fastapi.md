@@ -36,6 +36,7 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
 | `BackgroundTasks`, a `response: Response` parameter, `response.set_cookie(...)` | same |
 | `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` without an argument | same |
+| `fastapi.security` (OAuth2, Bearer, Basic, API keys), `Security(scopes=)`, `SecurityScopes` | same, from `salama.security`: see [security](security.md) |
 | `Form()`, `File()`, `UploadFile`, form models, `await request.form()` | same, without `python-multipart`; uploads stay in memory, up to `max_body_bytes` (16 MB): see [forms](forms.md) |
 | `/files/{name:path}`; `/items` redirects to `/items/` (and back) when only the other exists | same |
 | `TestClient(app)` (needs `httpx`) and `app.dependency_overrides` | same, over a real local port |
@@ -178,7 +179,7 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 ## 5. Not available yet
 
 HTTP/2, TLS (put a proxy such as nginx or Caddy in front),
-`fastapi.security` (read the header with `Header()` instead), ASGI middleware and sub-applications,
+ASGI middleware and sub-applications,
 WebSockets in `TestClient`, and `request.url`, `request.client`, `request.state` and `request.app` (import your `app`, or
 use a dependency).
 

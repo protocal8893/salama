@@ -35,6 +35,7 @@ app = Salama(title="Shop")
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
 | `BackgroundTasks`, พารามิเตอร์ `response: Response`, `response.set_cookie(...)` | เหมือนเดิม |
 | `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` แบบไม่ใส่อะไร | เหมือนเดิม |
+| `fastapi.security` (OAuth2, Bearer, Basic, API key), `Security(scopes=)`, `SecurityScopes` | เหมือนเดิม import จาก `salama.security` ดู[ล็อกอิน](security.th.md) |
 | `Form()`, `File()`, `UploadFile`, form model, `await request.form()` | เหมือนเดิม ไม่ต้องใช้ `python-multipart` แต่ไฟล์ที่อัปโหลดเก็บใน RAM ไม่เกิน `max_body_bytes` (16 MB) ดู[ฟอร์ม](forms.th.md) |
 | `/files/{name:path}` และ `/items` พาไป `/items/` (หรือกลับกัน) เมื่อมีแค่อีกแบบ | เหมือนเดิม |
 | `TestClient(app)` (ต้องมี `httpx`) และ `app.dependency_overrides` | เหมือนเดิม แต่วิ่งผ่านพอร์ตจริงในเครื่อง |
@@ -167,7 +168,7 @@ async def genres():
 ## 5. ยังไม่มี
 
 HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า),
-`fastapi.security` (ให้อ่าน header ด้วย `Header()` แทน), ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url`, `request.client`, `request.state`, `request.app` (ให้ import `app` มาใช้ หรือใช้ dependency)
+ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url`, `request.client`, `request.state`, `request.app` (ให้ import `app` มาใช้ หรือใช้ dependency)
 
 ## 6. ใช้ workers หรือ threads?
 

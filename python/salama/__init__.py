@@ -63,7 +63,7 @@ __all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Trans
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
            "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
            "HTMLResponse", "SalamaError", "HTTPException", "APIRouter", "Path",
-           "Body", "Cookie", "Form", "File", "UploadFile", "FormData", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
+           "Body", "Cookie", "Form", "File", "UploadFile", "FormData", "Security", "SecurityScopes", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
 
 _REQ = "__salama_request__"  # hidden plan parameter used by middleware
 
@@ -789,8 +789,27 @@ _DOCS_HTML = """<!doctype html>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"></head>
 <body><div id="swagger-ui"></div>
 <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-<script>SwaggerUIBundle({{url: {url}, dom_id: "#swagger-ui"}});</script>
+<script>SwaggerUIBundle({{url: {url}, dom_id: "#swagger-ui", oauth2RedirectUrl: location.origin + {redirect}}});</script>
 </body></html>"""
+
+# where a login server sends the browser back to, in the window that Swagger UI opened
+_DOCS_REDIRECT_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Signing in</title></head><body><script>
+const o = window.opener && window.opener.swaggerUIRedirectOauth2;
+if (o) {
+  const q = Object.fromEntries(new URLSearchParams(location.hash.length > 1 ? location.hash.slice(1) : location.search));
+  const fail = message => o.errCb({authId: o.auth.name, source: "auth", level: "error", message});
+  if (q.state !== o.state) fail("The login server sent back another state; try again.");
+  else if (q.error) fail(q.error + (q.error_description ? ": " + q.error_description : ""));
+  else if (q.code) {
+    delete o.state;
+    o.auth.code = q.code;
+    o.callback({auth: o.auth, redirectUrl: o.redirectUrl});
+  } else if (q.access_token) o.callback({auth: o.auth, token: q, isValid: true, redirectUrl: o.redirectUrl});
+  else fail("The login server sent no code.");
+  window.close();
+}
+</script></body></html>"""
 
 
 def _bind(host: str, port: int) -> socket.socket:
@@ -965,7 +984,7 @@ class _Marker:
                  ge: float | None = None, gt: float | None = None, le: float | None = None, lt: float | None = None,
                  min_length: int | None = None, max_length: int | None = None, pattern: str | None = None,
                  multiple_of: float | None = None, examples: list | None = None, deprecated: bool | None = None,
-                 include_in_schema: bool = True):
+                 include_in_schema: bool = True, json_schema_extra: dict | None = None):
         # Query(...) / Path(...) mean "required", as in FastAPI
         self.default = inspect.Parameter.empty if default is ... else default
         self.default_factory = default_factory
@@ -974,6 +993,7 @@ class _Marker:
         self.min_length, self.max_length = min_length, max_length
         self.pattern, self.multiple_of = pattern, multiple_of
         self.examples, self.deprecated, self.include_in_schema = examples, deprecated, include_in_schema
+        self.json_schema_extra = json_schema_extra
 
 
 class Path(_Marker):
@@ -1104,6 +1124,40 @@ class Depends:
         self.use_cache = use_cache
 
 
+class Security(Depends):
+    """`Depends` that also names the OAuth2 scopes a route needs: `Security(current_user, scopes=["items"])`.
+    `current_user` gets them in a `SecurityScopes` parameter and does the check."""
+
+    def __init__(self, dependency: Callable | None = None, *, scopes: Any = None, use_cache: bool = True):
+        super().__init__(dependency, use_cache=use_cache)
+        if isinstance(scopes, str):
+            raise SalamaError(f"Security(): scopes= takes a list, got {scopes!r}; write scopes=[{scopes!r}]")
+        self.scopes = list(scopes or [])
+
+
+class SecurityScopes:
+    """A parameter of this type gets the scopes of every Security() on the way to this dependency."""
+
+    def __init__(self, scopes: list[str] | None = None):
+        self.scopes = list(scopes or [])
+        self.scope_str = " ".join(self.scopes)
+
+
+class _SecurityBase:
+    """The base of the classes in salama.security: dependencies that are shown in /docs.
+    `model`: the scheme as in OpenAPI, `scheme_name`: its name there."""
+    model: dict
+    scheme_name: str
+
+    def _check(self, salama_request_: Request) -> Any:  # a name that no handler parameter has
+        raise NotImplementedError
+
+    async def __call__(self, request: Request) -> Any:
+        """For subclasses (`await super().__call__(request)`). Salama itself calls _check, which is not
+        async, so a `def` handler stays on its thread."""
+        return self._check(request)
+
+
 # asyncio keeps only weak references to tasks: a handler waiting on something only it refers to
 # would be destroyed by the garbage collector ("Task was destroyed but it is pending!"), and
 # its client would get a 500. Every task salama starts is kept here until it is done.
@@ -1216,7 +1270,7 @@ class _Dep:
         self.use_cache = use_cache
         if not (inspect.isroutine(fn) or inspect.isclass(fn) or isinstance(fn, functools.partial)):
             fn = fn.__call__  # an object that can be called: look at its method
-        self.fn = fn
+        self.fn = self.key = fn  # key: which calls share one result in a request
         self.args = args  # names of plain (request) params it takes
         self.deps = deps  # param name -> sub-dependency
         self.is_gen = inspect.isgeneratorfunction(fn)
@@ -2263,6 +2317,7 @@ class Salama(_RouteMethods):
                 if info["checks"]:
                     handler = _wrap_input(handler, is_async, info["checks"])
                 meta["params"] = info["params"]
+                meta["security"] = info["security"]
                 return (method.upper(), path, handler, plan, is_async, fn.__name__)
 
             built = build()
@@ -2636,7 +2691,7 @@ class Salama(_RouteMethods):
 
     def _plan_route(self, path: str, fn: Callable, extra: list[Depends]) -> tuple:
         """(plan, dependencies, info) of a route; `extra`: its `dependencies=`, which run first."""
-        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "injected": {}}
+        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "injected": {}, "security": []}
         plan: list = []
         seen: set = set()
         deps: dict[str, _Dep] = {}
@@ -2661,16 +2716,26 @@ class Salama(_RouteMethods):
         info["checks"] = checks
         return plan, {**deps, **own}, info
 
-    def _dep(self, path: str, dep: Depends, tp: Any, plan: list, seen: set, info: dict) -> _Dep:
+    def _dep(self, path: str, dep: Depends, tp: Any, plan: list, seen: set, info: dict,
+             scopes: tuple[str, ...] = ()) -> _Dep:
         fn = dep.dependency
         if fn is None:  # Depends(): the parameter's type
             fn = typing.get_args(tp)[0] if typing.get_origin(tp) is typing.Annotated else tp
         fn = self.dependency_overrides.get(fn, fn)
-        _, sub = self._plan(path, fn, plan, seen, info)
+        own = getattr(dep, "scopes", ())
+        scopes = tuple(dict.fromkeys((*scopes, *own)))
+        if isinstance(fn, _SecurityBase):
+            info["security"].append((fn, scopes))
+            if type(fn).__call__ is _SecurityBase.__call__:
+                fn = fn._check
+        _, sub = self._plan(path, fn, plan, seen, info, scopes)
         args = [n for n in inspect.signature(fn).parameters if n not in sub]
-        return _Dep(fn, args, sub, dep.use_cache)
+        out = _Dep(fn, args, sub, dep.use_cache)
+        if own or any(isinstance(d.key, tuple) for d in sub.values()):  # another result for other scopes
+            out.key = (out.fn, *sorted(scopes))
+        return out
 
-    def _plan(self, path: str, fn: Callable, plan: list, seen: set, info: dict):
+    def _plan(self, path: str, fn: Callable, plan: list, seen: set, info: dict, scopes: tuple[str, ...] = ()):
         """Build the request plan: (name, source, kind, required, default, name in the request,
         embed) per parameter.
 
@@ -2691,7 +2756,11 @@ class Salama(_RouteMethods):
             meta = typing.get_args(tp)[1:] if typing.get_origin(tp) is typing.Annotated else ()
             dep = default if isinstance(default, Depends) else next((m for m in meta if isinstance(m, Depends)), None)
             if dep is not None:
-                deps[name] = self._dep(path, dep, tp, plan, seen, info)
+                deps[name] = self._dep(path, dep, tp, plan, seen, info, scopes)
+                continue
+            if _unwrap_optional(tp)[0] is SecurityScopes:
+                deps[name] = _Dep(functools.partial(SecurityScopes, scopes), [], {}, False)
+                deps[name].key = (SecurityScopes, *scopes)
                 continue
             if name in seen:
                 continue
@@ -2763,8 +2832,8 @@ class Salama(_RouteMethods):
 
         if not is_async:
             def resolve(d: _Dep, values: dict, cache: dict, cleanup: list):
-                if d.use_cache and d.fn in cache:
-                    return cache[d.fn]
+                if d.use_cache and d.key in cache:
+                    return cache[d.key]
                 kw = {n: values[n] for n in d.args}
                 for n, sub in d.deps.items():
                     kw[n] = resolve(sub, values, cache, cleanup)
@@ -2774,7 +2843,7 @@ class Salama(_RouteMethods):
                     cleanup.append(gen)
                 else:
                     result = d.fn(**kw)
-                cache[d.fn] = result
+                cache[d.key] = result
                 return result
 
             def sync_handler(**values):
@@ -2797,8 +2866,8 @@ class Salama(_RouteMethods):
             return sync_handler, False
 
         async def aresolve(d: _Dep, values: dict, cache: dict, cleanup: list):
-            if d.use_cache and d.fn in cache:
-                return cache[d.fn]
+            if d.use_cache and d.key in cache:
+                return cache[d.key]
             kw = {n: values[n] for n in d.args}
             for n, sub in d.deps.items():
                 kw[n] = await aresolve(sub, values, cache, cleanup)
@@ -2814,7 +2883,7 @@ class Salama(_RouteMethods):
                 result = await d.fn(**kw)
             else:
                 result = d.fn(**kw)
-            cache[d.fn] = result
+            cache[d.key] = result
             return result
 
         async def async_handler(**values):
@@ -2841,6 +2910,7 @@ class Salama(_RouteMethods):
     def openapi(self) -> dict:
         paths: dict[str, dict] = {}
         components: dict[str, dict] = {}
+        schemes: dict[str, dict] = {}
 
         def schema_of(name: str, kind: Any, params: dict) -> dict:
             tp, marker = params.get(name, (None, None))
@@ -2854,7 +2924,8 @@ class Salama(_RouteMethods):
             else:
                 out = _openapi_schema(kind)
             if marker is not None:
-                out = {**out, **{k: v for k in ("title", "description", "examples") if (v := getattr(marker, k))}}
+                out = {**out, **{k: v for k in ("title", "description", "examples") if (v := getattr(marker, k))},
+                       **(marker.json_schema_extra or {})}
             return out
 
         for method, path, _, plan, _, name in self._routes:
@@ -2925,6 +2996,12 @@ class Salama(_RouteMethods):
                 ctype = "multipart/form-data" if files else "application/x-www-form-urlencoded"
                 op["requestBody"] = {"required": any(p[3] for p in form),
                                      "content": {ctype: {"schema": parts[0] if len(parts) == 1 else {"allOf": parts}}}}
+            needs: dict[str, list] = {}
+            for scheme, scopes in meta.get("security", ()):
+                schemes[scheme.scheme_name] = scheme.model
+                needs[scheme.scheme_name] = list(dict.fromkeys((*needs.get(scheme.scheme_name, ()), *scopes)))
+            if needs:
+                op["security"] = [{name: scopes} for name, scopes in needs.items()]
             paths.setdefault(_REST_PARAM.sub(r"{\1}", path), {})[method.lower()] = op
         info = {"title": self.title, "version": self.version}
         if self.summary:
@@ -2932,8 +3009,9 @@ class Salama(_RouteMethods):
         if self.description:
             info["description"] = self.description
         out = {"openapi": "3.1.0", "info": info, "paths": paths}
-        if components:
-            out["components"] = {"schemas": components}
+        if components or schemes:
+            out["components"] = {**({"schemas": components} if components else {}),
+                                 **({"securitySchemes": schemes} if schemes else {})}
         if self.openapi_tags:
             out["tags"] = self.openapi_tags
         return out
@@ -3056,8 +3134,14 @@ class Salama(_RouteMethods):
         if self.openapi_url and ("GET", self.openapi_url) not in taken:
             routes.append(("GET", self.openapi_url, lambda: spec, [], False))
         if self.openapi_url and self.docs_url and ("GET", self.docs_url) not in taken:
-            docs = HTMLResponse(_DOCS_HTML.format(title=html.escape(self.title), url=_json.dumps(self.openapi_url)))
+            docs = HTMLResponse(_DOCS_HTML.format(title=html.escape(self.title), url=_json.dumps(self.openapi_url),
+                                                  redirect=_json.dumps(self.docs_url.rstrip("/") + "/oauth2-redirect")))
             routes.append(("GET", self.docs_url, lambda: docs, [], False))
+            flows = [f for m in self._meta.values() for s, _ in m.get("security", ()) for f in s.model.get("flows", ())]
+            back = self.docs_url.rstrip("/") + "/oauth2-redirect"
+            if {"authorizationCode", "implicit"} & set(flows) and ("GET", back) not in taken:
+                redirect = HTMLResponse(_DOCS_REDIRECT_HTML)
+                routes.append(("GET", back, lambda: redirect, [], False))
         needs_loops = any(r[4] for r in routes) or bool(self._loop_startup or self._loop_shutdown or self._lifespan)
         gil = getattr(sys, "_is_gil_enabled", lambda: True)()
         # With the GIL, extra loop threads only fight over it (measured: 2 loops were
@@ -3166,15 +3250,7 @@ class Salama(_RouteMethods):
         return loop
 
 
-_NOT_YET = {
-    "Security": "OAuth2 scopes",
-}
-
-
 def __getattr__(name: str):
     if name == "FastAPI":
         raise ImportError("salama has no FastAPI class: use `from salama import Salama` and `app = Salama()`")
-    if name in _NOT_YET:
-        raise ImportError(f"salama does not support {_NOT_YET[name]} yet ({name}); see 'Not available yet' in "
-                          f"docs/migrate-from-fastapi.md")
     raise AttributeError(f"module 'salama' has no attribute {name!r}")
