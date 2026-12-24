@@ -17,9 +17,6 @@ python -m venv .venv
 pip install salama pydantic
 ```
 
-> salama is not on PyPI yet, so `pip install salama` finds nothing. Until then install the wheel file:
-> `pip install pydantic salama-0.0.1-cp314-cp314-win_amd64.whl` (how to build it: end of the [README](../README.md)).
-
 > With [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install salama pydantic`
 
 ## 2. Create an app

@@ -4,7 +4,7 @@ Write your API the FastAPI way (decorators, type hints, Pydantic models); HTTP, 
 and JSON run in Rust. / เขียน API แบบ FastAPI ได้เหมือนเดิม ส่วน HTTP, routing, การตรวจข้อมูล และ JSON ทำใน Rust
 
 ```bash
-pip install salama pydantic        # Python 3.14 or 3.14t, no Rust needed (not on PyPI yet: see the quickstart)
+pip install salama pydantic        # Python 3.14 or 3.14t, no Rust needed
 salama new myapi && cd myapi
 salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 ```
@@ -20,7 +20,7 @@ salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 
 ## ต้นแบบ (spike) framework แบบ FastAPI ที่มีแกนเป็น Rust
 
-ต้นแบบนี้ทดสอบแนวทางจาก [รายงานวิจัย](../research-report.md): ผู้ใช้เขียน Python แบบ FastAPI ทุกอย่าง
+ต้นแบบนี้ทดสอบแนวทางจาก รายงานวิจัยก่อนเริ่มโปรเจกต์: ผู้ใช้เขียน Python แบบ FastAPI ทุกอย่าง
 (decorator + type hints + Pydantic model เดิม) แต่ส่วนที่ไม่ใช่ตัว handler ทำใน Rust ทั้งหมด
 
 > ชื่อแพ็กเกจบน PyPI คือ `salama` (import ด้วย `from salama import Salama`, คำสั่ง `salama`)
