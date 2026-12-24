@@ -89,6 +89,7 @@ jobs:
         run: |
           set -e
           failed=""
+          uv python install 3.14 3.14t  # "3.14+gil" below finds an installed Python but cannot download one
           for py in 3.14+gil 3.14+freethreaded; do
             echo "::group::tests on Python $py"
             rm -rf .venv-test
