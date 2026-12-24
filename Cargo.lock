@@ -1475,6 +1475,7 @@ dependencies = [
  "hyper-util",
  "image",
  "matchit",
+ "memchr",
  "percent-encoding",
  "pyo3",
  "ravif",

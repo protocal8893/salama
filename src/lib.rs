@@ -5,6 +5,7 @@
 //! happens here, in Rust: HTTP, routing, query/body parsing, validation (with a
 //! FastAPI-style 422 before Python is touched) and JSON encoding of the result.
 
+mod form;
 mod images;
 mod pg;
 mod stream;
@@ -47,6 +48,8 @@ enum Source {
     Header,
     Cookie,
     Body,
+    /// a field or file of a form body
+    Form,
     /// the whole request as a `salama.Request` object (slow path, used by middleware too)
     Request,
 }
@@ -68,6 +71,13 @@ enum Kind {
     Iso(Arc<IsoKind>),
     /// Enum or Literal: the allowed JSON values; `factory` (the Enum class) or None for Literal
     Choice(Arc<ChoiceKind>),
+    /// an uploaded file as `UploadFile` (the class) / as bytes
+    Upload(Arc<Py<PyAny>>),
+    Bytes,
+    /// a form field as it was sent, str or UploadFile: pydantic checks it
+    FormAny(Arc<Py<PyAny>>),
+    /// all form fields as [(name, str or UploadFile)]: a form model
+    FormAll(Arc<Py<PyAny>>),
     /// ge/gt/le/lt and min/max length on top of another kind
     Constrained(Box<Kind>, Arc<Constraints>),
 }
@@ -127,6 +137,7 @@ struct Route {
     /// some query param is a list (`?tag=a&tag=b`): collect every value, not just the first
     needs_query_multi: bool,
     needs_body: bool,
+    needs_form: bool,
     needs_headers: bool,
     needs_request: bool,
     /// `cache=` seconds: GET responses kept in memory and served without Python
@@ -684,6 +695,7 @@ fn parse_kind(spec: &Bound<'_, PyAny>) -> PyResult<Kind> {
             "bool" => Kind::Bool,
             "any" => Kind::Any,
             "dict" => Kind::Dict,
+            "bytes" => Kind::Bytes,
             other => return Err(PyValueError::new_err(format!("unknown kind {other}"))),
         });
     }
@@ -692,6 +704,9 @@ fn parse_kind(spec: &Bound<'_, PyAny>) -> PyResult<Kind> {
     match tag.as_str() {
         "optional" => Ok(Kind::Optional(Box::new(parse_kind(&t.get_item(1)?)?))),
         "list" => Ok(Kind::List(Box::new(parse_kind(&t.get_item(1)?)?))),
+        "upload" => Ok(Kind::Upload(Arc::new(t.get_item(1)?.unbind()))),
+        "form_any" => Ok(Kind::FormAny(Arc::new(t.get_item(1)?.unbind()))),
+        "form_all" => Ok(Kind::FormAll(Arc::new(t.get_item(1)?.unbind()))),
         "model" => {
             let mut fields = Vec::new();
             for f in t.get_item(1)?.cast::<PyList>()?.iter() {
@@ -853,6 +868,7 @@ fn build_app(
                 "header" => Source::Header,
                 "cookie" => Source::Cookie,
                 "body" => Source::Body,
+                "form" => Source::Form,
                 "request" => Source::Request,
                 other => return Err(PyValueError::new_err(format!("unknown source {other}"))),
             };
@@ -895,6 +911,7 @@ fn build_app(
             needs_query: has(Source::Query),
             needs_query_multi: params.iter().any(|p| p.source == Source::Query && is_list(&p.kind)),
             needs_body: has(Source::Body),
+            needs_form: has(Source::Form),
             needs_headers: has(Source::Header) || has(Source::Cookie),
             needs_request: has(Source::Request),
             cache_ttl,
@@ -920,6 +937,10 @@ fn build_app(
 /// A param value after validation, still in Rust.
 enum Val {
     Json(Value),
+    /// form fields that are files (or go to pydantic as they are)
+    Part(form::Part),
+    Parts(Vec<form::Part>),
+    Form(Arc<form::Form>),
     Request,
     Missing,
 }
@@ -1005,6 +1026,15 @@ impl PyRequest {
     fn json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let v: Value = serde_json::from_slice(&self.d.body).map_err(to_pyerr)?;
         json_to_py(py, &v)
+    }
+    /// The fields of a form body (empty for any other content type), as `salama.FormData`.
+    fn form<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let ctype = self.d.headers.iter().find(|(k, _)| k == "content-type").map_or("", |(_, v)| v.as_str());
+        let salama = py.import("salama")?;
+        match form::parse(ctype, &self.d.body) {
+            Ok(f) => salama.getattr("FormData")?.call1((form::all_to_py(py, &salama.getattr("UploadFile")?.getattr("_part")?, &f)?,)),
+            Err(msg) => Err(PyErr::from_value(salama.getattr("HTTPException")?.call1((400, msg))?)),
+        }
     }
     fn __repr__(&self) -> String {
         format!("<Request {} {}>", self.d.method, self.d.path)
@@ -1290,7 +1320,8 @@ fn validate_json(kind: &Kind, v: &Value, loc: &mut Vec<Loc>, errs: &mut Vec<Vali
         }
     };
     match kind {
-        Kind::Any => {}
+        // the last four are only used for forms, see form::value
+        Kind::Any | Kind::Upload(_) | Kind::Bytes | Kind::FormAny(_) | Kind::FormAll(_) => {}
         Kind::Dict => {
             if !v.is_object() {
                 err(loc, verr("dict_type", "Input should be a valid dictionary"), errs)
@@ -1717,6 +1748,21 @@ async fn handle_with_cors(app: Arc<App>, req: Request<Incoming>) -> Result<Resp,
     Ok(resp)
 }
 
+/// Read the rest of a refused upload and throw it away while the 413 is on its way. Closing the
+/// connection with unread input resets it, and the client would see that instead of the answer.
+fn discard(mut body: Incoming) {
+    const MOST: usize = 1 << 30;
+    tokio::spawn(tokio::time::timeout(Duration::from_secs(20), async move {
+        let mut seen = 0;
+        while let Some(Ok(frame)) = body.frame().await {
+            seen += frame.data_ref().map_or(0, |d| d.len());
+            if seen > MOST {
+                break;
+            }
+        }
+    }));
+}
+
 async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
     let path = req.uri().path().to_owned();
     // a WebSocket upgrade goes to the @app.websocket route of the path, if there is one
@@ -1781,16 +1827,28 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         (String::new(), String::new())
     };
-    let bytes = if (route.needs_body || route.needs_request) && route.ws.is_none() {
+    let form_type = if route.needs_form {
+        req.headers().get(CONTENT_TYPE).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let bytes = if (route.needs_body || route.needs_form || route.needs_request) && route.ws.is_none() {
         let lim = app.limits;
         let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        let expects = req.headers().contains_key(hyper::header::EXPECT); // it sends the body only when asked to
+        let mut incoming = req.into_body();
         if declared.is_some_and(|n| n > lim.max_body as u64) {
+            if !expects {
+                discard(incoming);
+            }
             return Ok(json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"));
         }
-        let body = http_body_util::Limited::new(req.into_body(), lim.max_body);
-        match tokio::time::timeout(lim.body_timeout, body.collect()).await {
+        let body = http_body_util::Limited::new(&mut incoming, lim.max_body);
+        let read = tokio::time::timeout(lim.body_timeout, body.collect()).await;
+        match read {
             Ok(Ok(b)) => b.to_bytes(),
             Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+                discard(incoming);
                 return Ok(json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"))
             }
             Ok(Err(_)) => return Ok(json_error(StatusCode::BAD_REQUEST, "Could not read body")),
@@ -1817,6 +1875,15 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
         None
     };
 
+    let form = if route.needs_form {
+        match form::parse(&form_type, &bytes) {
+            Ok(f) => Arc::new(f),
+            Err(msg) => return Ok(json_error(StatusCode::BAD_REQUEST, &msg)),
+        }
+    } else {
+        Arc::new(form::Form::new())
+    };
+
     // Validate everything before touching Python.
     let mut errs = Vec::new();
     let mut values = Vec::with_capacity(route.params.len());
@@ -1839,6 +1906,25 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             Source::Request => {
                 values.push(Val::Request);
                 continue;
+            }
+            Source::Form => {
+                if matches!(p.kind, Kind::FormAll(_)) {
+                    values.push(Val::Form(form.clone()));
+                    continue;
+                }
+                match form::value(&p.kind, &p.wire, &form, &mut errs) {
+                    Some(Ok(form::FormVal::One(part))) => {
+                        values.push(Val::Part(part));
+                        continue;
+                    }
+                    Some(Ok(form::FormVal::Many(parts))) => {
+                        values.push(Val::Parts(parts));
+                        continue;
+                    }
+                    Some(Ok(form::FormVal::Json(v))) => Some(Ok(v)),
+                    Some(Err(e)) => Some(Err(e)),
+                    None => None,
+                }
             }
             Source::Body => {
                 // single body param = whole body (FastAPI default); several = embedded by name
@@ -1864,7 +1950,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             Source::Query => "query",
             Source::Header => "header",
             Source::Cookie => "cookie",
-            Source::Body => "body",
+            Source::Body | Source::Form => "body",
             Source::Request => "request",
         };
         match raw {
@@ -2257,6 +2343,19 @@ fn build_kwargs<'py>(
     for (p, v) in route.params.iter().zip(values) {
         match v {
             Val::Request => kwargs.set_item(&p.name, Py::new(py, PyRequest { d: req.unwrap().clone() })?)?,
+            Val::Part(part) => kwargs.set_item(&p.name, form::to_py(py, &p.kind, part)?)?,
+            Val::Parts(parts) => {
+                let l = PyList::empty(py);
+                for part in parts {
+                    l.append(form::to_py(py, &p.kind, part)?)?;
+                }
+                kwargs.set_item(&p.name, l)?;
+            }
+            Val::Form(f) => {
+                if let Kind::FormAll(class) = &p.kind {
+                    kwargs.set_item(&p.name, form::all_to_py(py, class.bind(py), f)?)?;
+                }
+            }
             Val::Json(j) => kwargs.set_item(&p.name, typed_to_py(py, &p.kind, j)?)?,
             Val::Missing => match &p.default {
                 Some(d) => kwargs.set_item(&p.name, d.bind(py))?,

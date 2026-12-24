@@ -12,6 +12,7 @@ salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 - Quickstart: [English](https://github.com/protocal8893/salama/blob/main/docs/quickstart.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/quickstart.th.md)
 - Moving from FastAPI: [English](https://github.com/protocal8893/salama/blob/main/docs/migrate-from-fastapi.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/migrate-from-fastapi.th.md)
 - Postgres: [English](https://github.com/protocal8893/salama/blob/main/docs/database.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/database.th.md)
+- Forms and file uploads: [English](https://github.com/protocal8893/salama/blob/main/docs/forms.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/forms.th.md)
 - WebSockets: [English](https://github.com/protocal8893/salama/blob/main/docs/websocket.md) · [ภาษาไทย](https://github.com/protocal8893/salama/blob/main/docs/websocket.th.md)
 
 > Status: alpha prototype. The rest of this page (in Thai) covers the design and benchmarks.

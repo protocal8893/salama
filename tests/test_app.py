@@ -1029,6 +1029,66 @@ def port_tests(check) -> None:
     check("port: on_event; shutdown waits for background tasks", ran, ["up", "work", "down"])
 
 
+def form_tests(check) -> None:
+    """Form(), File(), UploadFile, form models and request.form()."""
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP forms (needs httpx)")
+        return
+    sys.path.insert(0, str(ROOT / "tests"))
+    import app_form
+    from form_cases import CASES, answer
+
+    with TestClient(app_form.app) as c:
+        for name, path, kw, status, expected in CASES:
+            r = c.post(path, **kw)
+            check(f"form: {name}", (r.status_code, answer(r)), (status, expected))
+        paths = c.get("/openapi.json").json()["paths"]
+        body = lambda p: paths[p]["post"]["requestBody"]  # noqa: E731
+        check("form: openapi of fields", (list(body("/login")["content"]), body("/login")["content"]
+              ["application/x-www-form-urlencoded"]["schema"]["required"]), (["application/x-www-form-urlencoded"], ["username", "password"]))
+        file = {"type": "string", "format": "binary"}
+        check("form: openapi of files", [body(p)["content"]["multipart/form-data"]["schema"]["properties"][n] for p, n in
+              (("/upload", "file"), ("/upload/many", "files"), ("/upload/optional", "file"))], [file, {"type": "array", "items": file}, file])
+
+    from pydantic import BaseModel
+
+    from salama import Form, RequestValidationError, Salama, SalamaError, UploadFile
+
+    class Item(BaseModel):
+        a: int
+
+    app = Salama(max_body_bytes=1000)
+
+    @app.post("/size")
+    def size(file: UploadFile):
+        return file.size
+
+    @app.exception_handler(RequestValidationError)
+    def invalid(request, exc):
+        from salama import JSONResponse
+        return JSONResponse({"body": dict(exc.body)}, status_code=400)
+
+    with TestClient(app) as c:
+        check("form: up to max_body_bytes", c.post("/size", files={"file": b"x" * 500}).json(), 500)
+        # the client must get the 413, not a connection reset, however much it is still sending
+        for n in (2000, 5_000_000):
+            chunks = lambda: (b"x" * 65536 for _ in range(n // 65536 + 1))  # noqa: B023, E731
+            check(f"form: {n} bytes, over max_body_bytes", {c.post("/size", files={"file": b"x" * n}).status_code for _ in range(10)}
+                  | {c.post("/size", content=chunks()).status_code for _ in range(10)}, {413})
+        r = c.post("/size", data={"other": "1"})
+        check("form: exc.body in a validation handler", (r.status_code, r.json()), (400, {"body": {"other": "1"}}))
+    try:
+        @Salama().post("/both")
+        def both(item: Item, name: str = Form()):
+            return 1
+        got = "no error"
+    except SalamaError as e:
+        got = "one body" in str(e) and "add Form() to 'item'" in str(e)
+    check("form: JSON body and form together is an error at startup", got, True)
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -1549,7 +1609,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

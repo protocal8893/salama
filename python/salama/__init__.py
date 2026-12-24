@@ -30,6 +30,7 @@ import functools
 import html
 import http
 import inspect
+import io
 import mimetypes
 import multiprocessing
 import os
@@ -62,7 +63,7 @@ __all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Trans
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
            "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
            "HTMLResponse", "SalamaError", "HTTPException", "APIRouter", "Path",
-           "Body", "Cookie", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
+           "Body", "Cookie", "Form", "File", "UploadFile", "FormData", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
 
 _REQ = "__salama_request__"  # hidden plan parameter used by middleware
 
@@ -1000,6 +1001,101 @@ class Body(_Marker):
         self.embed = embed
 
 
+class Form(_Marker):
+    """A field of an HTML form (urlencoded or multipart). On a model: its fields are the form's."""
+    source = "form"
+
+    def __init__(self, default: Any = inspect.Parameter.empty, *, media_type: str | None = None, **kw: Any):
+        super().__init__(default, **kw)
+        self.media_type = media_type
+
+
+class File(Form):
+    """An uploaded file, for a parameter of type `bytes` or `UploadFile`."""
+
+
+class UploadFile:
+    """An uploaded file: `filename`, `content_type`, `size`, `headers`, and its content through
+    `await file.read()` or, in a `def` handler, `file.file` (an ordinary binary file object).
+
+    The content is in memory (request bodies are limited by `Salama(max_body_bytes=...)`).
+    `filename` is what the client sent: do not use it as a path as it is."""
+
+    def __init__(self, file: Any, *, size: int | None = None, filename: str | None = None, headers: Any = None):
+        self.file = file
+        self.size = size
+        self.filename = filename
+        self.headers = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+
+    @classmethod
+    def _part(cls, filename: str, content_type: str | None, headers: dict, data: bytes) -> "UploadFile":
+        """Called from Rust."""
+        self = cls.__new__(cls)
+        self.file, self.size, self.filename, self.headers = io.BytesIO(data), len(data), filename, headers
+        return self
+
+    @property
+    def content_type(self) -> str | None:
+        return self.headers.get("content-type")
+
+    async def read(self, size: int = -1) -> bytes:
+        return self.file.read(size)
+
+    async def write(self, data: bytes) -> None:
+        if self.size is not None:
+            self.size += len(data)
+        self.file.write(data)
+
+    async def seek(self, offset: int) -> None:
+        self.file.seek(offset)
+
+    async def close(self) -> None:
+        self.file.close()
+
+    def __repr__(self) -> str:
+        return f"UploadFile(filename={self.filename!r}, size={self.size}, content_type={self.content_type!r})"
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:  # as a field of a form model
+        from pydantic_core import core_schema
+        return core_schema.is_instance_schema(cls)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> dict:
+        return dict(_BINARY)
+
+
+_BINARY = {"type": "string", "format": "binary"}  # Swagger UI shows a file picker
+
+
+class FormData(dict):
+    """`request.form()`: {name: str or UploadFile}, the last value of each name; `getlist(name)` has
+    them all and `multi_items()` every pair. (`await request.form()`, as in FastAPI, works too.)"""
+
+    def __init__(self, items: list):
+        super().__init__(items)
+        self._items = [tuple(i) for i in items]
+
+    def getlist(self, name: str) -> list:
+        return [v for k, v in self._items if k == name]
+
+    def multi_items(self) -> list:
+        return list(self._items)
+
+    async def close(self) -> None:
+        pass
+
+    def __await__(self):
+        return self
+        yield  # makes this a generator that ends at once
+
+    async def __aenter__(self) -> "FormData":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        pass
+
+
 class Depends:
     """`Depends(fn)`; `Depends()` uses the parameter's type, e.g. `page: Page = Depends()`."""
 
@@ -1296,8 +1392,69 @@ def _pydantic_kind(tp: Any, marker: "_Marker | None", source: str) -> Any:
         adapter = pydantic.TypeAdapter(tp)
     except pydantic.errors.PydanticUserError as e:
         raise TypeError(str(e).splitlines()[0]) from None
-    raw = ("list", "any") if source == "query" and _is_sequence(tp) else "any"
+    raw: Any = ("form_any", UploadFile._part) if source == "form" else "any"
+    if source in ("query", "form") and _is_sequence(tp):
+        raw = ("list", raw)
     return ("pydantic", adapter, raw)
+
+
+def _file_type(tp: Any) -> Any:
+    """UploadFile or bytes when `tp` is that, or a list of it, or either `| None`; else None."""
+    tp = _unwrap_optional(tp)[0]
+    if typing.get_origin(tp) is list:
+        tp = typing.get_args(tp)[0]
+    return tp if tp in (UploadFile, bytes) else None
+
+
+def _form_kind(tp: Any, marker: "_Marker | None") -> Any:
+    """The kind of a Form() / File() parameter. Raises _NeedsPydantic like _kind."""
+    inner, optional = _unwrap_optional(tp)
+    if _is_model(inner):
+        _, adapter, _ = _pydantic_kind(tp, None, "form")
+        return ("pydantic", _FormModel(adapter, inner, optional), ("form_all", UploadFile._part))
+    file = _file_type(tp)
+    if file is None:
+        return _kind(tp)
+    kind: Any = ("upload", UploadFile._part) if file is UploadFile else "bytes"
+    if inner is not file:
+        kind = ("list", kind)
+    if optional:
+        kind = ("optional", kind)
+    if marker is not None and _constraints([marker]):
+        return (*_pydantic_kind(tp, marker, "form")[:2], kind)
+    return kind
+
+
+class _FormModel:
+    """Validates the fields of a form as one model (`data: Annotated[Login, Form()]`)."""
+
+    def __init__(self, adapter: Any, model: Any, optional: bool):
+        self.adapter, self.optional = adapter, optional
+        fields = getattr(model, "model_fields", None)
+        if fields is not None:
+            self.hints = {(f.validation_alias if isinstance(f.validation_alias, str) else f.alias) or n: f.annotation
+                          for n, f in fields.items()}
+        else:
+            self.hints = typing.get_type_hints(model)
+        self.has_files = any(_file_type(t) is UploadFile for t in self.hints.values())
+
+    def validate_python(self, items: list) -> Any:
+        if self.optional and not items:
+            return None
+        data: dict = {}
+        for name, value in items:
+            if isinstance(value, UploadFile) and not value.filename and not value.size and name in self.hints:
+                continue  # a file input where nothing was chosen
+            if _is_sequence(self.hints.get(name)):
+                data.setdefault(name, []).append(value)
+            elif value == "" and name in self.hints:  # an empty input counts as not filled in
+                data.pop(name, None)
+            else:
+                data[name] = value
+        return self.adapter.validate_python(data)
+
+    def json_schema(self, **kw: Any) -> dict:
+        return self.adapter.json_schema(**kw)
 
 
 def _rust_kind(kind: Any) -> Any:
@@ -1409,6 +1566,10 @@ def _adapter_schema(adapter: Any, components: dict, mode: str = "validation") ->
 
 
 def _openapi_schema(kind: Any) -> dict:
+    if kind == "bytes" or kind[0] == "upload":
+        return dict(_BINARY)
+    if kind[0] == "optional" and (kind[1] == "bytes" or kind[1][0] == "upload"):
+        return dict(_BINARY)  # with "or null" Swagger UI shows no file picker; it is just not required
     if isinstance(kind, str):
         return {"int": {"type": "integer"}, "float": {"type": "number"}, "str": {"type": "string"},
                 "bool": {"type": "boolean"}, "any": {}, "dict": {"type": "object"}}[kind]
@@ -2302,7 +2463,8 @@ class Salama(_RouteMethods):
                 try:
                     body = request.json()
                 except ValueError:
-                    body = request.body
+                    ctype = request.headers.get("content-type", "").lower()
+                    body = request.form() if "form" in ctype else request.body
             return _drive(fn(request, RequestValidationError(errors, body)))
 
         return on_invalid
@@ -2484,10 +2646,17 @@ class Salama(_RouteMethods):
             deps[f"__dep{i}"] = self._dep(path, d, None, plan, seen, info)
         _, own = self._plan(path, fn, plan, seen, info)
         bodies = [p for p in plan if p[1] == "body"]
+        forms = [p for p in plan if p[1] == "form"]
+        if bodies and forms:
+            raise SalamaError(f"{fn.__name__}(): '{bodies[0][0]}' comes from a JSON body and '{forms[0][0]}' from a "
+                              f"form, but a request has only one body; add Form() to '{bodies[0][0]}' too")
         embedded = len(bodies) > 1 or any(p[6] for p in bodies)
         checks = []
         for name, src, adapter, wire, default, factory in info["checks"]:
-            loc = (src, wire) if src != "body" or embedded else ("body",)
+            if src == "form":
+                loc = ("body",) if isinstance(adapter, _FormModel) else ("body", wire)
+            else:
+                loc = (src, wire) if src != "body" or embedded else ("body",)
             checks.append((name, adapter, loc, default, factory))
         info["checks"] = checks
         return plan, {**deps, **own}, info
@@ -2548,6 +2717,8 @@ class Salama(_RouteMethods):
             if source is None:
                 if name in path_names:
                     source = "path"
+                elif _file_type(tp) is UploadFile:
+                    source = "form"
                 elif _is_model(inner) or _is_sequence(inner) or (typing.get_origin(inner) or inner) is dict:
                     source = "body"
                 else:
@@ -2560,7 +2731,12 @@ class Salama(_RouteMethods):
             wire = (marker.alias if marker is not None else None) or (name.replace("_", "-") if source == "header" else name)
             try:
                 try:
-                    kind = _constrain(_kind(tp), _constraints(extra))
+                    if source == "form":
+                        kind = _form_kind(tp, marker)
+                        if kind[0] != "pydantic" and _file_type(tp) is None:
+                            kind = _constrain(kind, _constraints(extra))
+                    else:
+                        kind = _constrain(_kind(tp), _constraints(extra))
                 except _NeedsPydantic:
                     kind = _pydantic_kind(tp, marker, source)
             except TypeError as e:
@@ -2719,7 +2895,7 @@ class Salama(_RouteMethods):
             params = []
             for n, s, k, req, _d, *rest in plan:
                 marker = known.get(n, (None, None))[1]
-                if s in ("body", "request") or n.startswith("__") or (marker is not None and not marker.include_in_schema):
+                if s in ("body", "form", "request") or n.startswith("__") or (marker is not None and not marker.include_in_schema):
                     continue
                 param = {"name": rest[0] if rest else n, "in": s, "required": req or s == "path", "schema": schema_of(n, k, known)}
                 if marker is not None and marker.description:
@@ -2737,6 +2913,18 @@ class Salama(_RouteMethods):
                 else:
                     schema = schema_of(body[0][0], body[0][2], known)
                 op["requestBody"] = {"required": any(p[3] for p in body), "content": {"application/json": {"schema": schema}}}
+            form = [p for p in plan if p[1] == "form"]
+            if form:
+                models = [p for p in form if isinstance(p[2][1], _FormModel)]
+                fields = [p for p in form if p not in models]
+                parts = [schema_of(p[0], p[2], known) for p in models]
+                if fields:
+                    parts.append({"type": "object", "properties": {p[5]: schema_of(p[0], p[2], known) for p in fields},
+                                  "required": [p[5] for p in fields if p[3]]})
+                files = any(p[2][1].has_files for p in models) or any(_file_type(known[p[0]][0]) for p in fields)
+                ctype = "multipart/form-data" if files else "application/x-www-form-urlencoded"
+                op["requestBody"] = {"required": any(p[3] for p in form),
+                                     "content": {ctype: {"schema": parts[0] if len(parts) == 1 else {"allOf": parts}}}}
             paths.setdefault(_REST_PARAM.sub(r"{\1}", path), {})[method.lower()] = op
         info = {"title": self.title, "version": self.version}
         if self.summary:
@@ -2979,7 +3167,7 @@ class Salama(_RouteMethods):
 
 
 _NOT_YET = {
-    "Form": "form fields", "File": "file uploads", "UploadFile": "file uploads", "Security": "OAuth2 scopes",
+    "Security": "OAuth2 scopes",
 }
 
 
