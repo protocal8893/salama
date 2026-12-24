@@ -17,6 +17,9 @@ python -m venv .venv
 pip install salama pydantic
 ```
 
+> salama ยังไม่ขึ้น PyPI คำสั่ง `pip install salama` จึงยังหาไม่เจอ ระหว่างนี้ให้ติดตั้งจากไฟล์ wheel:
+> `pip install pydantic salama-0.0.1-cp314-cp314-win_amd64.whl` (วิธี build อยู่ท้าย [README](../README.md))
+
 > ถ้าใช้ [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install salama pydantic`
 
 ## 2. สร้างแอป
@@ -96,7 +99,24 @@ salama เลือกจำนวน `--workers` ให้เอง และ�
 | 3.14 (มี GIL) | 1 process ต่อ 1 CPU | GIL ทำให้แต่ละ process รัน Python ได้ทีละเธรด |
 | 3.14t (ไม่มี GIL) | 1 process หลายเธรด | เธรดรัน Python พร้อมกันได้ และใช้หน่วยความจำน้อยกว่า |
 
-ตั้ง `--workers N` และ `--threads N` เองได้ถ้าต้องการ
+ตั้ง `--workers N` และ `--threads N` เองได้ถ้าต้องการ ถ้ามีหลาย process แต่ละตัวมีหน่วยความจำของตัวเอง
+list หรือ dict ในโค้ดจะไม่ได้ใช้ร่วมกัน ให้เก็บข้อมูลในฐานข้อมูล (หรือใช้ `--workers 1`)
+
+## 7. เขียนเทสต์
+
+`pip install httpx pytest` แล้วบันทึกไฟล์นี้เป็น `test_main.py` ข้าง `main.py` และรัน `python -m pytest`:
+
+```python
+from salama.testclient import TestClient
+
+from main import app
+
+client = TestClient(app)
+
+
+def test_item():
+    assert client.get("/items/5").json() == {"id": 5, "verbose": False}
+```
 
 ## เมื่อมีอะไรผิด
 

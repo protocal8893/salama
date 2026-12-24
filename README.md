@@ -4,7 +4,7 @@ Write your API the FastAPI way (decorators, type hints, Pydantic models); HTTP, 
 and JSON run in Rust. / เขียน API แบบ FastAPI ได้เหมือนเดิม ส่วน HTTP, routing, การตรวจข้อมูล และ JSON ทำใน Rust
 
 ```bash
-pip install salama pydantic        # Python 3.14 or 3.14t, no Rust needed
+pip install salama pydantic        # Python 3.14 or 3.14t, no Rust needed (not on PyPI yet: see the quickstart)
 salama new myapi && cd myapi
 salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 ```
@@ -51,7 +51,9 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 | `bench/run_bench.py` | สคริปต์ benchmark ด้วย `oha` |
 | `bench/setup_db.sql` | สร้างฐานข้อมูล Postgres สำหรับการทดสอบแบบมี DB |
 | `bench/results-*.json` | ผลการวัดดิบ |
-| `tests/test_app.py`, `tests/app_deps.py`, `tests/app_features.py` | ทดสอบแบบ end-to-end 19 ข้อ (Depends, yield, async, 422, DB, Request, Response, CORS, middleware, หลาย process) |
+| `tests/test_app.py` | ทดสอบแบบ end-to-end ทั้งหมด (เลือกเฉพาะบางส่วนได้) |
+| `tests/app_port.py` | แอป FastAPI ธรรมดาที่เปลี่ยนแค่ import ใช้ตรวจว่าย้ายมาแล้วได้คำตอบเหมือน FastAPI |
+| `python/salama/testclient.py` | `TestClient` สำหรับเขียนเทสต์ของแอป |
 
 ### ฟีเจอร์ที่มีแล้ว
 - `def` handler: รันบนเธรดของ Rust โดยตรง
@@ -190,9 +192,10 @@ maturin build --release             # สร้างไฟล์ wheel ใน t
 รันชุดทดสอบ (ข้อ DB จะถูกข้ามถ้าไม่มี Postgres ที่ 127.0.0.1:5432)
 
 ```powershell
-uv pip install asyncpg
+uv pip install asyncpg httpx
 psql -U postgres -f bench\setup_db.sql      # สร้างฐานข้อมูล bench ครั้งเดียว
-python tests\test_app.py
+python tests\test_app.py             # ทั้งหมด
+python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port cli
 ```
 
 รัน benchmark (ต้องติดตั้ง `oha` ก่อน: `winget install hatoo.oha` หรือ `cargo install oha`)
@@ -207,11 +210,11 @@ python bench\run_bench.py --python .venv\Scripts\python.exe --cores 2 --duration
 
 ## ข้อจำกัดของต้นแบบ
 - HTTP/1.1 + WebSocket เท่านั้น ไม่มี TLS / HTTP/2
-- ยังไม่มี cookies, form, file upload, GZip, static files
+- ยังไม่มี form, file upload, `fastapi.security`
 - `Request.body` อ่านเป็นก้อนเดียว (ยังไม่ stream)
 - โหมดหลาย process ใช้ socket เดียวกัน บน Linux การกระจายงานไปแต่ละ process อาจไม่เท่ากันเมื่อโหลดต่ำ
 - ตัวห่อ `Depends` ยังเป็น closure ทั่วไป ยังไม่ได้ generate โค้ดเฉพาะ route แบบ Elysia
-- ตรวจ type ได้แค่ `int`, `float`, `str`, `bool`, `list[...]`, `dict`, `Any` และ model แบบ Pydantic / dataclass / TypedDict (ยังไม่ตรวจ constraint เช่น `Field(gt=0)` หรือ custom validator)
+- ชนิดข้อมูลและกฎที่ Rust ตรวจเองไม่ได้ (custom validator, `pattern=`, `UUID`, alias ฯลฯ) ส่งให้ pydantic ตรวจใน Python จึงช้ากว่าทางปกติ
 
 ## ขั้นต่อไปที่แนะนำ
 1. ~~ทดสอบ build และรันบน Windows~~ ทำแล้ว (19 ธ.ค. 2026)

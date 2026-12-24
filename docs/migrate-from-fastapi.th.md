@@ -8,15 +8,20 @@
 
 ```python
 # เดิม
-from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, HTMLResponse
+from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 app = FastAPI(title="Shop")
 
 # ใหม่
-from salama import Salama, APIRouter, Depends, Header, HTTPException, Path, Query, Request
-from salama import JSONResponse, PlainTextResponse, HTMLResponse, Response
+from salama import Salama, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from salama.middleware.cors import CORSMiddleware
+from salama.responses import JSONResponse, RedirectResponse
 app = Salama(title="Shop")
 ```
+
+ชื่อโมดูลเหมือนกัน: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
+`.concurrency`, `.middleware.cors`, `.middleware.gzip`
 
 รันด้วย `salama run main:app` แทน `uvicorn main:app`
 
@@ -24,33 +29,42 @@ app = Salama(title="Shop")
 
 | FastAPI | salama |
 |---|---|
-| `@app.get / post / put / patch / delete` พร้อม `response_model=`, `status_code=`, `tags=` | เหมือนเดิม |
-| `APIRouter(prefix=, tags=)` และ `app.include_router(router)` | เหมือนเดิม |
+| `@app.get / post / put / patch / delete / api_route` พร้อม `response_model=`, `status_code=`, `tags=`, `dependencies=`, `response_class=`, `responses=`, `response_model_exclude_none=`... | เหมือนเดิม |
+| ใส่ `-> Model` แล้วกรองคำตอบและขึ้นในเอกสารให้ | เหมือนเดิม |
+| `APIRouter(prefix=, tags=, dependencies=)` และ `app.include_router(router, ...)` | เหมือนเดิม |
+| `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
+| `BackgroundTasks`, พารามิเตอร์ `response: Response`, `response.set_cookie(...)` | เหมือนเดิม |
+| `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` แบบไม่ใส่อะไร | เหมือนเดิม |
+| `/files/{name:path}` และ `/items` พาไป `/items/` (หรือกลับกัน) เมื่อมีแค่อีกแบบ | เหมือนเดิม |
+| `TestClient(app)` (ต้องมี `httpx`) และ `app.dependency_overrides` | เหมือนเดิม แต่วิ่งผ่านพอร์ตจริงในเครื่อง |
 | `raise HTTPException(404, "Not found", headers=...)` ใน handler และ dependency | ได้ response เหมือนกัน |
 | พารามิเตอร์ path, query, header จาก type hints, `Query()`, `Header()`, `Path()`, `Annotated[...]` | เหมือนเดิม |
 | `Query(ge=1, le=100)`, `Field(ge=, gt=, le=, lt=, min_length=, max_length=)` | เหมือนเดิม ตรวจใน Rust |
 | query แบบ `list[str]` (`?tag=a&tag=b`) ด้วย `Query()` | เหมือนเดิม |
 | `datetime`, `date` (ISO 8601), `Enum`, `Literal[...]` | เหมือนเดิม ตรวจใน Rust |
+| `UUID`, `Decimal`, `set[...]`, `HttpUrl`, union, `@field_validator`, `pattern=`, alias, `model_config` | เหมือนเดิม ตรวจด้วย pydantic |
 | ใช้ Pydantic model (หรือ dataclass, TypedDict) เป็น JSON body | เหมือนเดิม |
 | error `422` ที่มี `loc` / `msg` / `type` | รูปแบบเดียวกัน |
 | handler แบบ `def` และ `async def` | เหมือนเดิม (ดูเรื่องเธรดด้านล่าง) |
 | `Depends(...)` ซ้อนกันได้, แบบ `yield`, cache ต่อ request | เหมือนเดิม |
-| `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `body`, `json()`) | ชื่อเดียวกัน |
+| `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | ชื่อเดียวกัน |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` พร้อม `status_code` และ `headers` | เหมือนเดิม |
 | `@app.middleware("http")` แบบ `(request, call_next)` | รูปแบบเดียวกัน |
 | `/docs` และ `/openapi.json` | เหมือนเดิม |
 
 ## 3. สิ่งที่ต่าง
 
-- **CORS:** ใช้ `app.add_cors(allow_origins=[...], allow_credentials=True)` แทน
-  `app.add_middleware(CORSMiddleware, ...)` ทำงานใน Rust และแทบไม่มีต้นทุน
+- **CORS:** ใช้ `app.add_middleware(CORSMiddleware, allow_origins=[...])` ได้ หรือเขียนสั้น ๆ ว่า
+  `app.add_cors(allow_origins=[...], allow_credentials=True)` ทั้งสองแบบทำงานใน Rust และแทบไม่มีต้นทุน
+  ยังไม่รองรับ `allow_origin_regex` และ `expose_headers` ส่วน ASGI middleware ตัวอื่นรันใน salama ไม่ได้
+  ให้เขียนเป็น `@app.middleware("http")`
 - **middleware ไม่ครอบ 404 และ 422** เพราะ Rust ตอบ path ที่ไม่มีและข้อมูลที่ผิดก่อนจะเรียก Python
   middleware จึงไม่เห็น response เหล่านี้ ถ้ามี route แบบ `async def` middleware ทุกตัวต้องเป็น `async def` ด้วย
   (salama จะบอกตอนเริ่ม)
-- **ไฟล์ static:** ใช้ `app.mount_static("/", "web")` แทน
-  `app.mount("/", StaticFiles(directory="web", html=True))` เสิร์ฟจาก Rust พร้อม `ETag` / `Last-Modified` / `304`
+- **ไฟล์ static:** ใช้ `app.mount("/", StaticFiles(directory="web"))` ได้ หรือเขียนสั้น ๆ ว่า
+  `app.mount_static("/", "web")` เสิร์ฟจาก Rust พร้อม `ETag` / `Last-Modified` / `304`
   เฉพาะ path ที่ไม่มี route ตรง ถ้าใส่โฟลเดอร์แบบ relative จะนับจากไฟล์ที่เรียก `mount_static`
-- **GZip:** ใช้ `app.add_gzip(minimum_size=1000)` แทน `app.add_middleware(GZipMiddleware, ...)`
+- **GZip:** ใช้ `app.add_middleware(GZipMiddleware, ...)` หรือ `app.add_gzip(minimum_size=1000)`
   ทำงานใน Rust (ระดับการบีบอัดเริ่มต้น 6 ส่วน FastAPI ใช้ 9)
 - **โค้ดตอนเริ่มและตอนหยุด:** `Salama(lifespan=lifespan)` รับ `asynccontextmanager` แบบเดียวกับ FastAPI
   แต่จะเข้าครั้งเดียวบน *ทุก* event loop (สร้าง database pool หนึ่งชุดต่อ loop ตรงนี้ โค้ดหลัง `yield` ใช้ปิด pool)
@@ -62,14 +76,19 @@ app = Salama(title="Shop")
   client ที่บล็อก) จึงไม่ทำให้คำขออื่นรอ วัดแล้ว: มี 8 คำขอหลับอยู่ใน handler แบบ `def` route เร็วยังตอบได้
   18,000–26,000 req/s (ถ้าไม่มีกลไกนี้เหลือประมาณ 100) ตั้ง `SALAMA_SYNC_MODE=inline` เพื่อรันบนเธรดตรง ๆ
   (เร็วขึ้นไม่กี่ % สำหรับ handler เล็ก ๆ แต่ handler ช้าตัวเดียวจะบล็อกเธรดนั้น) งาน I/O ยังควรใช้ `async def`
-- **Pydantic model ถูกเติมค่า แต่ไม่ได้ตรวจซ้ำ** salama ตรวจชนิดของ field และข้อจำกัด
-  `ge/gt/le/lt/min_length/max_length` ใน Rust แล้วสร้าง model ด้วย `model_construct` ส่วน `pattern=`,
-  `@field_validator` และ custom validator อื่น **ยังไม่ถูกรัน** ตอนนี้ให้ตรวจเองใน handler
-- **type hints ที่รองรับ:** `int`, `float`, `str`, `bool`, `list[...]`, `dict`, `Any`, `X | None`,
-  `datetime`, `date`, `Enum` (ค่าเป็น str หรือ int), `Literal[...]` และ model ชนิดอื่น (`set`, `UUID`,
-  `Decimal`, `time`) จะได้ error ตอนเริ่มที่บอกชื่อพารามิเตอร์ ให้ใช้ `str` แล้วแปลงใน handler
-- **`response_model` ใช้ pydantic** ตรวจและกรองค่าที่ return (เหมือน FastAPI) route ที่ไม่ใส่จะข้ามขั้นนี้
-  และแปลงเป็น JSON ใน Rust โดยตรง ซึ่งเร็วกว่า
+- **Rust ตรวจเท่าที่ตรวจได้ ที่เหลือให้ pydantic ตรวจ** ชนิดของ field และ `ge/gt/le/lt/min_length/max_length`
+  ตรวจใน Rust แล้วเติมค่าลง model โดยไม่รัน pydantic ถ้า model มีมากกว่านั้น (`@field_validator`, `pattern=`,
+  alias, `model_config` หรือชนิดอย่าง `UUID`) pydantic จะตรวจทั้งก้อนใน Python แทน ได้ผลเหมือน FastAPI แต่ช้าลงเล็กน้อย
+- **Rust เข้มกว่าเรื่องตัวเลขใน JSON:** `{"price": "9.99"}` หรือ `{"quantity": 2.0}` สำหรับ `int` จะได้ `422`
+  ส่วน pydantic จะแปลงให้ ให้ส่งตัวเลขเป็นตัวเลข
+- **`request.json()` และ `request.body` ไม่ต้อง `await`:** เขียน `data = request.json()` และ `request.body`
+  (ไม่มี `await` และ `body` ไม่มีวงเล็บ) เพราะ body มาถึงครบแล้ว
+- **handler ที่ return `str` จะส่งเป็นข้อความธรรมดา** ไม่ใช่ JSON ที่มีเครื่องหมายคำพูด ถ้าต้องการแบบ JSON ใช้
+  `JSONResponse("hi")`
+- **`@app.exception_handler(404)` เห็นเฉพาะ `HTTPException(404)`** ที่โค้ดของคุณ raise ไม่เห็น path ที่ไม่มีอยู่
+  เพราะ Rust ตอบเอง และใน route แบบ `def` exception handler ที่เป็น `async def` ต้องไม่รออะไร (`await`)
+- **`response_model` (หรือ `-> Model`) ใช้ pydantic** ตรวจและกรองค่าที่ return (เหมือน FastAPI) route ที่ไม่ใส่จะข้ามขั้นนี้
+  และแปลงเป็น JSON ใน Rust โดยตรง ซึ่งเร็วกว่า ถ้าใส่ `-> Model` แต่ไม่อยากให้กรอง ใช้ `response_model=None`
 - **มีขีดจำกัดคำขอในตัว** (uvicorn ไม่จำกัดขนาด body) ค่าเริ่มต้นคือ `Salama(max_body_bytes=16 MB,
   header_timeout=30, body_timeout=60, max_connections=10_000)` body ที่ใหญ่กว่าได้ `413` ผู้ใช้ต้องส่ง header
   ให้ครบภายใน `header_timeout` วินาที (ใช้ปิด connection keep-alive ที่ว่างอยู่ด้วย) และส่ง body ให้ครบภายใน
@@ -146,14 +165,14 @@ async def genres():
 
 ## 5. ยังไม่มี
 
-HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า), form และ file upload,
-ตัวช่วยจัดการ cookie, background tasks, `TestClient`, `dependencies=` ระดับ router
+HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า), form และ file upload (`Form`, `File`),
+`fastapi.security` (ให้อ่าน header ด้วย `Header()` แทน), ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url`, `request.client`, `request.state`, `request.app` (ให้ import `app` มาใช้ หรือใช้ dependency)
 
 ## 6. ใช้ workers หรือ threads?
 
 | Python | ใช้แบบ | เหตุผล |
 |---|---|---|
-| 3.14 (มี GIL) | `--workers` เท่าจำนวน CPU (ค่าเริ่มต้น) | หนึ่ง process รัน Python ได้ทีละเธรด |
+| 3.14 (มี GIL) | `--workers` เท่าจำนวน CPU (ค่าเริ่มต้น) | หนึ่ง process รัน Python ได้ทีละเธรด แต่ละ process มีหน่วยความจำของตัวเอง list หรือ dict ในโค้ดจึงไม่ได้ใช้ร่วมกัน ให้เก็บข้อมูลในฐานข้อมูล |
 | 3.14t (ไม่มี GIL) | 1 worker หลายเธรด (ค่าเริ่มต้น) | เธรดรัน Python พร้อมกันได้ และ process เดียวใช้หน่วยความจำน้อยกว่า |
 
 จากที่วัด ทั้งสองแบบเร็วใกล้เคียงกัน และ process เดียวใช้หน่วยความจำน้อยกว่าหลาย process database pool แยกตาม event loop

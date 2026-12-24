@@ -9,15 +9,20 @@ differs, and what is not there yet.
 
 ```python
 # before
-from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, HTMLResponse
+from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 app = FastAPI(title="Shop")
 
 # after
-from salama import Salama, APIRouter, Depends, Header, HTTPException, Path, Query, Request
-from salama import JSONResponse, PlainTextResponse, HTMLResponse, Response
+from salama import Salama, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from salama.middleware.cors import CORSMiddleware
+from salama.responses import JSONResponse, RedirectResponse
 app = Salama(title="Shop")
 ```
+
+The modules have the same names: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
+`.concurrency`, `.middleware.cors`, `.middleware.gzip`.
 
 Run with `salama run main:app` instead of `uvicorn main:app`.
 
@@ -25,34 +30,43 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 
 | FastAPI | salama |
 |---|---|
-| `@app.get / post / put / patch / delete` with `response_model=`, `status_code=`, `tags=` | same |
-| `APIRouter(prefix=, tags=)` and `app.include_router(router)` | same |
+| `@app.get / post / put / patch / delete / api_route` with `response_model=`, `status_code=`, `tags=`, `dependencies=`, `response_class=`, `responses=`, `response_model_exclude_none=`... | same |
+| a `-> Model` return annotation filters and documents the response | same |
+| `APIRouter(prefix=, tags=, dependencies=)` and `app.include_router(router, ...)` | same |
+| `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
+| `BackgroundTasks`, a `response: Response` parameter, `response.set_cookie(...)` | same |
+| `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` without an argument | same |
+| `/files/{name:path}`; `/items` redirects to `/items/` (and back) when only the other exists | same |
+| `TestClient(app)` (needs `httpx`) and `app.dependency_overrides` | same, over a real local port |
 | `raise HTTPException(404, "Not found", headers=...)` in handlers and dependencies | same response |
 | path, query and header parameters from type hints, `Query()`, `Header()`, `Path()`, `Annotated[...]` | same |
 | `Query(ge=1, le=100)`, `Field(ge=, gt=, le=, lt=, min_length=, max_length=)` | same, checked in Rust |
 | `list[str]` query parameters (`?tag=a&tag=b`) with `Query()` | same |
 | `datetime`, `date` (ISO 8601), `Enum`, `Literal[...]` | same, checked in Rust |
+| `UUID`, `Decimal`, `set[...]`, `HttpUrl`, unions, `@field_validator`, `pattern=`, aliases, `model_config` | same, checked by pydantic |
 | Pydantic models (and dataclasses, TypedDict) as the JSON body | same |
 | `422` errors with `loc` / `msg` / `type` | same format |
 | `def` and `async def` handlers | same (see "threads" below) |
 | `Depends(...)`, nested, with `yield`, cached per request | same |
-| `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `body`, `json()`) | same names |
+| `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | same names |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` with `status_code` and `headers` | same |
 | `@app.middleware("http")` with `(request, call_next)` | same signature |
 | `/docs` and `/openapi.json` | same |
 
 ## 3. What differs
 
-- **CORS:** use `app.add_cors(allow_origins=[...], allow_credentials=True)` instead of
-  `app.add_middleware(CORSMiddleware, ...)`. It runs in Rust and costs almost nothing.
+- **CORS:** `app.add_middleware(CORSMiddleware, allow_origins=[...])` works, and so does the shorter
+  `app.add_cors(allow_origins=[...], allow_credentials=True)`. Both run in Rust and cost almost nothing.
+  `allow_origin_regex` and `expose_headers` are not supported. Other ASGI middleware cannot run in
+  salama: write it as `@app.middleware("http")`.
 - **Middleware does not wrap 404 and 422.** Rust answers unknown paths and invalid input before
   any Python runs, so a middleware never sees those responses. If a route is `async def`, every
   middleware must be `async def` too (salama tells you at startup).
-- **Static files:** `app.mount_static("/", "web")` instead of
-  `app.mount("/", StaticFiles(directory="web", html=True))`. Files are served from Rust with
+- **Static files:** `app.mount("/", StaticFiles(directory="web"))` works; `app.mount_static("/", "web")` is the
+  same in one call. Files are served from Rust with
   `ETag` / `Last-Modified` / `304`, only where no route matches. A relative folder is relative to
   the file that calls `mount_static`.
-- **GZip:** `app.add_gzip(minimum_size=1000)` instead of `app.add_middleware(GZipMiddleware, ...)`.
+- **GZip:** `app.add_middleware(GZipMiddleware, ...)` or `app.add_gzip(minimum_size=1000)`.
   It runs in Rust (default compression level 6, FastAPI uses 9).
 - **Startup and shutdown:** `Salama(lifespan=lifespan)` takes the same `asynccontextmanager` as
   FastAPI, but enters it once on *every* event loop (create one database pool per loop there; code
@@ -65,15 +79,21 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   8 requests sleeping in `def` handlers, a fast route still answers 18,000–26,000 req/s (about
   100 without this). `SALAMA_SYNC_MODE=inline` runs them on the thread directly (a few % faster for
   tiny handlers, but one slow handler stalls its thread). `async def` is still better for I/O.
-- **Pydantic models are filled, not re-validated.** salama checks field types and the
-  constraints `ge/gt/le/lt/min_length/max_length` in Rust, then builds the model with
-  `model_construct`. `pattern=`, `@field_validator` and other custom validators are **not** run
-  yet: check those in the handler for now.
-- **Supported type hints:** `int`, `float`, `str`, `bool`, `list[...]`, `dict`, `Any`, `X | None`,
-  `datetime`, `date`, `Enum` (str or int values), `Literal[...]`, and models. Others (`set`, `UUID`,
-  `Decimal`, `time`) give a startup error naming the parameter; use `str` and convert in the handler.
-- **`response_model` uses pydantic** to validate and filter the result (like FastAPI). Routes
-  without it skip that step and encode the return value directly in Rust, which is faster.
+- **Rust checks what it can, pydantic the rest.** Field types and `ge/gt/le/lt/min_length/max_length`
+  are checked in Rust, which then fills the model without running pydantic. When a model has anything
+  more (`@field_validator`, `pattern=`, aliases, `model_config`, a type such as `UUID`), pydantic
+  validates the whole value instead, in Python: the same result as FastAPI, a little slower.
+- **Rust is stricter about numbers in JSON:** `{"price": "9.99"}` or `{"quantity": 2.0}` for an `int` get
+  `422`; pydantic would convert them. Send numbers as numbers.
+- **`request.json()` and `request.body` are not awaited:** write `data = request.json()` and `request.body`
+  (no `await`, no parentheses), because the body has already arrived.
+- **A `str` returned from a handler is sent as text**, not as a quoted JSON string; `JSONResponse("hi")`
+  sends `"hi"` in quotes.
+- **`@app.exception_handler(404)` sees `HTTPException(404)`** raised in your code, not unknown paths: those
+  are answered by Rust. In a `def` route, an `async def` exception handler must not wait for anything.
+- **`response_model` (or `-> Model`) uses pydantic** to validate and filter the result (like FastAPI).
+  Routes without it skip that step and encode the return value directly in Rust, which is faster;
+  `response_model=None` turns the filter off for a route with a `-> Model` annotation.
 - **Request limits are built in** (uvicorn has none for the body): `Salama(max_body_bytes=16 MB,
   header_timeout=30, body_timeout=60, max_connections=10_000)` are the defaults. A bigger body gets
   `413`; a client must send its headers within `header_timeout` seconds (this also closes idle
@@ -156,14 +176,16 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 
 ## 5. Not available yet
 
-HTTP/2, TLS (put a proxy such as nginx or Caddy in front), forms and file upload,
-cookies helpers, background tasks, `TestClient`, router-level `dependencies=`.
+HTTP/2, TLS (put a proxy such as nginx or Caddy in front), forms and file upload (`Form`, `File`),
+`fastapi.security` (read the header with `Header()` instead), ASGI middleware and sub-applications,
+WebSockets in `TestClient`, and `request.url`, `request.client`, `request.state` and `request.app` (import your `app`, or
+use a dependency).
 
 ## 6. Workers or threads?
 
 | Python | Use | Why |
 |---|---|---|
-| 3.14 with the GIL | `--workers` = number of CPUs (the default) | one process can run Python on one thread at a time |
+| 3.14 with the GIL | `--workers` = number of CPUs (the default) | one process can run Python on one thread at a time. Each process has its own memory: a list or dict in your code is not shared, so keep data in a database |
 | 3.14t free-threaded | 1 worker, many threads (the default) | threads run Python in parallel, one process needs less memory |
 
 In our measurements both setups reached similar speed; one process also needs less

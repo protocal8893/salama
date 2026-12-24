@@ -17,6 +17,9 @@ python -m venv .venv
 pip install salama pydantic
 ```
 
+> salama is not on PyPI yet, so `pip install salama` finds nothing. Until then install the wheel file:
+> `pip install pydantic salama-0.0.1-cp314-cp314-win_amd64.whl` (how to build it: end of the [README](../README.md)).
+
 > With [uv](https://docs.astral.sh/uv/): `uv venv -p 3.14t && uv pip install salama pydantic`
 
 ## 2. Create an app
@@ -97,7 +100,25 @@ salama run main:app --host 0.0.0.0 --port 8000
 | 3.14 (with the GIL) | one process per CPU | the GIL lets only one thread run Python per process |
 | 3.14t (free-threaded) | one process, many threads | threads run Python in parallel; less memory |
 
-Set `--workers N` and `--threads N` yourself to override.
+Set `--workers N` and `--threads N` yourself to override. With several processes each one has its own
+memory: a list or dict in your code is not shared between them, so keep data in a database (or use
+`--workers 1`).
+
+## 7. Test it
+
+`pip install httpx pytest`, save this as `test_main.py` next to `main.py` and run `python -m pytest`:
+
+```python
+from salama.testclient import TestClient
+
+from main import app
+
+client = TestClient(app)
+
+
+def test_item():
+    assert client.get("/items/5").json() == {"id": 5, "verbose": False}
+```
 
 ## When something is wrong
 

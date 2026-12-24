@@ -2,8 +2,10 @@
 
 Run: python tests/test_app.py   (needs salama installed: `maturin develop` or a wheel)
 """
+import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -67,12 +69,12 @@ def startup_errors(check) -> None:
         app = Salama()
 
         @app.get("/tags")
-        def tags(t: set[int]) -> list:
+        def tags(t: socket.socket) -> list:
             return []
 
     msg = error_of(unsupported)
     check("error: unsupported type names function + param + fix",
-          all(x in msg for x in ("tags()", "'t'", "set[int]", "Use int, float")), True)
+          all(x in msg for x in ("tags()", "'t'", "socket", "Use int, float")), True)
 
     def missing_path_param():
         app = Salama()
@@ -353,12 +355,17 @@ def phase1_tests(check) -> None:
 
         spec = json.loads(call(port, "/openapi.json")[1])
         op = spec["paths"]["/api/anime/{anime_id}"]["get"]
+
+        def body_schema(x: dict) -> dict:  # models are listed once, under components
+            schema = x["content"]["application/json"]["schema"]
+            return spec["components"]["schemas"][schema["$ref"].rsplit("/", 1)[1]] if "$ref" in schema else schema
+
         rev = spec["paths"]["/api/reviews"]["post"]
         search_params = {x["name"]: x["schema"] for x in spec["paths"]["/api/search"]["get"]["parameters"]}
         check("openapi: tags, response schema, 201, constraints, enum",
-              (op["tags"], sorted(op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]),
+              (op["tags"], sorted(body_schema(op["responses"]["200"])["properties"]),
                "201" in rev["responses"], search_params["page"].get("minimum"), search_params["sort"].get("enum"),
-               rev["requestBody"]["content"]["application/json"]["schema"]["properties"]["rating"].get("maximum")),
+               body_schema(rev["requestBody"])["properties"]["rating"].get("maximum")),
               (["anime"], ["aired", "id", "status", "title"], True, 1, ["score", "popularity"], 10))
     finally:
         p.terminate()
@@ -897,6 +904,130 @@ def slow_start_tests(check) -> None:
               (r.returncode != 0, "startup went wrong" in r.stderr), (True, True))
 
 
+def port_tests(check) -> None:
+    """tests/app_port.py: an ordinary FastAPI app with only its imports changed. The expected
+    answers are FastAPI's own (compared with fastapi 0.168)."""
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP FastAPI port (needs httpx)")
+        return
+    sys.path.insert(0, str(ROOT / "tests"))
+    import app_port
+
+    key = {"x-api-key": "secret"}
+    with TestClient(app_port.app) as c:
+        def status_of(method: str, url: str, **kw) -> int:
+            return c.request(method, url, follow_redirects=False, **kw).status_code
+
+        def problems(r) -> list:
+            return [(e["type"], e["loc"]) for e in r.json()["detail"]] if r.status_code == 422 else [r.status_code]
+
+        check("port: router dependencies=", (status_of("GET", "/todos/"), status_of("GET", "/todos/", headers=key)), (401, 200))
+        r = c.get("/todos", headers=key, follow_redirects=False)
+        check("port: /todos redirects to /todos/", (r.status_code, r.headers["location"]), (307, "/todos/"))
+        check("port: no redirect to another host", raw_get(c._port(), "//evil.example/todos")[0], 404)
+        r = c.post("/todos/", headers=key, json={"title": " milk ", "priority": "high"})
+        check("port: validator result, -> Model with computed field, Response parameter, 201",
+              (r.status_code, r.json(), r.headers["location"], r.headers["x-app"]),
+              (201, {"id": 1, "title": "milk", "priority": "high", "done": False, "label": "#1 milk"}, "/todos/1", "todo"))
+        for _ in range(50):
+            if c.get("/log").json():
+                break
+            time.sleep(0.05)
+        check("port: BackgroundTasks", c.get("/log").json(), ["created 1"])
+        check("port: @field_validator runs", problems(c.post("/todos/", headers=key, json={"title": "  "})),
+              [("value_error", ["body", "title"])])
+        check("port: null is refused for a field with a default",
+              problems(c.post("/todos/", headers=key, json={"title": "x", "priority": None})), [("enum", ["body", "priority"])])
+        check("port: Depends() on a class, types of its __init__", [len(c.get("/todos/?limit=5", headers=key).json()),
+              problems(c.get("/todos/?limit=99", headers=key)), problems(c.get("/todos/?limit=a", headers=key))],
+              [1, [("less_than_equal", ["query", "limit"])], [("int_parsing", ["query", "limit"])]])
+        check("port: Query(pattern=)", problems(c.get("/todos/?q=ABC", headers=key)), [("string_pattern_mismatch", ["query", "q"])])
+        r = c.get("/todos/77", headers=key)
+        check("port: exception_handler", (r.status_code, r.json()), (404, {"error": "todo 77 not found"}))
+        r = c.put("/todos/1", headers=key)
+        check("port: 405 with Allow", (r.status_code, r.headers["allow"]), (405, "DELETE, GET"))
+        r = c.delete("/todos/1", headers=key)
+        check("port: 204 without a body", (r.status_code, r.content), (204, b""))
+
+        r = c.post("/users", json={"name": "a", "password": "p", "age": None})
+        check("port: -> Model leaves the password out", r.json(), {"name": "a"})
+        check("port: `int | None` without a default is required", problems(c.post("/users", json={"name": "a", "password": "p"})),
+              [("missing", ["body", "age"])])
+        check("port: extra='forbid'", problems(c.post("/users", json={"name": "a", "password": "p", "age": 1, "admin": True})),
+              [("extra_forbidden", ["body", "admin"])])
+        check("port: model that contains itself", [c.post("/tree", json={"name": "a", "kids": [{"name": "b"}]}).json(),
+              problems(c.post("/tree", json={"name": "a", "kids": [{"nam": "b"}]}))], [{"n": 1}, [("missing", ["body", "kids", 0, "name"])]])
+        check("port: field alias in and out", c.post("/aliased", json={"itemId": 4}).json(), {"itemId": 4})
+        check("port: dict body", [c.post("/raw", json={"b": 1, "a": 2}).json(), problems(c.post("/raw", json=[1]))],
+              [{"keys": ["a", "b"]}, [("dict_type", ["body"])]])
+        check("port: Body(embed=True)", [c.post("/embed", json={"name": "z"}).json(), problems(c.post("/embed", json={}))],
+              [{"name": "z", "n": 1}, [("missing", ["body", "name"])]])
+        check("port: optional body", [c.post("/optional").json(), c.post("/optional", json={"title": "t"}).json()],
+              [{"got": False}, {"got": True}])
+        u = "12345678-1234-5678-1234-567812345678"
+        r = c.get(f"/uuid/{u}?amount=2.50&tag=3&tag=1&tag=3").json()
+        check("port: UUID, Decimal, set", (r["key"], r["amount"], r["tags"], sorted(r["raw"])), (u, 2.5, [1, 3], [1, 3]))
+        check("port: {name:path}", c.get("/files/a/b/c.txt").json(), {"name": "a/b/c.txt"})
+        r = c.get("/old")
+        check("port: RedirectResponse, response_class=HTMLResponse", (r.text, r.headers["content-type"]),
+              ("<h1>hi</h1>", "text/html; charset=utf-8"))
+        r = c.get("/cookie")
+        check("port: set_cookie twice, Cookie()", (len(r.headers.get_list("set-cookie")), r.json(), c.get("/cookie").json()),
+              (2, {"seen": None}, {"seen": "yes"}))
+        check("port: Query(alias=)", (c.get("/alias?item-query=hey").json()["q"], c.get("/alias?item_query=hey").json()["q"]), ("hey", "d"))
+        spec = c.get("/openapi.json").json()
+        refs = set(re.findall(r'#/components/schemas/([^"]+)', json.dumps(spec)))
+        check("port: every $ref in openapi.json exists", refs - set(spec["components"]["schemas"]), set())
+        check("port: openapi path of {name:path}", "/files/{name}" in spec["paths"], True)
+
+        app_port.app.dependency_overrides[app_port.require_key] = lambda: None
+        check("port: dependency_overrides", status_of("GET", "/todos/"), 200)
+        app_port.app.dependency_overrides.clear()
+        check("port: dependency_overrides cleared", status_of("GET", "/todos/"), 401)
+
+    import datetime
+
+    from pydantic import HttpUrl, SecretStr
+
+    from salama import JSONResponse, Salama
+
+    app = Salama()
+    ran = []
+
+    @app.on_event("startup")
+    async def up():
+        ran.append("up")
+
+    @app.on_event("shutdown")
+    def down():
+        ran.append("down")
+
+    @app.get("/slow")
+    async def slow(tasks: app_port.BackgroundTasks):
+        async def work():
+            await asyncio.sleep(0.3)
+            ran.append("work")
+        tasks.add_task(work)
+        return {}
+
+    @app.get("/text", response_class=JSONResponse)
+    def text() -> str:
+        return "hi"
+
+    @app.get("/values")
+    def values():
+        return {"url": HttpUrl("http://a.example/x"), "secret": SecretStr("s"), "day": datetime.timedelta(days=1)}
+
+    with TestClient(app) as c:
+        c.get("/slow")
+        check("port: response_class=JSONResponse quotes a str", c.get("/text").text, '"hi"')
+        check("port: pydantic and stdlib values as JSON", c.get("/values").json(),
+              {"url": "http://a.example/x", "secret": "**********", "day": 86400.0})
+    check("port: on_event; shutdown waits for background tasks", ran, ["up", "work", "down"])
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -926,6 +1057,14 @@ def cli_tests(check) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="salama-test-"))
     try:
         r = subprocess.run([sys.executable, "-m", "salama", "new", "myapi"], capture_output=True, text=True, cwd=tmp)
+        (tmp / "bad.py").write_text("import json\nx = 1 / 0\n")
+        # as --reload starts it: stdin is an open pipe that a thread waits on
+        bad = subprocess.Popen([sys.executable, "-m", "salama", "run", "bad:app"], stdin=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, cwd=tmp, env=dict(env, SALAMA_SUPERVISED="1"))
+        err = bad.stderr.read()
+        check("CLI: an error in the app shows the app's lines only", (bad.wait(20), "ZeroDivisionError" in err,
+              "importlib" in err, "Fatal Python error" in err), (1, True, False, False))
+        bad.stdin.close()
         check("CLI: salama new creates main.py", (r.returncode, (tmp / "myapi" / "main.py").is_file()), (0, True))
         # the project is under a dot-folder: that must not hide its files from --reload
         project = tmp / ".work" / "myapi"
@@ -1112,7 +1251,46 @@ def stream_get(port: int, path: str, headers: dict | None = None, method: str = 
     return r.status, {k.lower(): v for k, v in r.getheaders()}, parts
 
 
+def stream_cancel_tests(check) -> None:
+    """The client leaves between two events, so the failed write tells it before the close callback does:
+    the generator must still be cancelled where it waits and finish its own async cleanup."""
+    import asyncio
+
+    from salama import StreamingResponse
+
+    class GoneSink:
+        def on_close(self, loop, callback): self.callback = callback
+        def try_send(self, b): self.callback(); return 2  # closed; the callback comes at the same moment
+        def close(self): pass
+        def abort(self): pass
+
+    log: list[str] = []
+
+    async def gen():
+        try:
+            yield b"first"
+            await asyncio.sleep(30)
+            yield b"never"
+        except asyncio.CancelledError:
+            log.append("cancelled")
+            raise
+        finally:
+            await asyncio.sleep(0.01)  # e.g. closing an upstream connection
+            log.append("cleaned up")
+
+    async def run() -> None:
+        res = StreamingResponse(gen())
+        await asyncio.wait_for(asyncio.create_task(res._pump_async(res.content, GoneSink())), 5)
+
+    try:
+        asyncio.run(run())
+    except BaseException as e:  # noqa: BLE001
+        log.append(type(e).__name__)
+    check("stream: a write that finds the client gone cancels the generator and lets it clean up", log, ["cancelled", "cleaned up"])
+
+
 def stream_tests(check) -> None:
+    stream_cancel_tests(check)
     port = 8331
     p = start(ROOT / "tests" / "app_stream.py", port)
     try:
@@ -1232,15 +1410,7 @@ def stream_tests(check) -> None:
         p.wait(5)
 
 
-def main() -> None:
-    failures = 0
-
-    def check(name: str, got, expected) -> None:
-        nonlocal failures
-        ok = got == expected
-        failures += not ok
-        print(f"{'PASS' if ok else 'FAIL'} {name}" + ("" if ok else f"\n   got:      {got!r}\n   expected: {expected!r}"))
-
+def basic_tests(check) -> None:
     p = start(ROOT / "tests" / "app_deps.py", 8301)
     try:
         s, b = call(8301, "/me", headers={"token": "abc"})
@@ -1348,22 +1518,33 @@ def main() -> None:
         p.terminate()
         p.wait(5)
 
-    startup_errors(check)
-    phase1_tests(check)
-    cache_tests(check)
-    audit_tests(check)
-    images_tests(check)
-    if have_postgres():
-        pg_tests(check)
-        pg_loader_tests(check)
-    from pg_tls import tls_tests
-    tls_tests(check)
-    lifespan_tests(check)
-    slow_start_tests(check)
-    stream_tests(check)
-    from ws_tests import ws_tests
-    ws_tests(check, start, call, ROOT)
-    cli_tests(check)
+
+def main() -> None:
+    failures = 0
+
+    def check(name: str, got, expected) -> None:
+        nonlocal failures
+        ok = got == expected
+        failures += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {name}" + ("" if ok else f"\n   got:      {got!r}\n   expected: {expected!r}"))
+
+    def database(check) -> None:
+        if have_postgres():
+            pg_tests(check)
+            pg_loader_tests(check)
+        from pg_tls import tls_tests
+        tls_tests(check)
+
+    def websockets(check) -> None:
+        from ws_tests import ws_tests
+        ws_tests(check, start, call, ROOT)
+
+    sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
+                "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "cli": cli_tests}
+    names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
+    for name in names:
+        sections[name](check)
 
     print("all passed" if not failures else f"{failures} failed")
     sys.exit(1 if failures else 0)

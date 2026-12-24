@@ -69,7 +69,7 @@ jobs:
             uv venv -p "$py" .venv-test
             if [ -f .venv-test/Scripts/python.exe ]; then PY=.venv-test/Scripts/python.exe; else PY=.venv-test/bin/python; fi
             uv pip install -p "$PY" --no-index --find-links dist salama
-            uv pip install -p "$PY" pydantic asyncpg
+            uv pip install -p "$PY" pydantic asyncpg httpx
             # run from another folder so `import salama` cannot pick up the source tree
             (cd tests && "../$PY" test_app.py)
             "$PY" -m salama --version

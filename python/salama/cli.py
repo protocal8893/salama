@@ -51,6 +51,18 @@ def _fail(msg: str) -> None:
     sys.exit(2)
 
 
+def _print_app_error(e: BaseException) -> None:
+    """The traceback without the import machinery and salama's own frames above the app's code."""
+    import traceback
+
+    here = str(Path(__file__).parent)
+    tb = e.__traceback__
+    while tb is not None and (tb.tb_frame.f_code.co_filename.startswith((here, "<frozen"))
+                              or tb.tb_frame.f_code.co_filename == importlib.__file__):
+        tb = tb.tb_next
+    traceback.print_exception(type(e), e, tb)
+
+
 def _split_target(target: str) -> tuple[str, str, Path]:
     """`module:attr` or `path/to/file.py:attr` -> (module name, attr, folder to import from)."""
     head, sep, tail = target.rpartition(":")
@@ -75,12 +87,21 @@ def load_app(target: str):
     try:
         module = importlib.import_module(mod_name)
     except ModuleNotFoundError as e:
+        if e.name in ("pydantic", "fastapi"):
+            _fail(f"{mod_name}.py imports {e.name}, which is not installed in this Python; "
+                  + ("pip install pydantic" if e.name == "pydantic" else
+                     "to run a FastAPI app on salama change its imports: `from fastapi` -> `from salama`, "
+                     "FastAPI() -> Salama() (docs/migrate-from-fastapi.md)"))
         if e.name == mod_name:
             _fail(f"cannot find module '{mod_name}' in {folder}; run salama from the folder that "
                   f"contains {mod_name}.py, or pass the file path (salama run path/to/{mod_name}.py:{attr})")
-        raise
+        _print_app_error(e)
+        sys.exit(1)
     except SalamaError as e:
         _fail(str(e))
+    except Exception as e:  # noqa: BLE001  a mistake in the app: show only its own lines
+        _print_app_error(e)
+        sys.exit(1)
     app = getattr(module, attr, None)
     if app is None:
         found = [k for k, v in vars(module).items() if isinstance(v, Salama)]
@@ -100,7 +121,8 @@ def _choose_workers(requested: int | None) -> int:
         return max(1, requested)
     if getattr(sys, "_is_gil_enabled", lambda: True)():
         n = _cpu_count()
-        print(f"salama: Python with the GIL -> {n} worker processes, one per CPU (set --workers to change)")
+        print(f"salama: Python with the GIL -> {n} worker processes, one per CPU (set --workers to change)\n"
+              f"salama: each process has its own memory: keep shared data in a database, or use --workers 1")
         return n
     print("salama: free-threaded Python -> 1 process with many threads (set --workers to change)")
     return 1
@@ -145,9 +167,13 @@ def _reload_loop(args: argparse.Namespace) -> None:
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, env=env)
 
     proc = spawn()
+    reported = False
     try:
         while True:
             time.sleep(0.5)
+            if proc.poll() is not None and not reported:
+                reported = True
+                print("salama: the app stopped (see above); fix it and save, and it starts again", flush=True)
             now = _snapshot(folder)
             if now != seen:
                 changed = sorted({p.name for p in set(now) ^ set(seen)}
@@ -156,10 +182,15 @@ def _reload_loop(args: argparse.Namespace) -> None:
                 seen = now
                 _stop(proc)
                 proc = spawn()
+                reported = False
     except KeyboardInterrupt:
         pass
     finally:
         _stop(proc)
+
+
+def _quote(name: str) -> str:
+    return f'"{name}"' if " " in name else name
 
 
 def _new(name: str) -> None:
@@ -168,7 +199,7 @@ def _new(name: str) -> None:
         _fail(f"folder '{name}' already exists and is not empty; pick another name")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "main.py").write_text(_STARTER.format(name=folder.name), encoding="utf-8")
-    print(f"Created {folder / 'main.py'}\n\nNext:\n  cd {name}\n  salama run main:app --reload\n"
+    print(f"Created {folder / 'main.py'}\n\nNext:\n  cd {_quote(name)}\n  salama run main:app --reload\n"
           f"  then open http://127.0.0.1:8000/docs")
 
 
@@ -177,7 +208,7 @@ def main(argv: list[str] | None = None) -> None:
 
     ap = argparse.ArgumentParser(prog="salama", description="Salama: FastAPI-style Python APIs with a Rust core.")
     ap.add_argument("--version", action="version", version=f"salama {__version__} (Python {sys.version.split()[0]})")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", help="serve an app, e.g. `salama run main:app`")
     run.add_argument("app", help="module:attribute or file.py:attribute, e.g. main:app (attribute defaults to 'app')")
@@ -192,6 +223,9 @@ def main(argv: list[str] | None = None) -> None:
     new.add_argument("name")
 
     args = ap.parse_args(argv)
+    if args.cmd is None:
+        ap.print_help()
+        return
     if args.cmd == "new":
         _new(args.name)
         return
@@ -200,7 +234,10 @@ def main(argv: list[str] | None = None) -> None:
         return
     if os.environ.pop("SALAMA_SUPERVISED", None):
         def exit_with_supervisor() -> None:
-            sys.stdin.buffer.read()  # returns at EOF: the --reload supervisor stopped or died
+            # returns at EOF: the --reload supervisor stopped or died. (os.read, not sys.stdin: a
+            # thread waiting inside sys.stdin makes Python abort when the app fails to start)
+            while os.read(0, 1024):
+                pass
             os._exit(0)
 
         import threading

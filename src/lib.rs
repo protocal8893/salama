@@ -45,6 +45,7 @@ enum Source {
     Path,
     Query,
     Header,
+    Cookie,
     Body,
     /// the whole request as a `salama.Request` object (slow path, used by middleware too)
     Request,
@@ -57,6 +58,10 @@ enum Kind {
     Str,
     Bool,
     Any,
+    /// any JSON object
+    Dict,
+    /// the inner kind, or null
+    Optional(Box<Kind>),
     List(Box<Kind>),
     Model(Arc<Model>),
     /// ISO 8601 date (`date_only`) or datetime; `factory` (date/datetime.fromisoformat) builds the value
@@ -102,6 +107,12 @@ struct Model {
 
 struct Param {
     name: String,
+    /// its name in the request (`alias=`; same as `name` unless given)
+    wire: String,
+    /// `wire` as a key of the parsed headers (lower case, `_` for `-`)
+    header_key: String,
+    /// `Body(embed=True)`: a key of the body even when it is the only body parameter
+    embed: bool,
     source: Source,
     kind: Kind,
     required: bool,
@@ -138,6 +149,8 @@ struct App {
     statics: Vec<StaticMount>,
     gzip: Option<Gzip>,
     limits: Limits,
+    /// `@app.exception_handler(RequestValidationError)`: (Request, [errors]) -> Response
+    on_invalid: Option<Py<PyAny>>,
 }
 
 /// Request limits (`Salama(max_body_bytes=..., ...)`).
@@ -670,12 +683,14 @@ fn parse_kind(spec: &Bound<'_, PyAny>) -> PyResult<Kind> {
             "str" => Kind::Str,
             "bool" => Kind::Bool,
             "any" => Kind::Any,
+            "dict" => Kind::Dict,
             other => return Err(PyValueError::new_err(format!("unknown kind {other}"))),
         });
     }
     let t = spec.cast::<PyTuple>()?;
     let tag: String = t.get_item(0)?.extract()?;
     match tag.as_str() {
+        "optional" => Ok(Kind::Optional(Box::new(parse_kind(&t.get_item(1)?)?))),
         "list" => Ok(Kind::List(Box::new(parse_kind(&t.get_item(1)?)?))),
         "model" => {
             let mut fields = Vec::new();
@@ -764,6 +779,7 @@ fn build_app(
     statics: Vec<StaticSpec>,
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
+    on_invalid: Option<Py<PyAny>>,
 ) -> PyResult<App> {
     if !loops.is_empty() && submit.is_none() {
         return Err(PyValueError::new_err("event loops given without a submit function"));
@@ -820,6 +836,7 @@ fn build_app(
             .collect(),
         gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
         limits,
+        on_invalid,
     };
     for r in routes.iter() {
         // (method, path, handler, [(name, source, kind, required, default), ...], is_async)
@@ -834,13 +851,20 @@ fn build_app(
                 "path" => Source::Path,
                 "query" => Source::Query,
                 "header" => Source::Header,
+                "cookie" => Source::Cookie,
                 "body" => Source::Body,
                 "request" => Source::Request,
                 other => return Err(PyValueError::new_err(format!("unknown source {other}"))),
             };
             let default = pt.get_item(4)?;
+            let name: String = pt.get_item(0)?.extract()?;
+            // optional: (.., name in the request, embed)
+            let wire: String = if pt.len() > 5 { pt.get_item(5)?.extract()? } else { name.clone() };
             params.push(Param {
-                name: pt.get_item(0)?.extract()?,
+                name,
+                header_key: wire.to_ascii_lowercase().replace('-', "_"),
+                wire,
+                embed: pt.len() > 6 && pt.get_item(6)?.extract()?,
                 source,
                 kind: parse_kind(&pt.get_item(2)?)?,
                 required: pt.get_item(3)?.extract()?,
@@ -871,7 +895,7 @@ fn build_app(
             needs_query: has(Source::Query),
             needs_query_multi: params.iter().any(|p| p.source == Source::Query && is_list(&p.kind)),
             needs_body: has(Source::Body),
-            needs_headers: has(Source::Header),
+            needs_headers: has(Source::Header) || has(Source::Cookie),
             needs_request: has(Source::Request),
             cache_ttl,
             vary,
@@ -967,6 +991,16 @@ impl PyRequest {
     fn body<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.d.body)
     }
+    #[getter]
+    fn cookies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (_, v) in self.d.headers.iter().filter(|(k, _)| k == "cookie") {
+            for (name, value) in cookie_pairs(v) {
+                d.set_item(name, value)?;
+            }
+        }
+        Ok(d)
+    }
     /// Parse the body as JSON (in Rust).
     fn json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let v: Value = serde_json::from_slice(&self.d.body).map_err(to_pyerr)?;
@@ -978,26 +1012,60 @@ impl PyRequest {
 }
 
 struct ValidationError {
-    loc: Vec<String>,
-    msg: String,
+    loc: Vec<Loc>,
+    err: VErr,
+    /// what was sent, when it is small (a scalar): never a copy of a big body
+    input: Option<Value>,
 }
 
-fn coerce_str(kind: &Kind, raw: &str) -> Result<Value, String> {
+#[derive(Clone)]
+enum Loc {
+    Key(String),
+    Index(usize),
+}
+
+impl From<&str> for Loc {
+    fn from(s: &str) -> Loc {
+        Loc::Key(s.to_owned())
+    }
+}
+
+/// pydantic's error type and message
+type VErr = (&'static str, String);
+
+fn verr(ty: &'static str, msg: impl Into<String>) -> VErr {
+    (ty, msg.into())
+}
+
+fn small_input(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) if s.len() > 200 => None,
+        Value::Array(_) | Value::Object(_) => None,
+        v => Some(v.clone()),
+    }
+}
+
+/// `a=1; b=2` -> pairs
+fn cookie_pairs(v: &str) -> impl Iterator<Item = (&str, &str)> {
+    v.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"')))
+}
+
+fn coerce_str(kind: &Kind, raw: &str) -> Result<Value, VErr> {
     match kind {
         Kind::Int => raw
             .parse::<i64>()
             .map(Value::from)
-            .map_err(|_| "Input should be a valid integer".into()),
+            .map_err(|_| verr("int_parsing", "Input should be a valid integer, unable to parse string as an integer")),
         Kind::Float => raw
             .parse::<f64>()
             .ok()
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number)
-            .ok_or_else(|| "Input should be a valid number".into()),
+            .ok_or_else(|| verr("float_parsing", "Input should be a valid number, unable to parse string as a number")),
         Kind::Bool => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
             "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
-            _ => Err("Input should be a valid boolean".into()),
+            _ => Err(verr("bool_parsing", "Input should be a valid boolean, unable to interpret input")),
         },
         Kind::Iso(k) => {
             if valid_iso(raw, k.date_only) {
@@ -1024,34 +1092,39 @@ fn coerce_str(kind: &Kind, raw: &str) -> Result<Value, String> {
                 None => Ok(v),
             }
         }
+        Kind::Optional(inner) => coerce_str(inner, raw),
         _ => Ok(Value::String(raw.to_owned())),
     }
 }
 
 /// `?tag=a&tag=b` for a `list[...]` query param; item errors go to `errs` with their index.
-fn coerce_query_list(kind: &Kind, vals: &[String], name: &str, errs: &mut Vec<ValidationError>) -> Result<Value, String> {
+fn coerce_query_list(kind: &Kind, vals: &[String], name: &str, errs: &mut Vec<ValidationError>) -> Result<Value, VErr> {
+    let kind = match kind {
+        Kind::Optional(k) => k.as_ref(),
+        k => k,
+    };
     let (inner, cons) = match kind {
         Kind::Constrained(k, c) => (k.as_ref(), Some(c)),
         k => (k, None),
     };
     let Kind::List(item_kind) = inner else {
-        return Err("Input should be a valid list".into());
+        return Err(verr("list_type", "Input should be a valid list"));
     };
     let mut out = Vec::with_capacity(vals.len());
     let mut bad = false;
     for (i, raw) in vals.iter().enumerate() {
         match coerce_str(item_kind, raw) {
             Ok(v) => out.push(v),
-            Err(msg) => {
+            Err(err) => {
                 bad = true;
                 if errs.len() < MAX_VALIDATION_ERRORS {
-                    errs.push(ValidationError { loc: vec!["query".into(), name.into(), i.to_string()], msg });
+                    errs.push(ValidationError { loc: vec!["query".into(), name.into(), Loc::Index(i)], err, input: small_input(&Value::String(raw.clone())) });
                 }
             }
         }
     }
     if bad {
-        return Err(String::new());
+        return Err(verr("", ""));
     }
     let v = Value::Array(out);
     match cons.and_then(|c| check_constraints(&v, c)) {
@@ -1063,7 +1136,7 @@ fn coerce_query_list(kind: &Kind, vals: &[String], name: &str, errs: &mut Vec<Va
 fn is_list(k: &Kind) -> bool {
     match k {
         Kind::List(_) => true,
-        Kind::Constrained(inner, _) => is_list(inner),
+        Kind::Constrained(inner, _) | Kind::Optional(inner) => is_list(inner),
         _ => false,
     }
 }
@@ -1073,19 +1146,19 @@ fn fmt_num(x: f64) -> String {
 }
 
 /// Pydantic-style messages for ge/gt/le/lt and min/max length.
-fn check_constraints(v: &Value, c: &Constraints) -> Option<String> {
+fn check_constraints(v: &Value, c: &Constraints) -> Option<VErr> {
     if let Some(n) = v.as_f64().filter(|_| v.is_number()) {
         if let Some(b) = c.ge.filter(|b| !(n >= *b)) {
-            return Some(format!("Input should be greater than or equal to {}", fmt_num(b)));
+            return Some(verr("greater_than_equal", format!("Input should be greater than or equal to {}", fmt_num(b))));
         }
         if let Some(b) = c.gt.filter(|b| !(n > *b)) {
-            return Some(format!("Input should be greater than {}", fmt_num(b)));
+            return Some(verr("greater_than", format!("Input should be greater than {}", fmt_num(b))));
         }
         if let Some(b) = c.le.filter(|b| !(n <= *b)) {
-            return Some(format!("Input should be less than or equal to {}", fmt_num(b)));
+            return Some(verr("less_than_equal", format!("Input should be less than or equal to {}", fmt_num(b))));
         }
         if let Some(b) = c.lt.filter(|b| !(n < *b)) {
-            return Some(format!("Input should be less than {}", fmt_num(b)));
+            return Some(verr("less_than", format!("Input should be less than {}", fmt_num(b))));
         }
     }
     let (len, is_str) = match v {
@@ -1096,22 +1169,22 @@ fn check_constraints(v: &Value, c: &Constraints) -> Option<String> {
     let s = |n: usize| if n == 1 { "" } else { "s" };
     if let Some(m) = c.min_len.filter(|m| len < *m) {
         return Some(if is_str {
-            format!("String should have at least {m} character{}", s(m))
+            verr("string_too_short", format!("String should have at least {m} character{}", s(m)))
         } else {
-            format!("List should have at least {m} item{} after validation", s(m))
+            verr("too_short", format!("List should have at least {m} item{} after validation, not {len}", s(m)))
         });
     }
     if let Some(m) = c.max_len.filter(|m| len > *m) {
         return Some(if is_str {
-            format!("String should have at most {m} character{}", s(m))
+            verr("string_too_long", format!("String should have at most {m} character{}", s(m)))
         } else {
-            format!("List should have at most {m} item{} after validation", s(m))
+            verr("too_long", format!("List should have at most {m} item{} after validation, not {len}", s(m)))
         });
     }
     None
 }
 
-fn choice_msg(c: &ChoiceKind) -> String {
+fn choice_msg(c: &ChoiceKind) -> VErr {
     let items: Vec<String> = c
         .values
         .iter()
@@ -1120,18 +1193,19 @@ fn choice_msg(c: &ChoiceKind) -> String {
             other => other.to_string(),
         })
         .collect();
-    match items.len() {
+    let msg = match items.len() {
         0 => "Input should be one of no values".into(),
         1 => format!("Input should be {}", items[0]),
         n => format!("Input should be {} or {}", items[..n - 1].join(", "), items[n - 1]),
-    }
+    };
+    (if c.factory.is_some() { "enum" } else { "literal_error" }, msg)
 }
 
-fn iso_msg(k: &IsoKind) -> String {
+fn iso_msg(k: &IsoKind) -> VErr {
     if k.date_only {
-        "Input should be a valid date in the format YYYY-MM-DD".into()
+        verr("date_from_datetime_parsing", "Input should be a valid date in the format YYYY-MM-DD")
     } else {
-        "Input should be a valid datetime (ISO 8601, e.g. 2026-12-19T09:30:00Z)".into()
+        verr("datetime_from_date_parsing", "Input should be a valid datetime (ISO 8601, e.g. 2026-12-19T09:30:00Z)")
     }
 }
 
@@ -1206,54 +1280,64 @@ fn valid_iso(s: &str, date_only: bool) -> bool {
     }
 }
 
-fn validate_json(kind: &Kind, v: &Value, loc: &mut Vec<String>, errs: &mut Vec<ValidationError>) {
+fn validate_json(kind: &Kind, v: &Value, loc: &mut Vec<Loc>, errs: &mut Vec<ValidationError>) {
     if errs.len() >= MAX_VALIDATION_ERRORS {
         return;
     }
-    let err = |loc: &Vec<String>, msg: &str, errs: &mut Vec<ValidationError>| {
+    let err = |loc: &Vec<Loc>, e: VErr, errs: &mut Vec<ValidationError>| {
         if errs.len() < MAX_VALIDATION_ERRORS {
-            errs.push(ValidationError { loc: loc.clone(), msg: msg.into() })
+            errs.push(ValidationError { loc: loc.clone(), input: if e.0 == "missing" { None } else { small_input(v) }, err: e })
         }
     };
     match kind {
         Kind::Any => {}
+        Kind::Dict => {
+            if !v.is_object() {
+                err(loc, verr("dict_type", "Input should be a valid dictionary"), errs)
+            }
+        }
+        Kind::Optional(inner) => {
+            if !v.is_null() {
+                validate_json(inner, v, loc, errs)
+            }
+        }
         Kind::Int => {
             if !(v.is_i64() || v.is_u64()) {
-                err(loc, "Input should be a valid integer", errs)
+                err(loc, verr("int_type", "Input should be a valid integer"), errs)
             }
         }
         Kind::Float => {
             if !v.is_number() {
-                err(loc, "Input should be a valid number", errs)
+                err(loc, verr("float_type", "Input should be a valid number"), errs)
             }
         }
         Kind::Str => {
             if !v.is_string() {
-                err(loc, "Input should be a valid string", errs)
+                err(loc, verr("string_type", "Input should be a valid string"), errs)
             }
         }
         Kind::Bool => {
             if !v.is_boolean() {
-                err(loc, "Input should be a valid boolean", errs)
+                err(loc, verr("bool_type", "Input should be a valid boolean"), errs)
             }
         }
         Kind::List(inner) => match v.as_array() {
             Some(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    loc.push(i.to_string());
+                    loc.push(Loc::Index(i));
                     validate_json(inner, item, loc, errs);
                     loc.pop();
                 }
             }
-            None => err(loc, "Input should be a valid list", errs),
+            None => err(loc, verr("list_type", "Input should be a valid list"), errs),
         },
         Kind::Iso(k) => match v.as_str() {
             Some(s) if valid_iso(s, k.date_only) => {}
-            _ => err(loc, &iso_msg(k), errs),
+            _ => err(loc, iso_msg(k), errs),
         },
         Kind::Choice(c) => {
             if !c.values.iter().any(|x| x == v) {
-                err(loc, &choice_msg(c), errs)
+                err(loc, choice_msg(c), errs)
             }
         }
         Kind::Constrained(inner, c) => {
@@ -1261,24 +1345,23 @@ fn validate_json(kind: &Kind, v: &Value, loc: &mut Vec<String>, errs: &mut Vec<V
             validate_json(inner, v, loc, errs);
             if errs.len() == before {
                 if let Some(msg) = check_constraints(v, c) {
-                    err(loc, &msg, errs)
+                    err(loc, msg, errs)
                 }
             }
         }
         Kind::Model(m) => match v.as_object() {
             Some(obj) => {
                 for f in &m.fields {
-                    loc.push(f.name.clone());
+                    loc.push(Loc::Key(f.name.clone()));
                     match obj.get(&f.name) {
-                        Some(fv) if !(fv.is_null() && !f.required) => validate_json(&f.kind, fv, loc, errs),
-                        Some(_) => {}
-                        None if f.required => err(loc, "Field required", errs),
+                        Some(fv) => validate_json(&f.kind, fv, loc, errs),
+                        None if f.required => err(loc, verr("missing", "Field required"), errs),
                         None => {}
                     }
                     loc.pop();
                 }
             }
-            None => err(loc, "Input should be a valid object", errs),
+            None => err(loc, verr("model_attributes_type", "Input should be a valid dictionary or object to extract fields from"), errs),
         },
     }
 }
@@ -1387,6 +1470,7 @@ fn typed_to_py<'py>(py: Python<'py>, kind: &Kind, v: &Value) -> PyResult<Bound<'
             None => json_to_py(py, v),
         },
         (Kind::Constrained(inner, _), _) => typed_to_py(py, inner, v),
+        (Kind::Optional(inner), v) if !v.is_null() => typed_to_py(py, inner, v),
         _ => json_to_py(py, v),
     }
 }
@@ -1453,6 +1537,9 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
         if let Some(v) = d.get_item("_value_")? {
             return write_json(&v, out, depth + 1); // Enum member: its value
         }
+        if needs_dump(obj)? {
+            return write_json(&py_encode(obj)?, out, depth + 1);
+        }
         out.push(b'{');
         let mut first = true;
         for (k, v) in d.iter() {
@@ -1480,12 +1567,35 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
         };
         serde_json::to_writer(&mut *out, text.as_ref()).map_err(to_pyerr)?;
     } else {
-        return Err(PyValueError::new_err(format!(
-            "cannot encode {} as JSON",
-            obj.get_type().name()?
-        )));
+        // UUID, Decimal, set, Path...: salama._encode gives a plain value or raises
+        return write_json(&py_encode(obj)?, out, depth + 1);
     }
     Ok(())
+}
+
+/// salama._encode(obj)
+fn py_encode<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    static F: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+    let py = obj.py();
+    let f = F.get_or_try_init(py, || Ok::<_, PyErr>(py.import("salama")?.getattr("_encode")?.unbind()))?;
+    f.bind(py).call1((obj,))
+}
+
+/// Is this a pydantic model whose JSON is not just its fields (aliases, computed fields,
+/// serializers)? Asked from Python once per class and thread.
+fn needs_dump(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    thread_local! {
+        // the class is kept alive, so its address stays its own
+        static SEEN: std::cell::RefCell<HashMap<usize, (Py<PyAny>, bool)>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let ty = obj.get_type();
+    let key = ty.as_ptr() as usize;
+    if let Some(v) = SEEN.with(|m| m.borrow().get(&key).map(|x| x.1)) {
+        return Ok(v);
+    }
+    let v: bool = obj.py().import("salama")?.getattr("_needs_dump")?.call1((&ty,))?.extract()?;
+    SEEN.with(|m| m.borrow_mut().insert(key, (ty.into_any().unbind(), v)));
+    Ok(v)
 }
 
 fn itoa_fmt(v: i64) -> String {
@@ -1564,15 +1674,31 @@ fn json_error(status: StatusCode, detail: &str) -> Resp {
     respond(status, "application/json", body)
 }
 
+fn error_list(errs: Vec<ValidationError>) -> Value {
+    errs.into_iter()
+        .map(|e| {
+            let loc: Vec<Value> = e
+                .loc
+                .into_iter()
+                .map(|l| match l {
+                    Loc::Key(k) => Value::String(k),
+                    Loc::Index(i) => Value::from(i),
+                })
+                .collect();
+            let mut o = serde_json::json!({ "type": e.err.0, "loc": loc, "msg": e.err.1 });
+            if let Some(v) = e.input {
+                o["input"] = v;
+            }
+            o
+        })
+        .collect()
+}
+
 fn validation_response(errs: Vec<ValidationError>) -> Resp {
-    let detail: Vec<Value> = errs
-        .into_iter()
-        .map(|e| serde_json::json!({ "type": "validation_error", "loc": e.loc, "msg": e.msg }))
-        .collect();
     respond(
         StatusCode::UNPROCESSABLE_ENTITY,
         "application/json",
-        serde_json::json!({ "detail": detail }).to_string(),
+        serde_json::json!({ "detail": error_list(errs) }).to_string(),
     )
 }
 
@@ -1637,7 +1763,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request {
+    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request || app.on_invalid.is_some() {
         req.headers()
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
@@ -1650,7 +1776,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let (method, query_string) = if route.needs_request {
+    let (method, query_string) = if route.needs_request || app.on_invalid.is_some() {
         (req.method().as_str().to_owned(), req.uri().query().unwrap_or("").to_owned())
     } else {
         (String::new(), String::new())
@@ -1673,14 +1799,18 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         Bytes::new()
     };
+    let mut bad_json = None;
     let body: Option<Value> = if route.needs_body {
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) => Some(v),
+            Err(_) if bytes.is_empty() => None, // no body: each parameter is missing or has its default
             Err(e) => {
-                return Ok(validation_response(vec![ValidationError {
+                bad_json = Some(ValidationError {
                     loc: vec!["body".into()],
-                    msg: format!("JSON decode error: {e}"),
-                }]))
+                    err: verr("json_invalid", format!("JSON decode error: {e}")),
+                    input: None,
+                });
+                None
             }
         }
     } else {
@@ -1690,58 +1820,91 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     // Validate everything before touching Python.
     let mut errs = Vec::new();
     let mut values = Vec::with_capacity(route.params.len());
-    let body_params = route.params.iter().filter(|p| p.source == Source::Body).count();
+    let body_ok = bad_json.is_none();
+    errs.extend(bad_json);
+    let embedded = route.params.iter().filter(|p| p.source == Source::Body).count() > 1
+        || route.params.iter().any(|p| p.embed);
     for p in &route.params {
-        let raw: Option<Result<Value, String>> = match p.source {
+        let raw: Option<Result<Value, VErr>> = match p.source {
             Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| coerce_str(&p.kind, v)),
             Source::Query if route.needs_query_multi && is_list(&p.kind) => {
-                query_multi.get(&p.name).map(|vals| coerce_query_list(&p.kind, vals, &p.name, &mut errs))
+                query_multi.get(&p.wire).map(|vals| coerce_query_list(&p.kind, vals, &p.wire, &mut errs))
             }
-            Source::Query => query.get(&p.name).map(|v| coerce_str(&p.kind, v)),
-            Source::Header => headers.get(&p.name).map(|v| coerce_str(&p.kind, v)),
+            Source::Query => query.get(&p.wire).map(|v| coerce_str(&p.kind, v)),
+            Source::Header => headers.get(&p.header_key).map(|v| coerce_str(&p.kind, v)),
+            Source::Cookie => headers
+                .get("cookie")
+                .and_then(|c| cookie_pairs(c).find(|(k, _)| *k == p.wire))
+                .map(|(_, v)| coerce_str(&p.kind, v)),
             Source::Request => {
                 values.push(Val::Request);
                 continue;
             }
             Source::Body => {
-                let b = body.as_ref().unwrap();
                 // single body param = whole body (FastAPI default); several = embedded by name
-                let v = if body_params == 1 { Some(b) } else { b.get(&p.name) };
-                v.map(|v| {
-                    let mut loc = vec!["body".to_owned()];
-                    if body_params > 1 {
-                        loc.push(p.name.clone());
+                let v = body.as_ref().and_then(|b| if embedded { b.get(&p.wire) } else { Some(b) });
+                match v {
+                    // `null` for a whole optional body is the same as no body
+                    Some(Value::Null) if !embedded && !p.required => None,
+                    Some(v) => {
+                        let mut loc: Vec<Loc> = vec!["body".into()];
+                        if embedded {
+                            loc.push(p.wire.as_str().into());
+                        }
+                        let before = errs.len();
+                        validate_json(&p.kind, v, &mut loc, &mut errs);
+                        Some(if errs.len() == before { Ok(v.clone()) } else { Err(verr("", "")) })
                     }
-                    let before = errs.len();
-                    validate_json(&p.kind, v, &mut loc, &mut errs);
-                    if errs.len() == before { Ok(v.clone()) } else { Err(String::new()) }
-                })
+                    None => None,
+                }
             }
         };
         let src = match p.source {
             Source::Path => "path",
             Source::Query => "query",
             Source::Header => "header",
+            Source::Cookie => "cookie",
             Source::Body => "body",
             Source::Request => "request",
         };
         match raw {
             Some(Ok(v)) => values.push(Val::Json(v)),
-            Some(Err(msg)) => {
-                if !msg.is_empty() {
-                    errs.push(ValidationError { loc: vec![src.into(), p.name.clone()], msg });
+            Some(Err(err)) => {
+                if !err.0.is_empty() {
+                    let sent = match p.source {
+                        Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| v),
+                        Source::Query => query.get(&p.wire),
+                        _ => None,
+                    };
+                    let input = sent.and_then(|v| small_input(&Value::String(v.clone())));
+                    errs.push(ValidationError { loc: vec![src.into(), p.wire.as_str().into()], err, input });
                 }
                 values.push(Val::Missing);
             }
+            None if p.source == Source::Body && !body_ok => values.push(Val::Missing), // already reported
             None if p.required => {
-                errs.push(ValidationError { loc: vec![src.into(), p.name.clone()], msg: "Field required".into() });
+                let mut loc: Vec<Loc> = vec![src.into()];
+                if p.source != Source::Body || embedded {
+                    loc.push(p.wire.as_str().into());
+                }
+                errs.push(ValidationError { loc, err: verr("missing", "Field required"), input: None });
                 values.push(Val::Missing);
             }
             None => values.push(Val::Missing),
         }
     }
     if !errs.is_empty() {
-        return Ok(validation_response(errs));
+        let Some(hook) = &app.on_invalid else { return Ok(validation_response(errs)) };
+        let d = Arc::new(ReqData { method, path, query: query_string, headers: raw_headers, path_params, body: bytes, ws: None });
+        return Ok(tokio::task::block_in_place(|| {
+            Python::attach(|py| {
+                let call = || -> PyResult<Resp> {
+                    let out = hook.bind(py).call1((Py::new(py, PyRequest { d })?, json_to_py(py, &error_list(errs))?))?;
+                    encode_result(&out)
+                };
+                call().unwrap_or_else(|e| error_response(py, e))
+            })
+        }));
     }
 
     let ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
@@ -1842,6 +2005,39 @@ async fn not_found(app: &App, req: &Request<Incoming>) -> Resp {
     if !app.statics.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
         if let Some(r) = serve_static(app, req).await {
             return r;
+        }
+    }
+    let path = req.uri().path();
+    let mut allow: Vec<&str> = app
+        .routers
+        .iter()
+        .filter(|(m, r)| **m != *ws::WS_METHOD && r.at(path).is_ok())
+        .map(|(m, _)| m.as_str())
+        .collect();
+    if !allow.is_empty() {
+        allow.sort_unstable();
+        let mut r = json_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+        if let Ok(v) = HeaderValue::from_str(&allow.join(", ")) {
+            r.headers_mut().insert(hyper::header::ALLOW, v);
+        }
+        return r;
+    }
+    // `/items` <-> `/items/`, like FastAPI. Not for `//host...`: a browser would leave the site.
+    if path.len() > 1 && !path.starts_with("//") && !path.contains('\\') {
+        let other = match path.strip_suffix('/') {
+            Some(p) => p.to_owned(),
+            None => format!("{path}/"),
+        };
+        if app.routers.iter().any(|(m, r)| *m != *ws::WS_METHOD && r.at(&other).is_ok()) {
+            let to = match req.uri().query() {
+                Some(q) => format!("{other}?{q}"),
+                None => other,
+            };
+            if let Ok(v) = HeaderValue::from_str(&to) {
+                let mut r = respond(StatusCode::TEMPORARY_REDIRECT, "text/plain; charset=utf-8", Bytes::new());
+                r.headers_mut().insert(hyper::header::LOCATION, v);
+                return r;
+            }
         }
     }
     json_error(StatusCode::NOT_FOUND, "Not Found")
@@ -2109,7 +2305,7 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
         let content = out.getattr("content")?;
         if let Ok(s) = content.cast::<PyString>() {
             (s.to_str()?.as_bytes().to_vec(), "text/plain; charset=utf-8")
-        } else if content.is_none() && status == StatusCode::NO_CONTENT {
+        } else if content.is_none() && (status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED) {
             (Vec::new(), "text/plain; charset=utf-8")
         } else {
             let mut buf = Vec::with_capacity(128);
@@ -2134,6 +2330,13 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             let value = HeaderValue::from_str(v.str()?.to_str()?)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             r.headers_mut().insert(name, value);
+        }
+    }
+    // Response.set_cookie(): one Set-Cookie header each
+    if let Ok(cookies) = out.getattr("_cookies").and_then(|c| c.extract::<Vec<String>>()) {
+        for c in cookies {
+            let v = HeaderValue::from_str(&c).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            r.headers_mut().append(SET_COOKIE, v);
         }
     }
     Ok(r)
@@ -2236,9 +2439,24 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
     }
 }
 
+/// Stops a `serve()` running in another thread (salama.testclient).
+#[pyclass(frozen)]
+struct StopHandle(Arc<std::sync::atomic::AtomicBool>);
+
+#[pymethods]
+impl StopHandle {
+    #[new]
+    fn new() -> Self {
+        StopHandle(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+    fn stop(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// serve(routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000)))]
+#[pyo3(signature = (routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), on_invalid = None, stop = None))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
@@ -2253,8 +2471,12 @@ fn serve(
     statics: Vec<StaticSpec>,
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
+    on_invalid: Option<Py<PyAny>>,
+    stop: Option<Py<StopHandle>>,
 ) -> PyResult<()> {
-    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits)?);
+    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, on_invalid)?);
+    let stop = stop.map(|h| h.get().0.clone());
+    let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
     // Takes ownership of an already listening socket (the caller must detach() it).
     let inherited = match fd {
         None => None,
@@ -2291,7 +2513,11 @@ fn serve(
         let result = rt.block_on(async move {
             let server = tokio::spawn(serve_loop(app, addr, inherited));
             loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(tick).await;
+                if stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                    server.abort();
+                    return Ok(());
+                }
                 if server.is_finished() {
                     return match server.await {
                         Ok(Ok(())) => Ok(()),
@@ -2331,5 +2557,6 @@ fn salama_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pg::PgConn>()?;
     m.add_class::<pg::PgPool>()?;
     m.add_class::<PyRequest>()?;
+    m.add_class::<StopHandle>()?;
     Ok(())
 }
