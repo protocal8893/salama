@@ -63,18 +63,21 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           set -e
+          failed=""
           for py in 3.14 3.14t; do
             echo "::group::tests on Python $py"
             rm -rf .venv-test
             uv venv -p "$py" .venv-test
             if [ -f .venv-test/Scripts/python.exe ]; then PY=.venv-test/Scripts/python.exe; else PY=.venv-test/bin/python; fi
             uv pip install -p "$PY" --no-index --find-links dist salama
-            uv pip install -p "$PY" pydantic asyncpg httpx
+            uv pip install -p "$PY" pydantic asyncpg httpx websockets
             # run from another folder so `import salama` cannot pick up the source tree
-            (cd tests && "../$PY" test_app.py)
+            # a failure on one Python must not hide the results of the other
+            (cd tests && "../$PY" test_app.py) || failed="$failed $py"
             "$PY" -m salama --version
             echo "::endgroup::"
           done
+          if [ -n "$failed" ]; then echo "tests failed on Python:$failed"; exit 1; fi
 
   sdist:
     runs-on: ubuntu-latest

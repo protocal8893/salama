@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1527,6 +1528,13 @@ def main() -> None:
         ok = got == expected
         failures += not ok
         print(f"{'PASS' if ok else 'FAIL'} {name}" + ("" if ok else f"\n   got:      {got!r}\n   expected: {expected!r}"))
+        if not ok:
+            annotate(f"FAIL {name}\ngot: {got!r}\nexpected: {expected!r}")
+
+    def annotate(text: str) -> None:  # GitHub shows it on the run's summary page, no need to open the log
+        if os.environ.get("GITHUB_ACTIONS"):
+            text = f"{text}\n(Python {sys.version.split()[0]}{"" if getattr(sys, "_is_gil_enabled", lambda: True)() else "t"})"[:3000]
+            print("::error::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
 
     def database(check) -> None:
         if have_postgres():
@@ -1544,7 +1552,13 @@ def main() -> None:
                 "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
-        sections[name](check)
+        try:
+            sections[name](check)
+        except Exception as e:  # one broken section must not hide the results of the others
+            failures += 1
+            print(f"FAIL section {name} stopped")
+            traceback.print_exc(file=sys.stdout)
+            annotate(f"section {name} stopped: {type(e).__name__}: {e}")
 
     print("all passed" if not failures else f"{failures} failed")
     sys.exit(1 if failures else 0)
