@@ -1039,6 +1039,11 @@ impl PyRequest {
     fn base_url(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.make_url(py, "/", "")
     }
+    /// The URL of a route: `request.url_for("item", item_id=5)`; the name is that of the function, or `name=`.
+    #[pyo3(signature = (name, /, **path_params))]
+    fn url_for(&self, py: Python<'_>, name: &str, path_params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
+        self.d.app.py_app.call_method1(py, "_url_for", (self.base_url(py)?, name, path_params))
+    }
 
     #[getter]
     fn method(&self) -> &str {

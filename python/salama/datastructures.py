@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
-__all__ = ["URL", "Address", "FormData", "State", "UploadFile"]
+__all__ = ["URL", "Address", "FormData", "State", "URLPath", "UploadFile"]
 
 
 def __getattr__(name: str) -> Any:
@@ -79,6 +79,22 @@ class URL:
     def __repr__(self) -> str:
         url = self.replace(password="********") if self.password else self
         return f"URL({str(url)!r})"
+
+
+class URLPath(str):
+    """What `app.url_path_for()` returns: the path, and whether it is a "websocket" one."""
+
+    protocol: str
+
+    def __new__(cls, path: str, protocol: str = "http") -> "URLPath":
+        self = super().__new__(cls, path)
+        self.protocol = protocol
+        return self
+
+    def make_absolute_url(self, base_url: str | URL) -> URL:
+        base = URL(str(base_url))
+        scheme = ("ws" if self.protocol == "websocket" else "http") + ("s" if base.is_secure else "")
+        return URL(f"{scheme}://{base.netloc}{base.path.rstrip('/')}{self}")
 
 
 class State:

@@ -52,6 +52,8 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `Depends(...)`, nested, with `yield`, cached per request | same |
 | `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | same names |
 | `request.url`, `base_url`, `client`, `state`, `app`, and `app.state`; also on `WebSocket` | same |
+| `request.url_for("item", item_id=5)`, `app.url_path_for()`, `name=` of a route or of `mount()` | same; values are percent-encoded, so a link with a space or Thai text works |
+| `TestClient.websocket_connect()`, `WebSocketException` | same |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` with `status_code` and `headers` | same |
 | `@app.middleware("http")` with `(request, call_next)` | same signature |
 | `/docs` and `/openapi.json` | same |
@@ -190,8 +192,7 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 ## 5. Not available yet
 
 HTTP/2, TLS (put a proxy such as nginx or Caddy in front),
-ASGI middleware and sub-applications,
-WebSockets in `TestClient`, and `request.url_for()`.
+and ASGI middleware and sub-applications.
 
 ## 6. Workers or threads?
 

@@ -25,6 +25,7 @@ import asyncio
 import collections
 import dataclasses
 import datetime
+import difflib
 import enum
 import functools
 import html
@@ -45,11 +46,12 @@ import traceback
 import json as _json
 import types
 import typing
+from urllib.parse import quote as _quote
 from pathlib import Path as _FsPath
 from typing import Any, Callable
 
 from . import salama_core, status
-from .datastructures import URL, Address, AppState, State, _STARTING
+from .datastructures import URL, Address, AppState, State, URLPath, _STARTING
 from .salama_core import Request
 from .images import image_url, img_tag
 
@@ -62,7 +64,7 @@ except Exception:  # running from a source checkout
 
 __all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Transaction", "Loader", "PgError", "DatabaseUnavailable", "RawJSON", "Query", "Header", "Depends", "Request", "Response", "JSONResponse", "PlainTextResponse",
            "StreamingResponse", "EventSourceResponse", "ProxyStream", "format_sse",
-           "WebSocket", "WebSocketDisconnect", "publish", "topics", "websocket_stats",
+           "WebSocket", "WebSocketDisconnect", "WebSocketException", "NoMatchFound", "publish", "topics", "websocket_stats",
            "HTMLResponse", "SalamaError", "HTTPException", "APIRouter", "Path",
            "Body", "Cookie", "Form", "File", "UploadFile", "FormData", "Security", "SecurityScopes", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
 
@@ -558,6 +560,23 @@ class WebSocketDisconnect(Exception):
         self.code, self.reason = code, reason
 
 
+class WebSocketException(Exception):
+    """Raise it in a websocket handler or its dependencies to close the connection with `code`
+    (before accept(): to refuse it, HTTP 403)."""
+
+    def __init__(self, code: int, reason: str | None = None):
+        super().__init__(f"{code}{': ' + reason if reason else ''}")
+        self.code, self.reason = code, reason or ""
+
+
+class NoMatchFound(Exception):
+    """url_for() / url_path_for(): no route has this name and these path parameters."""
+
+
+# for salama.testclient: Sec-WebSocket-Key -> what happened to that connection
+_WS_WATCH: dict[str, Any] = {}
+
+
 class WebSocket:
     """A WebSocket connection, as given to an `@app.websocket` handler (like FastAPI's).
 
@@ -588,6 +607,9 @@ class WebSocket:
     state = property(lambda self: self._req.state)
     cookies = property(lambda self: self._req.cookies)
 
+    def url_for(self, name: str, /, **path_params: Any) -> URL:
+        return self._req.url_for(name, **path_params)
+
     def __repr__(self) -> str:
         return f"<WebSocket {self.url_path} #{self._c.id()}>"
 
@@ -601,6 +623,8 @@ class WebSocket:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         """Close the connection. Before accept(): refuse it (the client gets HTTP 403)."""
+        if _WS_WATCH and (w := _WS_WATCH.get(self.headers.get("sec-websocket-key", ""))) is not None:
+            w.closed = (code, reason)
         self._c.close(code, reason)
 
     async def _recv(self):
@@ -2244,6 +2268,7 @@ class Salama(_RouteMethods):
         self._cache_limits = (int(cache_max_bytes), int(cache_entry_max_bytes))
         self.version = version
         self._routes: list[tuple] = []
+        self._names: list[tuple[str, str, str]] = []  # (name, path, "http" or "websocket"), for url_for
         self._loop_startup: list[Callable] = []
         self._loop_shutdown: list[Callable] = []
         self._startup: list[Callable] = []
@@ -2370,6 +2395,7 @@ class Salama(_RouteMethods):
                 raise SalamaError(f"{fn.__name__}(): the path {path!r} has {{{missing}}} but the function has no "
                                 f"parameter '{missing}'; add `{missing}: str` (or int) to {fn.__name__}()")
             self._routes.append(built)
+            self._names.append((name or fn.__name__, path, "http"))
             self._rebuild[(method.upper(), path)] = build
             self._meta[(method.upper(), path)] = meta
             return fn
@@ -2420,13 +2446,19 @@ class Salama(_RouteMethods):
 
             async def ws_handler(**kw):
                 for n in ws_names:
-                    kw[n] = WebSocket(kw[n])
+                    ws = kw[n] = WebSocket(kw[n])
                 try:
                     await handler(**kw)
                 except WebSocketDisconnect:  # the client left: a normal end, as in Starlette
                     pass
+                except WebSocketException as e:
+                    await ws.close(e.code, e.reason)
+                finally:
+                    if _WS_WATCH and (w := _WS_WATCH.get(ws.headers.get("sec-websocket-key", ""))) is not None:
+                        w.done.set()
 
             self._routes.append(("WEBSOCKET", path, ws_handler, plan, True, fn.__name__))
+            self._names.append((name or fn.__name__, path, "websocket"))
             self._meta[("WEBSOCKET", path)] = {"tags": [], "summary": None, "status_code": 101, "response": None,
                                                "doc": inspect.getdoc(fn), "cache": 0.0, "vary": [], "ws": spec}
             return fn
@@ -2472,6 +2504,35 @@ class Salama(_RouteMethods):
             raise SalamaError(f"mount({path!r}): only StaticFiles (from salama.staticfiles) can be mounted; "
                               f"for a group of routes use APIRouter and app.include_router")
         self.mount_static(path, folder)
+        if name:
+            self._names.append((name, "/" + path.strip("/") + ("/" if path.strip("/") else "") + "{path:path}", "http"))
+
+    def url_path_for(self, name: str, /, **path_params: Any) -> URLPath:
+        """The path of a route by its name (`name=`, else the function's): `app.url_path_for("item", item_id=5)`.
+        Values are percent-encoded. `mount(..., name="static")`: `url_path_for("static", path="app.css")`."""
+        wanted = []
+        for route, path, protocol in self._names:
+            if route != name:
+                continue
+            params = _PATH_PARAM.findall(path)
+            if set(params) != path_params.keys():
+                wanted.append(f"({', '.join(params)})")
+                continue
+            rest = set(_REST_PARAM.findall(path))
+
+            def fill(m: re.Match) -> str:
+                value = str(path_params[m[1]])
+                if m[1] in rest:
+                    return _quote(value.lstrip("/"), safe="/~!$&'()*+,;=:@")
+                if not value:
+                    raise ValueError(f"url for {name!r}: {m[1]} is empty, and no route matches an empty part")
+                return _quote(value, safe="~!$&'()*+,;=:@")
+            return URLPath(_PATH_PARAM.sub(fill, path), protocol)
+        if wanted:
+            raise NoMatchFound(f"{name!r} takes the path parameters {' or '.join(dict.fromkeys(wanted))}, "
+                               f"not ({', '.join(path_params)})")
+        close = difflib.get_close_matches(name, [n for n, *_ in self._names], 1)
+        raise NoMatchFound(f"no route is named {name!r}{f'; did you mean {close[0]!r}?' if close else ''}")
 
     def on_event(self, event: str) -> Callable[[Callable], Callable]:
         """`@app.on_event("startup")` / `("shutdown")`, once per process. New code: use lifespan=."""
@@ -3235,6 +3296,9 @@ class Salama(_RouteMethods):
         if m is None or int(m[1] or 0) > 65535:  # missing or nonsense
             host = self._server
         return URL(f"{scheme}://{host}{path}{'?' if query else ''}{query}")
+
+    def _url_for(self, base_url: URL, name: str, path_params: dict | None) -> URL:
+        return self.url_path_for(name, **(path_params or {})).make_absolute_url(base_url)
 
     _address = staticmethod(Address)
 

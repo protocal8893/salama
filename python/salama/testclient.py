@@ -10,21 +10,32 @@
 
 The app runs in this process, behind the real Rust server on a free local port, so tests see
 exactly what users get. It starts at the first request; `with TestClient(app) as client:` also
-runs the shutdown code at the end of the block. Changing `app.dependency_overrides` restarts it."""
+runs the shutdown code at the end of the block. Changing `app.dependency_overrides` restarts it.
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text("hi")
+        assert ws.receive_text() == "hi"
+"""
 from __future__ import annotations
 
 import atexit
+import base64
+import http.client
+import json
+import os
 import socket
+import struct
 import threading
+from typing import Any
 
 try:
     import httpx
 except ImportError:
     raise ImportError("salama.testclient needs httpx: pip install httpx") from None
 
-from . import _listen, salama_core
+from . import WebSocketDisconnect, _WS_WATCH, _listen, salama_core
 
-__all__ = ["TestClient"]
+__all__ = ["TestClient", "WebSocketDenialResponse", "WebSocketTestSession"]
 
 
 class _Server:
@@ -106,8 +117,199 @@ class TestClient(httpx.Client):
         self._stop()
         atexit.unregister(self._stop)
 
-    def websocket_connect(self, *_a, **_kw):
-        raise NotImplementedError("TestClient cannot open WebSockets yet; run the app and use the `websockets` package")
+    def websocket_connect(self, url: str, subprotocols: list[str] | None = None, *, params: Any = None,
+                          headers: dict | None = None, cookies: dict | None = None, **_ignored) -> "WebSocketTestSession":
+        """`with client.websocket_connect("/ws") as ws:` then ws.send_text / send_bytes / send_json,
+        ws.receive_text / receive_bytes / receive_json and ws.close. A refused or closed connection
+        raises WebSocketDisconnect (with .code); waiting longer than the client's timeout, TimeoutError."""
+        request = self.build_request("GET", url, params=params, headers=headers, cookies=cookies)
+        return WebSocketTestSession(self, request, list(subprotocols or []))
+
+
+class WebSocketDenialResponse(httpx.Response, WebSocketDisconnect):
+    """The app answered the WebSocket request with an HTTP error instead (its status_code, json()...)."""
+
+    code = 1006
+    reason = ""
+
+
+class _Watch:
+    """Filled in by the app for one test connection: a refusal's close code never reaches a client."""
+
+    def __init__(self) -> None:
+        self.closed: tuple[int, str] | None = None
+        self.done = threading.Event()
+
+
+class WebSocketTestSession:
+    """A real WebSocket connection to the test server."""
+
+    def __init__(self, client: TestClient, request: httpx.Request, subprotocols: list[str]):
+        self._client, self._request, self._subprotocols = client, request, subprotocols
+        self._timeout = client.timeout.read
+        self._key = base64.b64encode(os.urandom(16)).decode()
+        self._watch = _Watch()
+        self._sock: socket.socket | None = None
+        self._closing = False
+        self._end: tuple[int, str] | None = None
+        self.accepted_subprotocol: str | None = None
+        self.extra_headers: list[tuple[bytes, bytes]] = []
+
+    def __enter__(self) -> "WebSocketTestSession":
+        port = self._client._port()
+        _WS_WATCH[self._key] = self._watch
+        try:
+            self._sock = socket.create_connection(("127.0.0.1", port), self._timeout)
+            self._in = self._sock.makefile("rb")
+            self._handshake()
+        except BaseException:
+            self._drop()
+            raise
+        return self
+
+    def _handshake(self) -> None:
+        r = self._request
+        own = {b"connection": b"Upgrade", b"upgrade": b"websocket", b"sec-websocket-version": b"13",
+               b"sec-websocket-key": self._key.encode()}
+        if self._subprotocols:
+            own[b"sec-websocket-protocol"] = ", ".join(self._subprotocols).encode()
+        lines = [(k, v) for k, v in r.headers.raw if k.lower() not in own] + list(own.items())
+        self._sock.sendall(b"GET " + r.url.raw_path + b" HTTP/1.1\r\n" + b"".join(b"%s: %s\r\n" % kv for kv in lines) + b"\r\n")
+        try:
+            status = int(self._in.readline().split()[1])
+            headers = http.client.parse_headers(self._in).items()
+        except TimeoutError:
+            raise TimeoutError(f"{r.url.path}: the handler did not accept() the WebSocket within {self._timeout} s") from None
+        except IndexError:
+            raise WebSocketDisconnect(1006, "the server closed the connection") from None
+        if status != 101:
+            length = dict((k.lower(), v) for k, v in headers).get("content-length")
+            body = self._in.read(int(length) if length else -1)
+            if status == 403 and self._watch.closed:
+                raise WebSocketDisconnect(*self._watch.closed)
+            raise WebSocketDenialResponse(status, headers=headers, content=body, request=r)
+        reply = httpx.Response(status, headers=headers, request=r)
+        self._client.cookies.extract_cookies(reply)
+        self.accepted_subprotocol = reply.headers.get("sec-websocket-protocol")
+        standard = (b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol", b"date")
+        self.extra_headers = [(k.lower(), v) for k, v in reply.headers.raw if k.lower() not in standard]
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            if self._end is None:
+                self.close(1000)
+                self._sock.settimeout(5)
+                while self._end is None:
+                    self._message()
+            self._watch.done.wait(2)  # what the handler does after the disconnect is done when the block ends
+        except OSError:
+            pass
+        finally:
+            self._drop()
+
+    def _drop(self) -> None:
+        _WS_WATCH.pop(self._key, None)
+        if self._sock is not None:
+            self._in.close()
+            self._sock.close()
+
+    # -- frames ---------------------------------------------------------------
+    def _write(self, op: int, data: bytes) -> None:
+        n, mask = len(data), os.urandom(4)
+        head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n) if n < 65536
+                                     else b"\xff" + struct.pack(">Q", n))
+        key = (mask * (n // 4 + 1))[:n]
+        body = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
+        self._sock.sendall(head + mask + body)
+
+    def _read(self, n: int) -> bytes:
+        data = self._in.read(n)
+        if len(data) < n:
+            raise ConnectionResetError
+        return data
+
+    def _message(self) -> dict:
+        whole, kind = b"", 0
+        while True:
+            try:
+                first, n = self._read(2)
+                if n >= 126:
+                    n = int.from_bytes(self._read(2 if n == 126 else 8), "big")
+                data = self._read(n)
+            except TimeoutError:
+                raise
+            except OSError:
+                return self._ended(1006, "")
+            op = first & 15
+            if op == 8:
+                code = int.from_bytes(data[:2], "big") if data else 1005
+                if not self._closing:
+                    self._closing = True
+                    try:
+                        self._write(8, data[:2])
+                    except OSError:
+                        pass
+                return self._ended(code, data[2:].decode())
+            if op == 9:
+                self._write(10, data)
+            elif op != 10:
+                kind = op or kind
+                whole += data
+                if first & 0x80:
+                    return {"type": "websocket.send", **({"text": whole.decode()} if kind == 1 else {"bytes": whole})}
+
+    def _ended(self, code: int, reason: str) -> dict:
+        self._end = (code, reason)
+        return {"type": "websocket.close", "code": code, "reason": reason}
+
+    # -- as in Starlette ------------------------------------------------------
+    def send(self, message: dict) -> None:
+        if message.get("type") == "websocket.disconnect":
+            self.close(message.get("code", 1000), message.get("reason"))
+        elif message.get("text") is not None:
+            self.send_text(message["text"])
+        else:
+            self.send_bytes(message["bytes"])
+
+    def send_text(self, data: str) -> None:
+        self._write(1, data.encode())
+
+    def send_bytes(self, data: bytes) -> None:
+        self._write(2, bytes(data))
+
+    def send_json(self, data: Any, mode: str = "text") -> None:
+        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
+        self._write(1 if mode == "text" else 2, text)
+
+    def close(self, code: int = 1000, reason: str | None = None) -> None:
+        if not self._closing:
+            self._closing = True
+            self._write(8, struct.pack(">H", code) + (reason or "").encode())
+
+    def receive(self) -> dict:
+        if self._end is not None:
+            return self._ended(*self._end)
+        try:
+            return self._message()
+        except TimeoutError:
+            raise TimeoutError(f"{self._request.url.path}: no WebSocket message within {self._timeout} s "
+                               f"(TestClient(app, timeout=...) changes this)") from None
+
+    def _receive(self) -> dict:
+        m = self.receive()
+        if m["type"] == "websocket.close":
+            raise WebSocketDisconnect(m["code"], m["reason"])
+        return m
+
+    def receive_text(self) -> str:
+        return self._receive()["text"]
+
+    def receive_bytes(self) -> bytes:
+        return self._receive()["bytes"]
+
+    def receive_json(self, mode: str = "text") -> Any:
+        m = self._receive()
+        return json.loads(m["text"] if mode == "text" else m["bytes"])
 
 
 class _Transport(httpx.BaseTransport):

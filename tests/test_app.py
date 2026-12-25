@@ -1307,6 +1307,83 @@ def request_tests(check) -> None:
         check("request: app.state after a restart", c.get("/sync").json(), ["open"])
 
 
+def links_tests(check) -> None:
+    """request.url_for / app.url_path_for and TestClient.websocket_connect."""
+    from salama import NoMatchFound, Salama, WebSocket, WebSocketDisconnect
+    app = Salama()
+
+    @app.get("/i/{x}/{y}")
+    def item(x: str, y: int):
+        return [x, y]
+
+    @app.get("/f/{p:path}", name="file")
+    def file(p: str):
+        return [p]
+
+    def error(fn):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            return f"{type(e).__name__}: {e}"
+    odd = "a b/c?d#e%\u0e01&\\"
+    urls = [app.url_path_for("item", x=odd, y=1), app.url_path_for("file", p="/a b/c?.txt")]
+    check("links: values are percent-encoded", urls, ["/i/a%20b%2Fc%3Fd%23e%25%E0%B8%81&%5C/1", "/f/a%20b/c%3F.txt"])
+    check("links: wrong parameters", error(lambda: app.url_path_for("item", x=1)), "NoMatchFound: 'item' takes the path parameters (x, y), not (x)")
+    check("links: unknown name", error(lambda: app.url_path_for("itme")), "NoMatchFound: no route is named 'itme'; did you mean 'item'?")
+    check("links: empty value", error(lambda: app.url_path_for("item", x="", y=1)),
+          "ValueError: url for 'item': x is empty, and no route matches an empty part")
+    check("links: NoMatchFound can be caught", issubclass(NoMatchFound, Exception), True)
+
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP links: the rest (needs httpx)")
+        return
+    sys.path.insert(0, str(ROOT / "tests"))
+    import app_links_ws
+    first = {"room": "r", "q": "2", "cookie": "1", "h": "h", "link": "http://testserver/items/1", "me": "ws://testserver/echo/z"}
+    expected = {
+        "links": {"item": "http://testserver/items/5", "named, rest of the path": "http://testserver/files/a/b.txt",
+                  "router": "http://testserver/shop/cart/ann", "websocket": "ws://testserver/echo/r1",
+                  "static": "http://testserver/static/css/app.css", "missing": "NoMatchFound", "unknown": "NoMatchFound", "extra": "NoMatchFound"},
+        "links behind a host": "http://shop.test:81/items/5", "app.url_path_for": ["/items/7", "/echo/b"], "first message": first,
+        "text": "H\u00c9LLO \u0e44\u0e17\u0e22", "bytes": [255, 1, 0], "70 kB": True, "receive()": True, "empty": "", "no subprotocol": None,
+        "two at once": "two", "handler finished when the block ends": [1000, "cleaned up"], "closed by the handler": [4001, "you said bye"],
+        "subprotocol": "chat", "closed by the test": [4000, "cleaned up"], "refused in a dependency": [1008, "bad token"],
+        "HTTPException in a dependency": [401, ""], "WebSocketException after accept": [4400, "later"], "refused by the handler": [4003, "not you"]}
+    got = dict(app_links_ws.results())
+    check("links: every check ran", sorted(got), sorted(expected))
+    for name, want in expected.items():
+        check(f"links: {name}", got.get(name), want)
+
+    @app.websocket("/quiet/{n}")
+    async def quiet(ws: WebSocket, n: int):
+        if n:
+            await ws.accept()
+            await ws.receive_text()
+            raise RuntimeError("a bug in the handler (expected in this test)")
+
+    def talk(path):
+        try:
+            with c.websocket_connect(path) as ws:
+                if path.endswith("2"):
+                    ws.send_text("x")
+                ws.receive_text()
+        except WebSocketDisconnect as e:
+            return [type(e).__name__, getattr(e, "status_code", e.code)]
+        except TimeoutError as e:
+            return "no WebSocket message within" in str(e)
+    with TestClient(app, timeout=0.5) as c:
+        check("links: an encoded link leads back to its values", [c.get(u).json() for u in urls], [[odd, 1], ["a b/c?.txt"]])
+        check("links: websocket: nothing comes", talk("/quiet/1"), True)
+        check("links: websocket: the handler fails", talk("/quiet/2"), ["WebSocketDisconnect", 1011])
+        check("links: websocket: never accepted", talk("/quiet/0"), ["WebSocketDenialResponse", 403])
+        check("links: websocket: wrong path parameter", talk("/quiet/x"), ["WebSocketDenialResponse", 422])
+        check("links: websocket: no such route", talk("/none"), ["WebSocketDenialResponse", 404])
+    import salama
+    check("links: websocket: nothing is left behind", len(salama._WS_WATCH), 0)
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -1827,7 +1904,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

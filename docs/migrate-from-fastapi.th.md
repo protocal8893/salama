@@ -51,6 +51,8 @@ app = Salama(title="Shop")
 | `Depends(...)` ซ้อนกันได้, แบบ `yield`, cache ต่อ request | เหมือนเดิม |
 | `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | ชื่อเดียวกัน |
 | `request.url`, `base_url`, `client`, `state`, `app` และ `app.state` ใช้กับ `WebSocket` ได้ด้วย | เหมือนเดิม |
+| `request.url_for("item", item_id=5)`, `app.url_path_for()`, `name=` ของ route หรือของ `mount()` | เหมือนเดิม และเข้ารหัสค่าให้ ลิงก์ที่มีช่องว่างหรือภาษาไทยจึงใช้ได้ |
+| `TestClient.websocket_connect()`, `WebSocketException` | เหมือนเดิม |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` พร้อม `status_code` และ `headers` | เหมือนเดิม |
 | `@app.middleware("http")` แบบ `(request, call_next)` | รูปแบบเดียวกัน |
 | `/docs` และ `/openapi.json` | เหมือนเดิม |
@@ -178,7 +180,7 @@ async def genres():
 ## 5. ยังไม่มี
 
 HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า),
-ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url_for()`
+และ ASGI middleware กับแอปย่อย
 
 ## 6. ใช้ workers หรือ threads?
 

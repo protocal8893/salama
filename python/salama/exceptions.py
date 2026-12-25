@@ -1,4 +1,4 @@
 """As `fastapi.exceptions`."""
-from . import HTTPException, RequestValidationError, WebSocketDisconnect
+from . import HTTPException, RequestValidationError, WebSocketDisconnect, WebSocketException
 
-__all__ = ["HTTPException", "RequestValidationError", "WebSocketDisconnect"]
+__all__ = ["HTTPException", "RequestValidationError", "WebSocketDisconnect", "WebSocketException"]
