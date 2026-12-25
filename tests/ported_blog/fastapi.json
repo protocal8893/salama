@@ -1,0 +1,596 @@
+{
+ "at once": [
+  200
+ ],
+ "background": [
+  200,
+  {
+   "ok": true
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "background stream": [
+  200,
+  "ab",
+  {
+   "content-type": "text/plain; charset=utf-8"
+  }
+ ],
+ "bad login": [
+  401,
+  {
+   "detail": "Incorrect username or password"
+  },
+  {
+   "content-type": "application/json",
+   "www-authenticate": "Bearer"
+  }
+ ],
+ "bad name": [
+  422,
+  {
+   "detail": [
+    {
+     "ctx": {
+      "pattern": "^[a-z]+$"
+     },
+     "input": "ANN",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "String should match pattern '^[a-z]+$'",
+     "type": "string_pattern_mismatch"
+    }
+   ]
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "bad token": [
+  401,
+  {
+   "detail": "Could not validate credentials"
+  },
+  {
+   "content-type": "application/json",
+   "www-authenticate": "Bearer"
+  }
+ ],
+ "delete": [
+  204,
+  "",
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "duplicate": [
+  409,
+  "<!doctype html><title>Conflict</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>Conflict</h1><p></p>2026-01-01 <footer>My blog /api/users</footer>",
+  {
+   "content-type": "text/html; charset=utf-8"
+  }
+ ],
+ "edit": [
+  303,
+  "",
+  {
+   "content-type": "",
+   "location": "http://testserver/posts/2"
+  }
+ ],
+ "edit follow": [
+  200,
+  "<!doctype html><title>again</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>again</h1><p></p>2026-01-02 <footer>My blog /posts/2</footer>",
+  {
+   "content-type": "text/html; charset=utf-8"
+  }
+ ],
+ "empty index": [
+  200,
+  "<!doctype html><title>Posts</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>Posts</h1>none<footer>My blog /</footer>",
+  {
+   "content-type": "text/html; charset=utf-8",
+   "set-cookie": "seen=1; Path=/; SameSite=lax"
+  }
+ ],
+ "get": [
+  200,
+  {
+   "body": "a & b",
+   "created": "2026-01-02T03:04:05",
+   "id": 1,
+   "owner_id": 1,
+   "title": "Hello <b>"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "get none": [
+  404,
+  {
+   "detail": "Post not found"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "index": [
+  200,
+  "<!doctype html><title>Posts</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>Posts</h1>\n<a href=\"http://testserver/posts/1\">Hello &lt;b&gt;</a> by ann\n<a href=\"http://testserver/posts/2\">สวัสดี</a> by bobwelcome back<footer>My blog /</footer>",
+  {
+   "content-type": "text/html; charset=utf-8"
+  }
+ ],
+ "lazy relationship": [
+  200,
+  {
+   "id": 1,
+   "posts": [
+    {
+     "body": "new",
+     "created": "2026-01-02T03:04:05",
+     "id": 1,
+     "owner_id": 1,
+     "title": "Hello <b>"
+    }
+   ],
+   "username": "ann"
+  },
+  {
+   "content-type": "application/json",
+   "x-lazy": "1"
+  }
+ ],
+ "limit": [
+  422,
+  {
+   "detail": [
+    {
+     "ctx": {
+      "le": 50
+     },
+     "input": "51",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be less than or equal to 50",
+     "type": "less_than_equal"
+    }
+   ]
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "limits": [
+  422,
+  {
+   "detail": [
+    {
+     "ctx": {
+      "expected": "'a' or 'b'"
+     },
+     "input": "c",
+     "loc": [
+      "path",
+      "kind"
+     ],
+     "msg": "Input should be 'a' or 'b'",
+     "type": "literal_error"
+    },
+    {
+     "ctx": {
+      "gt": 0.5
+     },
+     "input": "0",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "Input should be greater than 0.5",
+     "type": "greater_than"
+    },
+    {
+     "ctx": {
+      "actual_length": 2,
+      "field_type": "List",
+      "max_length": 1
+     },
+     "input": [
+      "a",
+      "b"
+     ],
+     "loc": [
+      "query",
+      "tag"
+     ],
+     "msg": "List should have at most 1 item after validation, not 2",
+     "type": "too_long"
+    }
+   ]
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "list": [
+  200,
+  {
+   "items": [
+    {
+     "body": "a & b",
+     "created": "2026-01-02T03:04:05",
+     "id": 1,
+     "owner_id": 1,
+     "title": "Hello <b>"
+    }
+   ],
+   "total": 2
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "log": [
+  200,
+  [
+   "new 1",
+   "new 2",
+   "lazy",
+   "background",
+   "stream"
+  ],
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "me": [
+  200,
+  {
+   "id": 1,
+   "is_active": true,
+   "posts": [],
+   "username": "ann"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "no token": [
+  401,
+  {
+   "detail": "Not authenticated"
+  },
+  {
+   "content-type": "application/json",
+   "www-authenticate": "Bearer"
+  }
+ ],
+ "openapi": {
+  "/": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/background": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/background-stream": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/lazy/{user_id}": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/limits/{kind}": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/log": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/me": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/posts": {
+   "get": [
+    "200",
+    "422"
+   ],
+   "post": [
+    "201",
+    "422"
+   ]
+  },
+  "/api/posts/{post_id}": {
+   "delete": [
+    "204",
+    "422"
+   ],
+   "get": [
+    "200",
+    "422"
+   ],
+   "patch": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/rows": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/titles": {
+   "get": [
+    "200"
+   ]
+  },
+  "/api/users": {
+   "get": [
+    "200",
+    "422"
+   ],
+   "post": [
+    "201",
+    "422"
+   ]
+  },
+  "/posts/{post_id}": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/posts/{post_id}/edit": {
+   "post": [
+    "200",
+    "422"
+   ]
+  },
+  "/shout": {
+   "get": [
+    "200"
+   ]
+  },
+  "/token": {
+   "post": [
+    "200",
+    "422"
+   ]
+  }
+ },
+ "page": [
+  200,
+  "<!doctype html><title>Hello &lt;b&gt;</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>Hello &lt;b&gt;</h1><p>new</p>2026-01-02 &lt;i&gt;<footer>My blog /posts/1</footer>",
+  {
+   "content-type": "text/html; charset=utf-8"
+  }
+ ],
+ "page none": [
+  404,
+  "<!doctype html><title>404</title><link rel=\"stylesheet\" href=\"http://testserver/static/site.css\">\n<h1>404</h1><p>&lt;none&gt;</p>2026-01-01 <footer>My blog /posts/99</footer>",
+  {
+   "content-type": "text/html; charset=utf-8",
+   "x-missing": "1"
+  }
+ ],
+ "patch": [
+  200,
+  {
+   "body": "new",
+   "created": "2026-01-02T03:04:05",
+   "id": 1,
+   "owner_id": 1,
+   "title": "Hello <b>"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "patch other": [
+  403,
+  {
+   "detail": "Not yours"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "post": [
+  201,
+  {
+   "body": "a & b",
+   "created": "2026-01-02T03:04:05",
+   "id": 1,
+   "owner_id": 1,
+   "title": "Hello <b>"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "post invalid": [
+  422,
+  {
+   "detail": [
+    {
+     "ctx": {
+      "min_length": 1
+     },
+     "input": "",
+     "loc": [
+      "body",
+      "title"
+     ],
+     "msg": "String should have at least 1 character",
+     "type": "string_too_short"
+    }
+   ]
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "post thai": [
+  201,
+  {
+   "body": "",
+   "created": "2026-01-02T03:04:05",
+   "id": 2,
+   "owner_id": 2,
+   "title": "สวัสดี"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "register": [
+  201,
+  {
+   "id": 1,
+   "is_active": true,
+   "posts": [],
+   "username": "ann"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "register two": [
+  201,
+  {
+   "id": 2,
+   "is_active": true,
+   "posts": [],
+   "username": "bob"
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "rows without a model": [
+  200,
+  [
+   {
+    "body": "new",
+    "created": "2026-01-02T03:04:05",
+    "id": 1,
+    "owner_id": 1,
+    "title": "Hello <b>"
+   },
+   {
+    "body": "",
+    "created": "2026-01-02T03:04:05",
+    "id": 2,
+    "owner_id": 2,
+    "title": "again"
+   }
+  ],
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "search": [
+  200,
+  {
+   "items": [
+    {
+     "body": "a & b",
+     "created": "2026-01-02T03:04:05",
+     "id": 1,
+     "owner_id": 1,
+     "title": "Hello <b>"
+    }
+   ],
+   "total": 1
+  },
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "shout": [
+  200,
+  "HI!",
+  {
+   "content-type": "text/plain; charset=utf-8"
+  }
+ ],
+ "static": [
+  200,
+  "h1{color:teal}\n",
+  {
+   "content-type": "text/css; charset=utf-8"
+  }
+ ],
+ "titles": [
+  200,
+  [
+   {
+    "id": 1,
+    "title": "Hello <b>"
+   },
+   {
+    "id": 2,
+    "title": "สวัสดี"
+   }
+  ],
+  {
+   "content-type": "application/json"
+  }
+ ],
+ "users with posts": [
+  200,
+  [
+   {
+    "id": 1,
+    "is_active": true,
+    "posts": [
+     {
+      "body": "new",
+      "created": "2026-01-02T03:04:05",
+      "id": 1,
+      "owner_id": 1,
+      "title": "Hello <b>"
+     }
+    ],
+    "username": "ann"
+   },
+   {
+    "id": 2,
+    "is_active": true,
+    "posts": [
+     {
+      "body": "",
+      "created": "2026-01-02T03:04:05",
+      "id": 2,
+      "owner_id": 2,
+      "title": "สวัสดี"
+     }
+    ],
+    "username": "bob"
+   }
+  ],
+  {
+   "content-type": "application/json"
+  }
+ ]
+}

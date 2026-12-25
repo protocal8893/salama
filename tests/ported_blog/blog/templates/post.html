@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block title %}{{ post.title }}{% endblock %}{% block content %}<h1>{{ post.title }}</h1><p>{{ post.body }}</p>{{ post.created.strftime('%Y-%m-%d') }} {{ request.query_params.get('q', '') }}{% endblock %}

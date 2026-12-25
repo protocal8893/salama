@@ -1387,18 +1387,31 @@ def links_tests(check) -> None:
 def ported_tests(check) -> None:
     """tests/ported/shop is a FastAPI app. Its imports are renamed, as the guide says, and its own checks
     (check.py) must give what they gave on FastAPI (fastapi.json)."""
+    def known(expected: dict) -> None:
+        expected["500"] = [500, {"detail": "Internal Server Error"}, {}]
+        expected["list invalid"][1]["fields"] = ["query.limit", "query.category"]  # what pydantic checks comes in a second round
+    _run_ported(check, "ported", ["httpx", "pydantic"], known)
+
+
+def blog_tests(check) -> None:
+    """tests/ported_blog: the same for a blog with SQLAlchemy, PyJWT and Jinja2."""
+    def known(expected: dict) -> None:
+        expected["delete"][2]["content-type"] = ""  # a 204 has no content to describe
+        expected["limits"][1]["detail"][2]["input"] = "a"
+    _run_ported(check, "ported_blog", ["httpx", "pydantic", "sqlalchemy", "jwt", "jinja2"], known)
+
+
+def _run_ported(check, folder: str, needs: list, known) -> None:
     import importlib.util
     import re
     import shutil
     import tempfile
-    if not (importlib.util.find_spec("httpx") and importlib.util.find_spec("pydantic")):
-        print("SKIP ported (needs httpx and pydantic)")
+    if missing := [m for m in needs if not importlib.util.find_spec(m)]:
+        print(f"SKIP {folder} (needs {', '.join(missing)})")
         return
-    source = ROOT / "tests" / "ported"
+    source = ROOT / "tests" / folder
     expected = json.loads((source / "fastapi.json").read_text(encoding="utf-8"))
-    # known differences
-    expected["500"] = [500, {"detail": "Internal Server Error"}, {}]
-    expected["list invalid"][1]["fields"] = ["query.limit", "query.category"]  # what pydantic checks comes in a second round
+    known(expected)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         shutil.copytree(source, tmp, dirs_exist_ok=True)
         for f in Path(tmp).rglob("*.py"):
@@ -1409,12 +1422,13 @@ def ported_tests(check) -> None:
     try:
         got = json.loads(p.stdout)
     except ValueError:
-        check("ported: the app runs", p.stderr[-2000:], "")
+        check(f"{folder}: the app runs", p.stderr[-2000:], "")
         return
-    got["openapi"] = got["openapi"]["paths"] if isinstance(got["openapi"], dict) else got["openapi"]
-    check("ported: every check ran", sorted(got), sorted(expected))
+    if "paths" in got.get("openapi", ()):
+        got["openapi"] = got["openapi"]["paths"]
+    check(f"{folder}: every check ran", sorted(got), sorted(expected))
     for name, want in expected.items():
-        check(f"ported: {name}", got.get(name), want)
+        check(f"{folder}: {name}", got.get(name), want)
 
 
 def compat_tests(check) -> None:
@@ -1807,6 +1821,126 @@ def mount_tests(check) -> None:
     with TestClient(quiet) as c:
         check("mount: without middleware", [c.get("/s/g").json(), c.get("/s/zz").json(), c.get("/zz").status_code, c.head("/s/h").headers.get("x-head")],
               [1, {"detail": "Not Found"}, 404, "1"])
+
+
+def answer_tests(check) -> None:
+    """When an answer is made: before `yield` dependencies close; background= starts after it."""
+    try:
+        from pydantic import BaseModel, ConfigDict
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP answer (needs httpx and pydantic)")
+        return
+    from typing import Annotated
+
+    from salama import (BackgroundTasks, Depends, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, Salama,
+                        StreamingResponse)
+    from salama.background import BackgroundTask
+    log: list = []
+
+    class Session:
+        open = True
+
+    class Row:
+        """Reads from its session when it is used, like a row of SQLAlchemy."""
+        def __init__(self, session):
+            self.session = session
+
+        @property
+        def name(self):
+            if not self.session.open:
+                raise RuntimeError("session is closed")
+            return "ann"
+
+    class Out(BaseModel):
+        model_config = ConfigDict(from_attributes=True)
+        name: str
+
+    def session():
+        s = Session()
+        try:
+            yield s
+        except ValueError:
+            log.append("rollback")
+            raise
+        finally:
+            s.open = False
+            log.append("closed")
+
+    async def asession():
+        s = Session()
+        yield s
+        s.open = False
+        log.append("aclosed")
+    app = Salama()
+
+    @app.get("/sync", response_model=Out)
+    def sync_route(s: Annotated[Session, Depends(session)]):
+        return Row(s)
+
+    @app.get("/async", response_model=list[Out], status_code=201)
+    async def async_route(s: Session = Depends(asession), t: Session = Depends(session)):
+        return [Row(s), Row(t)]
+
+    @app.get("/all", response_model=Out)
+    def everything(s: Annotated[Session, Depends(session)], response: Response, tasks: BackgroundTasks):
+        response.headers["x-a"] = "1"
+        response.status_code = 202
+        tasks.add_task(log.append, "task")
+        return Row(s)
+
+    @app.get("/raises", response_model=Out)
+    def raises(s: Annotated[Session, Depends(session)], tasks: BackgroundTasks):
+        tasks.add_task(log.append, "never")
+        raise ValueError("no")
+
+    @app.get("/wrong", response_model=Out)
+    def wrong(s: Annotated[Session, Depends(session)]):
+        return {"nope": 1}
+
+    @app.get("/bg/{kind}")
+    async def bg(kind: str):
+        task = BackgroundTask(log.append, kind)
+        if kind == "json":
+            return JSONResponse([1], background=task)
+        if kind == "html":
+            return HTMLResponse("<b>", 200, {"x-b": "1"}, background=task)
+        if kind == "redirect":
+            return RedirectResponse("/sync", background=task)
+
+        async def chunks():
+            for c in "ab":
+                log.append(c)
+                yield c
+        return StreamingResponse(chunks() if kind == "astream" else iter("ab"), background=task)
+
+    @app.get("/plain")
+    def plain():
+        return PlainTextResponse("x", 418, {"x-c": "2"})
+
+    def logged(n: int) -> list:
+        for _ in range(100):
+            if len(log) >= n:
+                break
+            time.sleep(0.02)
+        got, log[:] = list(log), []
+        return got
+    with TestClient(app) as c:
+        check("answer: response_model reads before the dependency closes", [c.get("/sync").json(), logged(1)], [{"name": "ann"}, ["closed"]])
+        r = c.get("/async")
+        check("answer: async", [r.status_code, r.json(), sorted(logged(2))], [201, [{"name": "ann"}] * 2, ["aclosed", "closed"]])
+        r = c.get("/all")
+        check("answer: with Response and BackgroundTasks", [r.status_code, r.json(), r.headers["x-a"], logged(2)], [202, {"name": "ann"}, "1", ["closed", "task"]])
+        check("answer: an error reaches the dependency, tasks do not run", [c.get("/raises").status_code, logged(2)], [500, ["rollback", "closed"]])
+        check("answer: a wrong result still closes it", [c.get("/wrong").status_code, logged(1)], [500, ["closed"]])
+        for kind, n in (("json", 1), ("html", 1), ("redirect", 1), ("stream", 1)):
+            r = c.get(f"/bg/{kind}", follow_redirects=False)
+            check(f"answer: background= of {kind}", logged(n), [kind])
+        check("answer: background= after the stream", [c.get("/bg/astream").text, logged(3)], ["ab", ["a", "b", "astream"]])
+        r = c.get("/plain")
+        check("answer: positional arguments", [r.status_code, r.headers["x-c"], r.headers["content-type"]], [418, "2", "text/plain; charset=utf-8"])
+        r = c.get("/bg/redirect", follow_redirects=False)
+        check("answer: an empty body has no content type", "content-type" in r.headers, False)
 
 
 def cli_tests(check) -> None:
@@ -2329,7 +2463,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

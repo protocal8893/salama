@@ -1,0 +1,2 @@
+{% extends "base.html" %}{% block title %}Posts{% endblock %}{% block content %}<h1>Posts</h1>{% for p in posts %}
+<a href="{{ url_for('post_page', post_id=p.id) }}">{{ p.title }}</a> by {{ p.owner.username }}{% else %}none{% endfor %}{% if request.cookies.get('seen') %}welcome back{% endif %}{% endblock %}

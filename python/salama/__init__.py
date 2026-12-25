@@ -86,7 +86,8 @@ class Response:
     __salama_response__ = True
 
     def __init__(self, content: Any = ..., status_code: int = 200, headers: dict | None = None,
-                 media_type: str | None = None, body: bytes | str | None = None):
+                 media_type: str | None = None, body: bytes | str | None = None, background: Any = None):
+        self.background = background  # a BackgroundTask or BackgroundTasks; starts once the answer is ready
         if content is ...:  # Response(status_code=202): nothing to send
             content, body = None, b"" if body is None else body
         elif isinstance(content, (bytes, bytearray, memoryview)) and body is None:
@@ -141,27 +142,29 @@ class Response:
 
 class JSONResponse(Response):
     def __init__(self, content: Any = None, status_code: int = 200, headers: dict | None = None,
-                 media_type: str | None = None, body: bytes | str | None = None):
+                 media_type: str | None = None, body: bytes | str | None = None, background: Any = None):
         if isinstance(content, str) and body is None:  # a JSON string, not plain text
             body, media_type = _json.dumps(content, ensure_ascii=False).encode(), media_type or "application/json"
-        super().__init__(content, status_code, headers, media_type, body)
+        super().__init__(content, status_code, headers, media_type, body, background)
 
 
 class PlainTextResponse(Response):
-    def __init__(self, content: str = "", **kw):
-        super().__init__(body=content, media_type="text/plain; charset=utf-8", **kw)
+    def __init__(self, content: str = "", status_code: int = 200, headers: dict | None = None,
+                 media_type: str | None = None, background: Any = None):
+        super().__init__(None, status_code, headers, media_type or "text/plain", content, background)
 
 
 class HTMLResponse(Response):
-    def __init__(self, content: str = "", **kw):
-        super().__init__(body=content, media_type="text/html; charset=utf-8", **kw)
+    def __init__(self, content: str = "", status_code: int = 200, headers: dict | None = None,
+                 media_type: str | None = None, background: Any = None):
+        super().__init__(None, status_code, headers, media_type or "text/html", content, background)
 
 
 class RedirectResponse(Response):
-    def __init__(self, url: str, status_code: int = 307, headers: dict | None = None):
+    def __init__(self, url: str, status_code: int = 307, headers: dict | None = None, background: Any = None):
         import urllib.parse
 
-        super().__init__(body=b"", status_code=status_code, headers=headers)
+        super().__init__(body=b"", status_code=status_code, headers=headers, background=background)
         self.headers["location"] = urllib.parse.quote(str(url), safe=":/%#?=@[]!$&'()*+,;")
 
 
@@ -170,13 +173,14 @@ class FileResponse(Response):
     `app.mount_static`, which streams them from Rust. `filename` makes browsers download it."""
 
     def __init__(self, path: Any, status_code: int = 200, headers: dict | None = None, media_type: str | None = None,
-                 filename: str | None = None):
+                 filename: str | None = None, background: Any = None):
         import urllib.parse
 
         media_type = media_type or mimetypes.guess_type(str(filename or path))[0] or "application/octet-stream"
         if media_type.startswith("text/") and "charset" not in media_type:
             media_type += "; charset=utf-8"
-        super().__init__(body=_FsPath(path).read_bytes(), status_code=status_code, headers=headers, media_type=media_type)
+        super().__init__(body=_FsPath(path).read_bytes(), status_code=status_code, headers=headers, media_type=media_type,
+                         background=background)
         if filename is not None:
             self.headers.setdefault("content-disposition", f"attachment; filename*=utf-8''{urllib.parse.quote(filename)}")
 
@@ -215,6 +219,30 @@ class BackgroundTasks:
         if not task.done():
             _BACKGROUND.add(task)
             task.add_done_callback(_BACKGROUND.discard)
+
+
+class BackgroundTask(BackgroundTasks):
+    """One function to run after the answer: `JSONResponse(data, background=BackgroundTask(send_mail, to))`."""
+
+    def __init__(self, func: Callable, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self.add_task(func, *args, **kwargs)
+
+
+async def _then(chunks: Any, background: Any):
+    """A stream, then its background tasks (also when the client goes away)."""
+    try:
+        async for c in chunks:
+            yield c
+    finally:
+        background._start()
+
+
+def _then_sync(chunks: Any, background: Any):
+    try:
+        yield from chunks
+    finally:
+        background._start()
 
 
 _BACKGROUND: set = set()  # running background tasks; shutdown waits for them
@@ -292,7 +320,10 @@ class StreamingResponse:
     __salama_stream__ = True
 
     def __init__(self, content, status_code: int = 200, headers: dict | None = None,
-                 media_type: str = "text/plain; charset=utf-8", *, buffer: int = 16, timeout: float | None = None):
+                 media_type: str = "text/plain; charset=utf-8", background: Any = None, *, buffer: int = 16,
+                 timeout: float | None = None):
+        if background is not None:  # when the stream has ended
+            content = (_then if hasattr(content, "__aiter__") else _then_sync)(content, background)
         self.content = content
         self.status_code = status_code
         self.headers = Headers(headers)
@@ -1773,9 +1804,12 @@ def _join_path(*parts: str) -> str:
     return out if out.startswith("/") else "/" + out
 
 
-def _wrap_output(handler: Callable, is_async: bool, adapter: Any, meta: dict, name: str, response_param: str | None,
-                 tasks_param: str | None) -> Callable:
-    """What happens to a handler's result: response_model (validate + keep only its fields, via
+def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, name: str, response_param: str | None,
+                 tasks_param: str | None) -> tuple[Callable, bool]:
+    """(handler, is it async). `with_deps(finish)` puts the dependencies around `fn`; `finish` runs before they are
+    closed, because a response_model may still read from them (SQLAlchemy loads relationships when they are used).
+
+    What happens to a handler's result: response_model (validate + keep only its fields, via
     pydantic), response_class, the success status, the headers set on a `Response` parameter, and
     then the background tasks."""
     status_code = meta["status_code"]
@@ -1785,7 +1819,8 @@ def _wrap_output(handler: Callable, is_async: bool, adapter: Any, meta: dict, na
         response_class = None  # JSON is what happens anyway, except for a str
     dump = {"mode": "json", "by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}, **meta["fields"]}
 
-    def finish(out: Any, resp: Any, tasks: Any) -> Any:
+    def finish(out: Any, values: dict) -> Any:
+        resp = values[response_param] if response_param is not None else None
         if not isinstance(out, (Response, StreamingResponse, ProxyStream)):
             if adapter is not None:
                 try:
@@ -1803,28 +1838,35 @@ def _wrap_output(handler: Callable, is_async: bool, adapter: Any, meta: dict, na
             if resp is not None:
                 out.headers.update(resp.headers)
                 out._cookies.extend(resp._cookies)
-        if tasks is not None:
-            tasks._start()
         return out
 
-    def inject(values: dict) -> tuple:
-        resp = tasks = None
+    handler, is_async = with_deps(finish)
+    if response_param is None and tasks_param is None:
+        return handler, is_async
+
+    def inject(values: dict) -> Any:
         if response_param is not None:
-            resp = values[response_param] = Response(status_code=None)
+            values[response_param] = Response(status_code=None)
         if tasks_param is not None:
-            tasks = values[tasks_param] = BackgroundTasks()
-        return resp, tasks
+            values[tasks_param] = BackgroundTasks()
+            return values[tasks_param]
+        return None
 
     if is_async:
         async def wrapped(**values):
-            resp, tasks = inject(values)
-            out = handler(**values)
-            return finish(await out if inspect.isawaitable(out) else out, resp, tasks)
+            tasks = inject(values)
+            out = await handler(**values)
+            if tasks is not None:
+                tasks._start()
+            return out
     else:
         def wrapped(**values):
-            resp, tasks = inject(values)
-            return finish(handler(**values), resp, tasks)
-    return wrapped
+            tasks = inject(values)
+            out = handler(**values)
+            if tasks is not None:
+                tasks._start()
+            return out
+    return wrapped, is_async
 
 
 def _wrap_input(handler: Callable, is_async: bool, checks: list) -> Callable:
@@ -2453,10 +2495,11 @@ class Salama(_RouteMethods):
             def build() -> tuple:
                 plan, deps, info = self._plan_route(path, fn, all_deps)
                 handler, is_async = fn, inspect.iscoroutinefunction(fn)
-                if deps:
-                    handler, is_async = self._with_dependencies(fn, deps)
                 if adapter is not None or meta["status_code"] != 200 or meta["response_class"] is not None or info["response"] or info["tasks"]:
-                    handler = _wrap_output(handler, is_async, adapter, meta, fn.__name__, info["response"], info["tasks"])
+                    handler, is_async = _wrap_output(fn, lambda finish: self._with_dependencies(fn, deps, finish=finish), adapter,
+                                                     meta, fn.__name__, info["response"], info["tasks"])
+                elif deps:
+                    handler, is_async = self._with_dependencies(fn, deps)
                 if info["checks"]:
                     handler = _wrap_input(handler, is_async, info["checks"])
                 meta["params"] = info["params"]
@@ -3061,8 +3104,10 @@ class Salama(_RouteMethods):
         return plan, deps
 
     @staticmethod
-    def _with_dependencies(fn: Callable, deps: dict[str, _Dep], force_async: bool = False) -> tuple[Callable, bool]:
-        """Wrap `fn` so dependencies are resolved (once per request) before it runs."""
+    def _with_dependencies(fn: Callable, deps: dict[str, _Dep], force_async: bool = False,
+                           finish: Callable | None = None) -> tuple[Callable, bool]:
+        """Wrap `fn` so dependencies are resolved (once per request) before it runs. `finish(result, values)`
+        makes the answer while they are still open."""
         sig_names = [n for n in inspect.signature(fn).parameters if n not in deps]
 
         def any_async(ds: dict[str, _Dep]) -> bool:
@@ -3096,7 +3141,8 @@ class Salama(_RouteMethods):
                         v = resolve(d, values, cache, cleanup)
                         if not n.startswith("__dep"):  # dependencies=[...]: only run
                             kw[n] = v
-                    return fn(**kw)
+                    out = fn(**kw)
+                    return out if finish is None else finish(out, values)
                 except BaseException as e:
                     exc = e
                     raise
@@ -3137,7 +3183,9 @@ class Salama(_RouteMethods):
                     if not n.startswith("__dep"):  # dependencies=[...]: only run
                         kw[n] = v
                 out = fn(**kw)
-                return await out if inspect.isawaitable(out) else out
+                if inspect.isawaitable(out):
+                    out = await out
+                return out if finish is None else finish(out, values)
             except BaseException as e:
                 exc = e
                 raise

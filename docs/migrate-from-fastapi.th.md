@@ -21,7 +21,7 @@ app = Salama(title="Shop")
 ```
 
 ชื่อโมดูลเหมือนกัน: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base` ชื่อที่ import จาก
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base` ชื่อที่ import จาก
 `starlette` ก็อยู่ที่เดียวกัน ตัวอย่างทั้งแอปอยู่ที่ [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 เป็นแอป FastAPI ที่ชุดเทสต์นำมารันบน salama โดยเปลี่ยนแค่ import
 
@@ -36,6 +36,9 @@ app = Salama(title="Shop")
 | `APIRouter(prefix=, tags=, dependencies=)` และ `app.include_router(router, ...)` | เหมือนเดิม |
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
 | `app.mount("/admin", admin_app)`: แอป `Salama` อีกตัวที่มี middleware, exception handler และ `/admin/docs` ของตัวเอง | เหมือนเดิม `lifespan` ของแอปย่อยก็ไม่ทำงานเหมือนกัน และ salama จะเตือนตอนเริ่มแอป |
+| `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})` และ `url_for` ใน template (ต้องมี `jinja2`) | เหมือนเดิม |
+| SQLAlchemy (`Session` จาก dependency แบบ `yield` และแถวข้อมูลที่ใช้ `from_attributes`) และ PyJWT | เหมือนเดิม ดูแอป FastAPI ตัวอย่างที่ใช้ทั้งสองตัวได้ที่ [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) |
+| `BackgroundTask` ผ่าน `background=` ของ response | เหมือนเดิม |
 | `BackgroundTasks`, พารามิเตอร์ `response: Response`, `response.set_cookie(...)` | เหมือนเดิม |
 | model เดียวรับ query, header หรือ cookie ทั้งหมด: `Annotated[Filters, Query()]` | เหมือนเดิม |
 | `jsonable_encoder` และ `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... ของแอป | เหมือนเดิม |
@@ -78,6 +81,8 @@ app = Salama(title="Shop")
   เฉพาะ path ที่ไม่มี route ตรง ถ้าใส่โฟลเดอร์แบบ relative จะนับจากไฟล์ที่เรียก `mount_static`
 - **GZip:** ใช้ `app.add_middleware(GZipMiddleware, ...)` หรือ `app.add_gzip(minimum_size=1000)`
   ทำงานใน Rust (ระดับการบีบอัดเริ่มต้น 6 ส่วน FastAPI ใช้ 9)
+- **dependency แบบ `yield` ปิดหลังแปลงคำตอบเสร็จ** `response_model` จึงยังโหลดข้อมูลที่เกี่ยวข้องจากฐานข้อมูลได้
+  ส่วน `StreamingResponse` ส่งข้อมูลหลังจากนั้น ให้เปิดสิ่งที่ stream ต้องอ่านไว้ใน generator เอง
 - **โค้ดตอนเริ่มและตอนหยุด:** `Salama(lifespan=lifespan)` รับ `asynccontextmanager` แบบเดียวกับ FastAPI
   แต่จะเข้าครั้งเดียวบน *ทุก* event loop (สร้าง database pool หนึ่งชุดต่อ loop ตรงนี้ โค้ดหลัง `yield` ใช้ปิด pool)
   มี `@app.on_loop_startup`, `@app.on_loop_shutdown` (ต่อ loop) และ `@app.on_shutdown` (ครั้งเดียวต่อ process) ด้วย

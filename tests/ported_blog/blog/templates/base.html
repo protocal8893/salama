@@ -1,0 +1,2 @@
+<!doctype html><title>{% block title %}{% endblock %}</title><link rel="stylesheet" href="{{ url_for('static', path='/site.css') }}">
+{% block content %}{% endblock %}<footer>{{ site }} {{ request.url.path }}</footer>

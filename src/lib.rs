@@ -1926,9 +1926,30 @@ fn error_list(errs: Vec<ValidationError>) -> Value {
             if let Some(v) = e.input {
                 o["input"] = v;
             }
+            if let Some(v) = error_ctx(e.err.0, &e.err.1) {
+                o["ctx"] = v;
+            }
             o
         })
         .collect()
+}
+
+/// pydantic's `ctx`: the limit of an error, as a value (clients build their own messages with it).
+fn error_ctx(ty: &str, msg: &str) -> Option<Value> {
+    let last = || msg.rsplit(' ').next().and_then(|n| serde_json::from_str::<Value>(n).ok()).filter(Value::is_number);
+    let after = |s: &str| msg.split_once(s).and_then(|(_, r)| r.split(' ').next()).and_then(|n| n.parse::<u64>().ok());
+    Some(match ty {
+        "greater_than_equal" => serde_json::json!({ "ge": last()? }),
+        "greater_than" => serde_json::json!({ "gt": last()? }),
+        "less_than_equal" => serde_json::json!({ "le": last()? }),
+        "less_than" => serde_json::json!({ "lt": last()? }),
+        "string_too_short" => serde_json::json!({ "min_length": after("at least ")? }),
+        "string_too_long" => serde_json::json!({ "max_length": after("at most ")? }),
+        "too_short" => serde_json::json!({ "field_type": "List", "min_length": after("at least ")?, "actual_length": last()? }),
+        "too_long" => serde_json::json!({ "field_type": "List", "max_length": after("at most ")?, "actual_length": last()? }),
+        "literal_error" | "enum" => serde_json::json!({ "expected": msg.strip_prefix("Input should be ")? }),
+        _ => return None,
+    })
 }
 
 fn validation_response(errs: Vec<ValidationError>) -> Resp {
@@ -2674,6 +2695,9 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             HeaderValue::from_str(&mt).map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
     }
+    if media_type.is_none() && hyper::body::Body::size_hint(r.body()).exact() == Some(0) {
+        r.headers_mut().remove(CONTENT_TYPE); // a redirect, a 204: there is nothing to describe
+    }
     let headers = out.getattr("headers")?;
     if let Ok(h) = headers.cast::<PyDict>() {
         for (k, v) in h.iter() {
@@ -2682,6 +2706,11 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             let value = HeaderValue::from_str(v.str()?.to_str()?)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             r.headers_mut().insert(name, value);
+        }
+    }
+    if let Ok(tasks) = out.getattr("background") {
+        if !tasks.is_none() {
+            tasks.call_method0("_start")?;
         }
     }
     // Response.set_cookie(): one Set-Cookie header each

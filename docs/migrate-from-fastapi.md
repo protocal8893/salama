@@ -22,7 +22,7 @@ app = Salama(title="Shop")
 ```
 
 The modules have the same names: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`. Names imported from
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`. Names imported from
 `starlette` are found in the same places. A whole example: [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 is a FastAPI app that the tests run on salama with nothing changed but the imports.
 
@@ -37,6 +37,9 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `APIRouter(prefix=, tags=, dependencies=)` and `app.include_router(router, ...)` | same |
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
 | `app.mount("/admin", admin_app)`: another `Salama` app with its own middleware, exception handlers and `/admin/docs` | same; its `lifespan` does not run either, and salama says so at startup |
+| `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})`, `url_for` in templates (needs `jinja2`) | same |
+| SQLAlchemy (`Session` from a `yield` dependency, rows with `from_attributes`), PyJWT | same: [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) is a FastAPI app with both |
+| `BackgroundTask` as `background=` of a response | same |
 | `BackgroundTasks`, a `response: Response` parameter, `response.set_cookie(...)` | same |
 | a model for all query parameters, headers or cookies: `Annotated[Filters, Query()]` | same |
 | `jsonable_encoder`, `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... of the app | same |
@@ -121,6 +124,8 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   `413`; a client must send its headers within `header_timeout` seconds (this also closes idle
   keep-alive connections) and its body within `body_timeout` (else `408`). More than
   `max_connections` clients wait in the listen queue. At most 100 validation errors are reported.
+- **`yield` dependencies close once the answer is made**, so a `response_model` can still load relationships
+  from the database session. A `StreamingResponse` is sent after that: open what the stream reads inside its generator.
 - **`yield` dependencies see the handler's exception** (thrown in at the `yield`), like FastAPI, so
   `try: yield ... except: rollback()` works. Every cleanup runs even if one of them fails.
 - **Big static files are streamed** from disk in 64 KiB chunks (files up to 2 MB are kept in
