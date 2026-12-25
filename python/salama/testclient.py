@@ -84,17 +84,17 @@ class TestClient(httpx.Client):
                  cookies: dict | None = None, follow_redirects: bool = True, timeout: float = 30.0, **_ignored):
         self.app = app
         self._server: _Server | None = None
-        self._overrides: dict = {}
+        self._overrides: list = []
         super().__init__(headers={"user-agent": "testclient", **(headers or {})}, cookies=cookies,
                          base_url=base_url, follow_redirects=follow_redirects, timeout=timeout,
                          transport=_Transport(self), trust_env=False)
         atexit.register(self._stop)
 
     def _port(self) -> int:
-        if self._server is not None and self._overrides != self.app.dependency_overrides:
+        if self._server is not None and self._overrides != self.app._overrides():
             self._stop()
         if self._server is None:
-            self._overrides = dict(self.app.dependency_overrides)
+            self._overrides = self.app._overrides()
             self.app.cache.clear()
             self._server = _Server(self.app)
         return self._server.port

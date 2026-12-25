@@ -1616,6 +1616,199 @@ def compat_tests(check) -> None:
         check("compat: and unknown paths are still 404", c.get("/zz").json(), {"detail": "Not Found"})
 
 
+def mount_tests(check) -> None:
+    """app.mount("/admin", another_app)"""
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP mount (needs httpx)")
+        return
+    import tempfile
+    from salama import Depends, HTTPException, JSONResponse, Request, Response, Salama, SalamaError, WebSocket
+    from salama.staticfiles import StaticFiles
+    main, admin, deep, files, rest = (Salama(title=t) for t in ("Main", "Admin", "Deep", "Files", "Rest"))
+    seen: list = []
+
+    @main.middleware("http")
+    async def outer(request: Request, call_next):
+        seen.append(request.app.title)
+        request.state.user = "u1"
+        if request.headers.get("x-block"):
+            return JSONResponse({"blocked": request.url.path}, 403)
+        response = await call_next(request)
+        response.headers["x-outer"] = "1"
+        return response
+
+    @admin.middleware("http")
+    async def inner(request: Request, call_next):
+        seen.append(request.app.title)
+        response = await call_next(request)
+        response.headers["x-inner"] = "1"
+        return response
+
+    @admin.exception_handler(404)
+    def not_found(request, exc):
+        return JSONResponse({"admin": request.url.path}, 404)
+
+    def who():
+        return "real"
+
+    @main.get("/admin/first")
+    def first():
+        return "main"
+
+    @main.get("/x", cache=30)
+    def x():
+        return {"x": "main"}
+
+    @main.post("/admin/only-post")
+    def only_post():
+        return "main"
+
+    @admin.get("/")
+    def home():
+        return "admin home"
+
+    @admin.get("/users/{n}")
+    async def user(n: int, request: Request, me: str = Depends(who)):
+        return {"n": n, "path": request.path, "root": request.root_path, "app": request.app.title, "user": request.state.user, "me": me,
+                "own": request.url_for("user", n=7).path, "named": request.url_for("adm:user", n=8).path, "main": request.url_for("x").path}
+
+    @admin.get("/first")
+    def hidden():
+        return "admin"
+
+    @admin.get("/late")
+    def late_admin():
+        return "admin"
+
+    @admin.get("/only-post")
+    def get_too():
+        return "admin"
+
+    @admin.get("/x", cache=30)
+    def ax():
+        return {"x": "admin"}
+
+    @admin.get("/oops")
+    async def oops():
+        raise HTTPException(404)
+
+    @admin.websocket("/ws/{n}")
+    async def ws(w: WebSocket, n: int):
+        await w.accept()
+        await w.send_json([n, w.url.path, w.app.title])
+        await w.close()
+
+    @deep.get("/y")
+    def y(request: Request):
+        return [request.url.path, request.app.title]
+
+    @rest.get("/anything")
+    def anything():
+        return "rest"
+    admin.mount("/deep", deep, name="deep")
+    main.mount("/admin/", admin, name="adm")
+
+    @main.get("/admin/late")
+    def late_main():
+        return "main"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        Path(tmp, "a.txt").write_text("hello")
+        files.mount("/", StaticFiles(directory=tmp))
+        files.add_cors(["https://a.test"])
+        main.mount("/files", files)
+        main.mount("/", rest)
+        main.add_gzip(1)
+        with TestClient(main) as c:
+            def get(path, method="GET", **kw):
+                r = c.request(method, path, follow_redirects=False, **kw)
+                return [r.status_code, r.json() if "json" in r.headers.get("content-type", "") else r.text, "x-outer" in r.headers, "x-inner" in r.headers]
+            seen.clear()
+            check("mount: a route", get("/admin/users/5"),
+                  [200, {"n": 5, "path": "/admin/users/5", "root": "/admin", "app": "Admin", "user": "u1", "me": "real", "own": "/admin/users/7",
+                         "named": "/admin/users/8", "main": "/x"}, True, True])
+            check("mount: request.app in each middleware", seen, ["Main", "Admin"])
+            check("mount: its /", get("/admin/"), [200, "admin home", True, True])
+            r = c.get("/admin?a=1", follow_redirects=False)
+            check("mount: no slash", [r.status_code, r.headers["location"]], [307, "/admin/?a=1"])
+            r = c.get("/admin/users/5/?a=1", follow_redirects=False)
+            check("mount: slash redirect inside", [r.status_code, r.headers["location"]], [307, "/admin/users/5?a=1"])
+            r = c.get("//admin//evil.test/", follow_redirects=False)
+            check("mount: no redirect to another site", r.headers.get("location", "/admin").startswith("//"), False)
+            check("mount: a similar name is not inside", get("/administrator"), [404, {"detail": "Not Found"}, True, False])
+            check("mount: unknown path", get("/admin/zz"), [404, {"admin": "/admin/zz"}, True, True])
+            check("mount: raised 404", get("/admin/oops"), [404, {"admin": "/admin/oops"}, True, True])
+            check("mount: invalid input", get("/admin/users/x")[::2], [422, True])
+            check("mount: wrong method", get("/admin/users/5", "POST")[0], 405)
+            r = c.head("/admin/users/5")
+            check("mount: HEAD", [r.status_code, r.content, "x-inner" in r.headers], [200, b"", True])
+            check("mount: the outer middleware can stop it", [get(p, headers={"x-block": "1"})[:2] for p in ("/admin/users/5", "/admin/zz", "/admin/docs", "/admin/deep/y", "/docs")],
+                  [[403, {"blocked": p}] for p in ("/admin/users/5", "/admin/zz", "/admin/docs", "/admin/deep/y", "/docs")])
+            check("mount: a route declared before it goes first", get("/admin/first")[1], "main")
+            check("mount: one declared after it does not", get("/admin/late")[1], "admin")
+            check("mount: a route of another method does not hide it", [get("/admin/only-post")[1], get("/admin/only-post", "POST")[1]], ["admin", "main"])
+            check("mount: cached answers are kept apart", [get(p)[1] for p in ("/x", "/admin/x", "/x", "/admin/x")],
+                  [{"x": "main"}, {"x": "admin"}] * 2)
+            check("mount: cache is used", c.get("/admin/x").headers.get("x-cache"), "HIT")
+            check("mount: invalidate takes the whole path", [main.cache.invalidate("/admin/x") > 0, c.get("/admin/x").headers.get("x-cache"), c.get("/x").headers.get("x-cache")], [True, "MISS", "HIT"])
+            check("mount: inside a mounted app", get("/admin/deep/y"), [200, ["/admin/deep/y", "Deep"], True, True])
+            check("mount: static files", get("/files/a.txt")[:2], [200, "hello"])
+            check("mount: static files stay in their folder", [get("/files/../x")[0] == 200, get("/files/%2e%2e/secret")[0]], [True, 404])
+            r = c.options("/files/a.txt", headers={"origin": "https://a.test", "access-control-request-method": "GET"})
+            check("mount: its own CORS", r.headers.get("access-control-allow-origin"), "https://a.test")
+            check("mount: at /", [get("/anything")[1], get("/x")[1], get("/docs")[0], get("/zz")[0]], ["rest", {"x": "main"}, 200, 404])
+            with c.websocket_connect("/admin/ws/3") as w:
+                check("mount: websocket", w.receive_json(), [3, "/admin/ws/3", "Admin"])
+            d = c.get("/admin/openapi.json").json()
+            check("mount: its OpenAPI", [d["info"]["title"], d["servers"], "/users/{n}" in d["paths"]], ["Admin", [{"url": "/admin"}], True])
+            check("mount: not in the main OpenAPI", [p for p in c.get("/openapi.json").json()["paths"] if "users" in p], [])
+            check("mount: its docs", '"/admin/openapi.json"' in c.get("/admin/docs").text, True)
+            check("mount: docs deeper", '"/admin/deep/openapi.json"' in c.get("/admin/deep/docs").text, True)
+            admin.dependency_overrides[who] = lambda: "fake"
+            check("mount: dependency_overrides", get("/admin/users/1")[1]["me"], "fake")
+            admin.dependency_overrides.clear()
+        check("mount: url_path_for", [main.url_path_for("adm:user", n=1), main.url_path_for("adm", path="/a b"), main.url_path_for("adm:deep:y"),
+                                      main.url_path_for("anything")], ["/admin/users/1", "/admin/a%20b", "/admin/deep/y", "/anything"])
+    for name, bad in (("itself", lambda: admin.mount("/a", admin)), ("a loop", lambda: deep.mount("/a", main)), ("twice", lambda: main.mount("/admin", deep)),
+                      ("a parameter", lambda: main.mount("/{a}", deep)), ("not an app", lambda: main.mount("/z", object()))):
+        try:
+            bad()
+            got = "no error"
+        except SalamaError:
+            got = "SalamaError"
+        check(f"mount: refused: {name}", got, "SalamaError")
+    plain, sub = Salama(), Salama()
+
+    @plain.middleware("http")
+    def sync_mw(request, call_next):
+        return call_next(request)
+
+    @sub.get("/a")
+    async def a():
+        return 1
+    plain.mount("/s", sub)
+    try:
+        plain._check_middleware()
+        got = "no error"
+    except SalamaError as e:
+        got = "sync_mw" in str(e)
+    check("mount: a def middleware around an async route is an error at startup", got, True)
+    quiet, sub = Salama(), Salama()
+
+    @sub.head("/h")
+    def h():
+        return Response(headers={"x-head": "1"}, body=b"")
+
+    @sub.get("/g")
+    def g():
+        return 1
+    quiet.mount("/s", sub)
+    with TestClient(quiet) as c:
+        check("mount: without middleware", [c.get("/s/g").json(), c.get("/s/zz").json(), c.get("/zz").status_code, c.head("/s/h").headers.get("x-head")],
+              [1, {"detail": "Not Found"}, 404, "1"])
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -2136,7 +2329,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "ported": ported_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

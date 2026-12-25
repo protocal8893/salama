@@ -36,6 +36,7 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | a `-> Model` return annotation filters and documents the response | same |
 | `APIRouter(prefix=, tags=, dependencies=)` and `app.include_router(router, ...)` | same |
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
+| `app.mount("/admin", admin_app)`: another `Salama` app with its own middleware, exception handlers and `/admin/docs` | same; its `lifespan` does not run either, and salama says so at startup |
 | `BackgroundTasks`, a `response: Response` parameter, `response.set_cookie(...)` | same |
 | a model for all query parameters, headers or cookies: `Annotated[Filters, Query()]` | same |
 | `jsonable_encoder`, `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... of the app | same |
@@ -198,7 +199,7 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 ## 5. Not available yet
 
 HTTP/2, TLS (put a proxy such as nginx or Caddy in front),
-and ASGI middleware and sub-applications.
+and ASGI middleware. Only a `Salama` app can be mounted, not an ASGI or WSGI app of another framework.
 
 ## 6. Workers or threads?
 

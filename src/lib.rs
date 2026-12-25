@@ -161,13 +161,62 @@ struct App {
     statics: Vec<StaticMount>,
     gzip: Option<Gzip>,
     limits: Limits,
-    /// `@app.exception_handler(RequestValidationError)`: (Request, [errors]) -> Response
     /// The route that answers what no other can (404, 405, 422), when the app has middleware or
     /// handlers for these errors; without them Rust answers alone.
     fallback: Option<usize>,
     /// the Salama object: `request.app`
     py_app: Py<PyAny>,
+    /// the app that was started: `py_app`, unless this one is mounted in another
+    root_app: Py<PyAny>,
     proxies: client::Proxies,
+    /// `app.mount("/admin", admin_app)`, longest prefix first
+    mounts: Vec<AppMount>,
+    /// routes[..user_routes] are the app's own; after them come /docs and the like
+    user_routes: usize,
+}
+
+struct AppMount {
+    prefix: String,
+    /// how many routes the app had when this was mounted: those go first, as in FastAPI
+    after: usize,
+    app: Arc<App>,
+}
+
+/// Where the app that handles the request is mounted ("/admin"), in the extensions of the request.
+#[derive(Clone)]
+struct Root(String);
+
+fn root_of<B>(req: &Request<B>) -> &str {
+    req.extensions().get::<Root>().map_or("", |r| r.0.as_str())
+}
+
+/// The mounted app that gets `path`, and the rest of the path. `route`: the route of `app` that matches too.
+fn mount_of<'a, 'p>(app: &'a App, path: &'p str, route: Option<usize>) -> Option<(&'a AppMount, &'p str)> {
+    app.mounts.iter().find_map(|m| {
+        let rest = path.strip_prefix(m.prefix.as_str())?;
+        let inside = rest.starts_with('/') || (rest.is_empty() && !m.prefix.is_empty());
+        let route_first = route.is_some_and(|ix| ix < m.after || ix >= app.user_routes);
+        (inside && !route_first).then_some((m, rest))
+    })
+}
+
+/// Hand the request to a mounted app, which sees the path without the prefix.
+fn handle_mounted(m: &AppMount, rest: &str, mut req: Request<Incoming>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Resp, Infallible>> + Send>> {
+    let root = format!("{}{}", root_of(&req), m.prefix);
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    if rest.is_empty() {
+        let mut r = respond(StatusCode::TEMPORARY_REDIRECT, "text/plain; charset=utf-8", Bytes::new());
+        if let Ok(v) = HeaderValue::from_str(&format!("{root}/{query}")) {
+            r.headers_mut().insert(hyper::header::LOCATION, v);
+        }
+        return Box::pin(std::future::ready(Ok(r)));
+    }
+    let Ok(pq) = hyper::http::uri::PathAndQuery::try_from(format!("{rest}{query}")) else {
+        return Box::pin(std::future::ready(Ok(json_error(StatusCode::NOT_FOUND, "Not Found"))));
+    };
+    *req.uri_mut() = hyper::Uri::from(pq);
+    req.extensions_mut().insert(Root(root));
+    Box::pin(handle_top(m.app.clone(), req))
 }
 
 /// Request limits (`Salama(max_body_bytes=..., ...)`).
@@ -359,6 +408,9 @@ fn cache_route(app: &App, req: &Request<Incoming>) -> Option<usize> {
     let ix = *m.value;
     let route = &app.routes[ix];
     route.cache_ttl?;
+    if mount_of(app, req.uri().path(), Some(ix)).is_some() {
+        return None;
+    }
     let h = req.headers();
     for cred in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
         if h.contains_key(&cred) && !route.vary.contains(&cred) {
@@ -380,7 +432,7 @@ async fn handle_cached(app: Arc<App>, req: Request<Incoming>, gzip: bool, route_
     let ttl = route.cache_ttl.unwrap();
     let head = req.method() == Method::HEAD;
     // decoded, so /items/%31 and /items/1 share an entry and invalidate(path=) finds both
-    let path = percent_decode(req.uri().path());
+    let path = percent_decode(&format!("{}{}", root_of(&req), req.uri().path()));
     // rest of the key: sorted query, vary header values, encoding
     // the query as sent: reordering it could mix up `?id=1&id=2` and `?id=2&id=1`, which the
     // handler may read differently
@@ -805,8 +857,33 @@ fn build_app(
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
     py_app: Py<PyAny>,
+    root_app: Py<PyAny>,
     trusted_proxies: Vec<String>,
+    user_routes: usize,
+    mounts: &Bound<'_, PyList>,
 ) -> PyResult<App> {
+    let py = routes.py();
+    let mut inner = Vec::new();
+    for m in mounts.iter() {
+        // (prefix, after, routes, app, cors, statics, gzip, limits, user_routes, mounts)
+        let t = m.cast::<PyTuple>()?;
+        let sub = build_app(
+            t.get_item(2)?.cast::<PyList>()?,
+            loops.iter().map(|l| l.clone_ref(py)).collect(),
+            submit.as_ref().map(|s| s.clone_ref(py)),
+            t.get_item(4)?.extract()?,
+            t.get_item(5)?.extract()?,
+            t.get_item(6)?.extract()?,
+            t.get_item(7)?.extract()?,
+            t.get_item(3)?.unbind(),
+            root_app.clone_ref(py),
+            trusted_proxies.clone(),
+            t.get_item(8)?.extract()?,
+            t.get_item(9)?.cast::<PyList>()?,
+        )?;
+        inner.push(AppMount { prefix: t.get_item(0)?.extract()?, after: t.get_item(1)?.extract()?, app: Arc::new(sub) });
+    }
+    inner.sort_by_key(|m| std::cmp::Reverse(m.prefix.len()));
     if !loops.is_empty() && submit.is_none() {
         return Err(PyValueError::new_err("event loops given without a submit function"));
     }
@@ -865,7 +942,10 @@ fn build_app(
         limits,
         fallback: None,
         py_app,
+        root_app,
         proxies: client::Proxies::new(&trusted_proxies)?,
+        mounts: inner,
+        user_routes,
     };
     for r in routes.iter() {
         // (method, path, handler, [(name, source, kind, required, default), ...], is_async)
@@ -975,6 +1055,8 @@ struct ReqData {
     ws: Option<Arc<ws::WsShared>>,
     app: Arc<App>,
     peer: SocketAddr,
+    /// where `app` is mounted; `path` starts with it
+    root: String,
     /// why the fallback route got this request
     problem: Option<Problem>,
 }
@@ -991,6 +1073,8 @@ enum Problem {
 struct PyRequest {
     d: Arc<ReqData>,
     state: pyo3::sync::PyOnceLock<Py<PyAny>>,
+    /// `request.app` while middleware of an outer app runs
+    outer: std::sync::Mutex<Option<Py<PyAny>>>,
 }
 
 impl PyRequest {
@@ -1001,11 +1085,11 @@ impl PyRequest {
             (true, false) => "ws",
             (true, true) => "wss",
         };
-        self.d.app.py_app.call_method1(py, "_url", (scheme, self.header("host"), path, query))
+        self.d.app.root_app.call_method1(py, "_url", (scheme, self.header("host"), path, query))
     }
 
     fn new(d: Arc<ReqData>) -> PyRequest {
-        PyRequest { d, state: pyo3::sync::PyOnceLock::new() }
+        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None) }
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -1036,12 +1120,21 @@ impl PyRequest {
     /// The Salama app.
     #[getter]
     fn app(&self, py: Python<'_>) -> Py<PyAny> {
-        self.d.app.py_app.clone_ref(py)
+        self.outer.lock().unwrap().as_ref().unwrap_or(&self.d.app.py_app).clone_ref(py)
+    }
+    fn _set_app(&self, app: Option<Py<PyAny>>) {
+        let old = std::mem::replace(&mut *self.outer.lock().unwrap(), app);
+        drop(old); // after the lock
+    }
+    /// Where the app of the route is mounted: "/admin", or "".
+    #[getter]
+    fn root_path(&self) -> &str {
+        &self.d.root
     }
     /// Anything you want to keep during this request; starts with what the lifespan yielded.
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.state.get_or_try_init(py, || self.d.app.py_app.call_method0(py, "_request_state")).map(|s| s.clone_ref(py))
+        self.state.get_or_try_init(py, || self.d.app.root_app.call_method0(py, "_request_state")).map(|s| s.clone_ref(py))
     }
     /// The address of the client: `.host`, `.port`.
     #[getter]
@@ -1062,7 +1155,8 @@ impl PyRequest {
     /// The URL of a route: `request.url_for("item", item_id=5)`; the name is that of the function, or `name=`.
     #[pyo3(signature = (name, /, **path_params))]
     fn url_for(&self, py: Python<'_>, name: &str, path_params: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
-        self.d.app.py_app.call_method1(py, "_url_for", (self.base_url(py)?, name, path_params))
+        let own = (&self.d.app.py_app, &self.d.root);
+        self.d.app.root_app.call_method1(py, "_url_for", (self.base_url(py)?, name, path_params, own.0, own.1))
     }
 
     /// For the fallback route: None (not found), the allowed methods (a 405) or the list of errors (a 422).
@@ -1891,6 +1985,17 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         None
     };
+    if !app.mounts.is_empty() {
+        let own = match &ws_match {
+            Some((ix, _)) => Some(*ix),
+            None if is_upgrade => None,
+            None => app.routers.get(req.method()).and_then(|r| r.at(&path).ok()).map(|m| *m.value),
+        };
+        if let Some((m, rest)) = mount_of(&app, &path, own) {
+            return handle_mounted(m, rest, req).await;
+        }
+    }
+    let root = root_of(&req).to_owned();
     let mut problem = None;
     let (route_ix, raw_params): (usize, Vec<(String, String)>) = match ws_match {
         Some(m) => m,
@@ -2120,7 +2225,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     let req_data = if route.needs_request {
         Some(Arc::new(ReqData {
             method,
-            path,
+            path: if root.is_empty() { path } else { root.clone() + &path },
             query: query_string,
             headers: raw_headers,
             path_params,
@@ -2128,6 +2233,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             ws: ws_conn.as_ref().map(|(sh, _)| sh.clone()),
             app: app.clone(),
             peer,
+            root,
             problem,
         }))
     } else {
@@ -2247,9 +2353,10 @@ async fn not_found(app: &App, req: &Request<Incoming>) -> Result<Resp, Option<St
             None => format!("{path}/"),
         };
         if app.routers.iter().any(|(m, r)| *m != *ws::WS_METHOD && r.at(&other).is_ok()) {
+            let root = root_of(req);
             let to = match req.uri().query() {
-                Some(q) => format!("{other}?{q}"),
-                None => other,
+                Some(q) => format!("{root}{other}?{q}"),
+                None => format!("{root}{other}"),
             };
             if let Ok(v) = HeaderValue::from_str(&to) {
                 let mut r = respond(StatusCode::TEMPORARY_REDIRECT, "text/plain; charset=utf-8", Bytes::new());
@@ -2436,7 +2543,12 @@ async fn gzip_response(resp: Resp, g: &Gzip) -> Resp {
 /// Outermost layer: CORS, then gzip when the client accepts it.
 async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
     // HEAD on a GET route: run it as GET and drop the body (like FastAPI/Starlette)
-    if req.method() == Method::HEAD && !app.routers.contains_key(&Method::HEAD) {
+    let path = req.uri().path();
+    let own = || app.routers.get(&Method::GET).and_then(|r| r.at(path).ok()).map(|m| *m.value);
+    if req.method() == Method::HEAD
+        && !app.routers.contains_key(&Method::HEAD)
+        && (app.mounts.is_empty() || mount_of(&app, path, own()).is_none())
+    {
         *req.method_mut() = Method::GET;
         let resp = Box::pin(handle_top(app, req)).await?;
         let (mut parts, body) = resp.into_parts();
@@ -2451,8 +2563,10 @@ async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, I
         }
         return Ok(Response::from_parts(parts, full(Bytes::new())));
     }
-    if let Some(m) = images::mount_for(req.uri().path()) {
-        return Ok(images::handle(m, req).await);
+    if root_of(&req).is_empty() {
+        if let Some(m) = images::mount_for(req.uri().path()) {
+            return Ok(images::handle(m, req).await);
+        }
     }
     let gzip = app.gzip.is_some() && accepts_gzip(req.headers());
     if let Some(ix) = cache_route(&app, &req) {
@@ -2697,7 +2811,7 @@ impl StopHandle {
 
 /// serve(app, routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None))]
+#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None, user_routes = usize::MAX, mounts = None))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
@@ -2715,8 +2829,14 @@ fn serve(
     limits: LimitsSpec,
     trusted_proxies: Vec<String>,
     stop: Option<Py<StopHandle>>,
+    user_routes: usize,
+    mounts: Option<Bound<'_, PyList>>,
 ) -> PyResult<()> {
-    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, py_app, trusted_proxies)?);
+    let root_app = py_app.clone_ref(py);
+    let mounts = mounts.unwrap_or_else(|| PyList::empty(py));
+    let app = Arc::new(build_app(
+        routes, loops, submit, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts,
+    )?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
     // Takes ownership of an already listening socket (the caller must detach() it).

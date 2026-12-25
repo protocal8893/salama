@@ -2356,6 +2356,7 @@ class Salama(_RouteMethods):
         self._cors: tuple | None = None
         self._meta: dict[tuple[str, str], dict] = {}
         self._statics: list[tuple[str, str, str]] = []
+        self._mounts: list[tuple[str, Salama, str | None, int]] = []  # (prefix, app, name, routes before it)
         self._images: list[tuple] = []
         self._gzip: tuple[int, int] | None = None
         self._module = sys._getframe(1).f_globals.get("__name__", "__main__")
@@ -2590,11 +2591,25 @@ class Salama(_RouteMethods):
                               f"salama.middleware work here; write others as `@app.middleware(\"http\") async def f(request, call_next)`")
 
     def mount(self, path: str, app: Any, name: str | None = None) -> None:
-        """`app.mount("/static", StaticFiles(directory="static"))`. Sub-applications are not supported."""
+        """`app.mount("/static", StaticFiles(directory="static"))`, or another Salama app:
+        `app.mount("/admin", admin)`. That app has its own middleware, exception handlers and docs
+        (/admin/docs) and sees paths without the prefix; the middleware of this app runs around it.
+        As in FastAPI, routes declared before the mount go first, and the lifespan of a mounted app does not run."""
+        if isinstance(app, Salama):
+            prefix = "/" + path.strip("/") if path.strip("/") else ""
+            if "{" in prefix:
+                raise SalamaError(f"mount({path!r}): a mounted app cannot have path parameters in its prefix; "
+                                  f"use APIRouter and app.include_router")
+            if app is self or self in app._all_mounted():
+                raise SalamaError(f"mount({path!r}): the app would be mounted in itself")
+            if any(p == prefix for p, *_ in self._mounts):
+                raise SalamaError(f"mount({path!r}): another app is already mounted there")
+            self._mounts.append((prefix, app, name, len(self._routes)))
+            return
         folder = getattr(app, "_salama_folder", None)
         if folder is None:
-            raise SalamaError(f"mount({path!r}): only StaticFiles (from salama.staticfiles) can be mounted; "
-                              f"for a group of routes use APIRouter and app.include_router")
+            raise SalamaError(f"mount({path!r}): only another Salama app or StaticFiles (from salama.staticfiles) can be "
+                              f"mounted; an ASGI or WSGI app of another framework cannot run in salama")
         self.mount_static(path, folder)
         if name:
             self._names.append((name, "/" + path.strip("/") + ("/" if path.strip("/") else "") + "{path:path}", "http"))
@@ -2620,6 +2635,16 @@ class Salama(_RouteMethods):
                     raise ValueError(f"url for {name!r}: {m[1]} is empty, and no route matches an empty part")
                 return _quote(value, safe="~!$&'()*+,;=:@")
             return URLPath(_PATH_PARAM.sub(fill, path), protocol)
+        for prefix, app, mount, _ in self._mounts:
+            if mount is not None and name == mount and path_params.keys() == {"path"}:
+                return URLPath(f"{prefix}/{_quote(str(path_params['path']).lstrip('/'), safe='/~!$&()*+,;=:@' + chr(39))}", "http")
+            inner = name if mount is None else name[len(mount) + 1:] if name.startswith(mount + ":") else None
+            if inner is not None:
+                try:
+                    url = app.url_path_for(inner, **path_params)
+                except NoMatchFound:
+                    continue
+                return URLPath(prefix + url, url.protocol)
         if wanted:
             raise NoMatchFound(f"{name!r} takes the path parameters {' or '.join(dict.fromkeys(wanted))}, "
                                f"not ({', '.join(path_params)})")
@@ -2640,8 +2665,8 @@ class Salama(_RouteMethods):
     def exception_handler(self, exc: Any) -> Callable[[Callable], Callable]:
         """`@app.exception_handler(MyError)`: `(request, exc) -> response` for errors raised by
         handlers and dependencies. `exc` is an exception class or the status code of an
-        HTTPException. RequestValidationError changes the 422 answers. The 404 / 405 of paths
-        without a route come from Rust and do not pass here."""
+        HTTPException: 404 and 405 also for paths without a route. RequestValidationError
+        changes the 422 answers."""
         def decorator(fn: Callable) -> Callable:
             self.add_exception_handler(exc, fn)
             return fn
@@ -2692,11 +2717,18 @@ class Salama(_RouteMethods):
                     return _drive(fn(request, e))
         return (method, path, guarded, plan, is_async, name)
 
-    def _fallback(self) -> tuple | None:
+    def _all_mounted(self) -> "list[Salama]":
+        return [a for _, app, *_ in self._mounts for a in (app, *app._all_mounted())]
+
+    def _overrides(self) -> list[dict]:
+        """dependency_overrides of this app and the mounted ones."""
+        return [dict(a.dependency_overrides) for a in (self, *self._all_mounted())]
+
+    def _fallback(self, middleware: list) -> tuple | None:
         """The route that answers unknown paths, wrong methods and invalid input when the app has something to
         say about them: middleware, or an exception handler for these errors. Otherwise Rust answers alone."""
         mine = (404, 405, HTTPException, RequestValidationError, Exception)
-        if not self._middleware and not any(e in self._exception_handlers for e in mine):
+        if not middleware and not any(e in self._exception_handlers for e in mine):
             return None
 
         def answer(request: Any) -> None:
@@ -2710,8 +2742,8 @@ class Salama(_RouteMethods):
         async def answer_async(request: Any) -> None:
             answer(request)
 
-        code = [*self._middleware, *self._exception_handlers.values()]
-        is_async = (any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in self._middleware))
+        code = [*middleware, *self._exception_handlers.values()]
+        is_async = (any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in middleware))
         return ("FALLBACK", "/", answer_async if is_async else answer, [("request", "request", "any", False, None)], is_async, "fallback")
 
     def mount_static(self, path: str = "/", directory: str = "static", index: str = "index.html") -> None:
@@ -2808,7 +2840,8 @@ class Salama(_RouteMethods):
 
         return decorator
 
-    def _with_middleware(self, route: tuple) -> tuple:
+    def _with_middleware(self, route: tuple, inner: "Salama | None" = None) -> tuple:
+        """`inner`: the mounted app the route belongs to, if it is not one of this app."""
         method, path, handler, plan, is_async, name = route
         req_name = next((n for n, src, *_ in plan if src == "request"), None)
         hidden = req_name is None
@@ -2830,8 +2863,12 @@ class Salama(_RouteMethods):
         if is_async or any_async_mw:
             async def wrapped(**values):
                 request = values.pop(req_name) if hidden else values[req_name]
+                if inner is not None:
+                    request._set_app(self)
 
                 async def endpoint(_req):
+                    if inner is not None:
+                        request._set_app(inner)
                     try:
                         out = handler(**values)
                         if inspect.isawaitable(out):
@@ -2849,8 +2886,12 @@ class Salama(_RouteMethods):
 
         def wrapped_sync(**values):
             request = values.pop(req_name) if hidden else values[req_name]
+            if inner is not None:
+                request._set_app(self)
 
             def endpoint(_req):
+                if inner is not None:
+                    request._set_app(inner)
                 try:
                     return to_response(handler(**values))
                 except (HTTPException, RequestValidationError) as e:
@@ -3309,49 +3350,79 @@ class Salama(_RouteMethods):
 
     def _check_middleware(self) -> None:
         """Raise SalamaError for middleware/route mismatches before any process starts."""
-        for r in self._routes:
-            if self._middleware and r[0] != "WEBSOCKET":
-                self._with_middleware(r)
+        for app in (self, *self._all_mounted()):
+            if app is not self and app._images:
+                raise SalamaError(f"images() of the mounted app {app.title!r}: call it on the main app")
+            for r in app._routes:
+                if self._middleware and r[0] != "WEBSOCKET":
+                    self._with_middleware(r)
+        for _, app, *_ in self._mounts:
+            app._check_middleware()
 
-    def _serve(self, host: str, port: int, threads: int, loops: int, on_ready: Callable[[], socket.socket],
-               banner: bool = False, stop: Any = None) -> None:
-        """Run the startup hooks, call on_ready (opens the port, returns the listening socket), then serve."""
+    def _build(self, outer: "tuple[Salama, ...]" = (), root: str = "") -> tuple[list, int, list]:
+        """What Rust needs of this app: (routes, how many are its own, mounted apps). `outer`: the apps it is
+        mounted in, the nearest first; their middleware runs around these routes too."""
         if self.dependency_overrides:
             routes = [self._rebuild[(r[0], r[1])]() if (r[0], r[1]) in self._rebuild else r for r in self._routes]
         else:
             routes = list(self._routes)
-        spec = self.openapi()
-        fallback = self._fallback()
+        count = len(routes)
+        taken = {(r[0], r[1]) for r in routes}
+
+        def page(path: str, answer: Callable) -> None:
+            routes.append(("GET", path, answer, [], False, "docs"))
+
+        if self.openapi_url and ("GET", self.openapi_url) not in taken:
+            spec = self.openapi()
+            if root and all(s.get("url") != root for s in self.servers):
+                spec["servers"] = [{"url": root}, *self.servers]
+            page(self.openapi_url, lambda: spec)
+        if self.openapi_url and self.docs_url and ("GET", self.docs_url) not in taken:
+            back = self.docs_url.rstrip("/") + "/oauth2-redirect"
+            docs = _DOCS_HTML.format(title=html.escape(self.title), url=_json.dumps(root + self.openapi_url),
+                                     more=_json.dumps(self._swagger).replace("<", "\\u003c"), redirect=_json.dumps(root + back))
+            page(self.docs_url, lambda: HTMLResponse(docs))
+            flows = [f for m in self._meta.values() for s, _ in m.get("security", ()) for f in s.model.get("flows", ())]
+            if {"authorizationCode", "implicit"} & set(flows) and ("GET", back) not in taken:
+                page(back, lambda: HTMLResponse(_DOCS_REDIRECT_HTML))
+        middleware = [m for app in (self, *outer) for m in app._middleware]
+        fallback = self._fallback(middleware)
         if fallback:
             routes.append(fallback)
         if self._exception_handlers:
             routes = [r if r[0] == "WEBSOCKET" else self._with_exception_handlers(r) for r in routes]
-        if self._middleware:
-            cached = [p for (m, p), meta in self._meta.items() if meta.get("cache")]
+        if middleware:
+            cached = [root + p for (m, p), meta in self._meta.items() if meta.get("cache")]
             if cached:
                 print(f"salama: warning: middleware does not run for answers served from the response cache "
                       f"({', '.join(cached[:3])}{'...' if len(cached) > 3 else ''}); do not rely on middleware "
                       f"for access control on cache= routes", file=sys.stderr)
-            routes = [r if r[0] == "WEBSOCKET" else self._with_middleware(r) for r in routes]
-        routes = [(r[0], _REST_PARAM.sub(r"{*\1}", r[1]), r[2], [(p[0], p[1], _rust_kind(p[2]), *p[3:]) for p in r[3]], r[4],
-                   self._meta.get((r[0], r[1]), {}).get("cache", 0.0),
-                   self._meta.get((r[0], r[1]), {}).get("vary", []),
-                   self._meta.get((r[0], r[1]), {}).get("ws")) for r in routes]
+        for app in (self, *outer):
+            if app._middleware:
+                routes = [r if r[0] == "WEBSOCKET" else app._with_middleware(r, self if outer else None) for r in routes]
+        if outer and (self._lifespan or self._startup or self._shutdown or self._loop_startup or self._loop_shutdown):
+            print(f"salama: warning: the lifespan and startup / shutdown functions of {self.title!r}, mounted at {root or '/'}, "
+                  f"do not run (as in FastAPI); start what it needs in the lifespan of the main app", file=sys.stderr)
+        out = [(r[0], _REST_PARAM.sub(r"{*\1}", r[1]), r[2], [(p[0], p[1], _rust_kind(p[2]), *p[3:]) for p in r[3]], r[4],
+                self._meta.get((r[0], r[1]), {}).get("cache", 0.0),
+                self._meta.get((r[0], r[1]), {}).get("vary", []),
+                self._meta.get((r[0], r[1]), {}).get("ws")) for r in routes]
+        mounts = []
+        for prefix, app, _, after in self._mounts:
+            sub, n, deeper = app._build((self, *outer), root + prefix)
+            mounts.append((prefix, after, sub, app, app._cors, app._statics, app._gzip, app._limits, n, deeper))
+        return out, count, mounts
+
+    def _serve(self, host: str, port: int, threads: int, loops: int, on_ready: Callable[[], socket.socket],
+               banner: bool = False, stop: Any = None) -> None:
+        """Run the startup hooks, call on_ready (opens the port, returns the listening socket), then serve."""
+        routes, count, mounts = self._build()
         salama_core.cache_configure(*self._cache_limits)
-        taken = {(r[0], r[1]) for r in routes}
-        if self.openapi_url and ("GET", self.openapi_url) not in taken:
-            routes.append(("GET", self.openapi_url, lambda: spec, [], False))
-        if self.openapi_url and self.docs_url and ("GET", self.docs_url) not in taken:
-            docs = HTMLResponse(_DOCS_HTML.format(title=html.escape(self.title), url=_json.dumps(self.openapi_url),
-                                                  more=_json.dumps(self._swagger).replace("<", "\\u003c"),
-                                                  redirect=_json.dumps(self.docs_url.rstrip("/") + "/oauth2-redirect")))
-            routes.append(("GET", self.docs_url, lambda: docs, [], False))
-            flows = [f for m in self._meta.values() for s, _ in m.get("security", ()) for f in s.model.get("flows", ())]
-            back = self.docs_url.rstrip("/") + "/oauth2-redirect"
-            if {"authorizationCode", "implicit"} & set(flows) and ("GET", back) not in taken:
-                redirect = HTMLResponse(_DOCS_REDIRECT_HTML)
-                routes.append(("GET", back, lambda: redirect, [], False))
-        needs_loops = any(r[4] for r in routes) or bool(self._loop_startup or self._loop_shutdown or self._lifespan)
+
+        def is_async(routes: list, mounts: list) -> bool:
+            return any(r[4] for r in routes) or any(is_async(m[2], m[9]) for m in mounts)
+
+        needs_loops = is_async(routes, mounts) or bool(self._loop_startup or self._loop_shutdown or self._lifespan)
         gil = getattr(sys, "_is_gil_enabled", lambda: True)()
         # With the GIL, extra loop threads only fight over it (measured: 2 loops were
         # ~30% slower than 1), so default to one loop; free-threaded: one per thread.
@@ -3371,7 +3442,7 @@ class Salama(_RouteMethods):
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
             self._server = host if port == 80 else f"{host}:{port}"
             salama_core.serve(self, routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
-                            self._statics, self._gzip, self._limits, self._trusted_proxies, stop)
+                            self._statics, self._gzip, self._limits, self._trusted_proxies, stop, count, mounts)
         finally:
             _STOPPING.set()
             import signal
@@ -3414,7 +3485,14 @@ class Salama(_RouteMethods):
             host = self._server
         return URL(f"{scheme}://{host}{path}{'?' if query else ''}{query}")
 
-    def _url_for(self, base_url: URL, name: str, path_params: dict | None) -> URL:
+    def _url_for(self, base_url: URL, name: str, path_params: dict | None, app: "Salama", root: str) -> URL:
+        """`app`: the one that has the route of the request, mounted at `root`. Its own names go first."""
+        if app is not self:
+            try:
+                url = app.url_path_for(name, **(path_params or {}))
+                return URLPath(root + url, url.protocol).make_absolute_url(base_url)
+            except NoMatchFound:
+                pass
         return self.url_path_for(name, **(path_params or {})).make_absolute_url(base_url)
 
     _address = staticmethod(Address)

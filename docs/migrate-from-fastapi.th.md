@@ -35,6 +35,7 @@ app = Salama(title="Shop")
 | ใส่ `-> Model` แล้วกรองคำตอบและขึ้นในเอกสารให้ | เหมือนเดิม |
 | `APIRouter(prefix=, tags=, dependencies=)` และ `app.include_router(router, ...)` | เหมือนเดิม |
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
+| `app.mount("/admin", admin_app)`: แอป `Salama` อีกตัวที่มี middleware, exception handler และ `/admin/docs` ของตัวเอง | เหมือนเดิม `lifespan` ของแอปย่อยก็ไม่ทำงานเหมือนกัน และ salama จะเตือนตอนเริ่มแอป |
 | `BackgroundTasks`, พารามิเตอร์ `response: Response`, `response.set_cookie(...)` | เหมือนเดิม |
 | model เดียวรับ query, header หรือ cookie ทั้งหมด: `Annotated[Filters, Query()]` | เหมือนเดิม |
 | `jsonable_encoder` และ `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... ของแอป | เหมือนเดิม |
@@ -186,7 +187,7 @@ async def genres():
 ## 5. ยังไม่มี
 
 HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า),
-และ ASGI middleware กับแอปย่อย
+และ ASGI middleware ส่วนการ mount ใช้ได้กับแอป `Salama` เท่านั้น ไม่ใช่แอป ASGI หรือ WSGI ของ framework อื่น
 
 ## 6. ใช้ workers หรือ threads?
 
