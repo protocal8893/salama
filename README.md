@@ -62,7 +62,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 - `async def` handler: รันบน asyncio event loop ที่ Salama สร้างเอง (ใช้ uvloop ถ้ามี) ส่งงานข้ามเธรดด้วย `call_soon_threadsafe` แล้วให้ Rust รอผลแบบ async
 - `Depends(...)` แบบ FastAPI รวม dependency ซ้อนกัน, dependency แบบ `yield` (sync/async) และ cache ต่อ request พารามิเตอร์ของ dependency ถูกรวมเข้า request plan ทำให้ Rust ตรวจให้ด้วย
 - `@app.on_loop_startup`: รันโค้ดตอนเริ่มบนทุก event loop เช่นสร้าง connection pool ต่อ loop
-- `Request` object (`method`, `path`, `headers`, `query_params`, `path_params`, `body`, `json()`) แค่ประกาศพารามิเตอร์ชนิด `Request`
+- `Request` object (`method`, `path`, `headers`, `query_params`, `path_params`, `body`, `json()`, `url`, `client`, `state`, `app`) แค่ประกาศพารามิเตอร์ชนิด `Request`
 - `Response`, `JSONResponse`, `PlainTextResponse` สำหรับตั้ง status code และ header เอง
 - **cache คำตอบใน Rust** (`@app.get(..., cache=30, vary=[...])`, `app.cache.invalidate/clear/stats`): คำขอซ้ำตอบโดยไม่เรียก Python (ดู docs/migrate-from-fastapi.th.md ข้อ 4)
 - **driver Postgres ใน Rust** (`salama.Postgres`: `fetch/fetchrow/fetchval/execute` แบบ asyncpg และ `fetch_json` ที่แปลงแถวเป็น JSON ใน Rust) pool เดียวใช้ร่วมทุกเธรด, เข้ารหัสด้วย TLS (`sslmode`, `sslrootcert` ใน DSN) และแก้ N+1 ด้วย `db.loader()` / `db.fetch_children()` (ดู docs/database.th.md)
@@ -197,7 +197,7 @@ maturin build --release             # สร้างไฟล์ wheel ใน t
 uv pip install asyncpg httpx
 psql -U postgres -f bench\setup_db.sql      # สร้างฐานข้อมูล bench ครั้งเดียว
 python tests\test_app.py             # ทั้งหมด
-python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port cli
+python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port form security request cli
 ```
 
 รัน benchmark (ต้องติดตั้ง `oha` ก่อน: `winget install hatoo.oha` หรือ `cargo install oha`)

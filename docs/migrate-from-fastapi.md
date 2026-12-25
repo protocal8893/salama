@@ -51,6 +51,7 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `def` and `async def` handlers | same (see "threads" below) |
 | `Depends(...)`, nested, with `yield`, cached per request | same |
 | `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | same names |
+| `request.url`, `base_url`, `client`, `state`, `app`, and `app.state`; also on `WebSocket` | same |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` with `status_code` and `headers` | same |
 | `@app.middleware("http")` with `(request, call_next)` | same signature |
 | `/docs` and `/openapi.json` | same |
@@ -87,6 +88,16 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   validates the whole value instead, in Python: the same result as FastAPI, a little slower.
 - **Rust is stricter about numbers in JSON:** `{"price": "9.99"}` or `{"quantity": 2.0}` for an `int` get
   `422`; pydantic would convert them. Send numbers as numbers.
+- **`app.state` in a lifespan:** what the lifespan stores there (`app.state.pool = ...`), or yields as a dict
+  (then in `request.state`), is kept per event loop, and a handler gets the one of its own loop. So a pool made
+  in the lifespan works unchanged. Values you set elsewhere are shared by the whole process.
+- **Behind a proxy**, `request.client` and the `https` of `request.url` come from `X-Forwarded-For` and
+  `X-Forwarded-Proto`, but only when a trusted proxy sent them: by default one on the same machine, as in
+  uvicorn. For a proxy elsewhere (Docker, a load balancer): `Salama(trusted_proxies=["172.16.0.0/12"])`.
+  `"*"` trusts everyone: only for a server that clients cannot reach directly, because anyone can write
+  these headers.
+- **`request.url.path` is as it was sent:** `/a%20b`, where FastAPI gives `/a b`. Routes are matched the same
+  way, so a check on the path in a middleware sees what the router sees.
 - **`request.json()` and `request.body` are not awaited:** write `data = request.json()` and `request.body`
   (no `await`, no parentheses), because the body has already arrived.
 - **A `str` returned from a handler is sent as text**, not as a quoted JSON string; `JSONResponse("hi")`
@@ -180,8 +191,7 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 
 HTTP/2, TLS (put a proxy such as nginx or Caddy in front),
 ASGI middleware and sub-applications,
-WebSockets in `TestClient`, and `request.url`, `request.client`, `request.state` and `request.app` (import your `app`, or
-use a dependency).
+WebSockets in `TestClient`, and `request.url_for()`.
 
 ## 6. Workers or threads?
 

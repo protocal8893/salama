@@ -50,6 +50,7 @@ app = Salama(title="Shop")
 | handler แบบ `def` และ `async def` | เหมือนเดิม (ดูเรื่องเธรดด้านล่าง) |
 | `Depends(...)` ซ้อนกันได้, แบบ `yield`, cache ต่อ request | เหมือนเดิม |
 | `Request` (`method`, `path`, `headers`, `query_params`, `path_params`, `cookies`, `body`, `json()`) | ชื่อเดียวกัน |
+| `request.url`, `base_url`, `client`, `state`, `app` และ `app.state` ใช้กับ `WebSocket` ได้ด้วย | เหมือนเดิม |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` พร้อม `status_code` และ `headers` | เหมือนเดิม |
 | `@app.middleware("http")` แบบ `(request, call_next)` | รูปแบบเดียวกัน |
 | `/docs` และ `/openapi.json` | เหมือนเดิม |
@@ -83,6 +84,15 @@ app = Salama(title="Shop")
   alias, `model_config` หรือชนิดอย่าง `UUID`) pydantic จะตรวจทั้งก้อนใน Python แทน ได้ผลเหมือน FastAPI แต่ช้าลงเล็กน้อย
 - **Rust เข้มกว่าเรื่องตัวเลขใน JSON:** `{"price": "9.99"}` หรือ `{"quantity": 2.0}` สำหรับ `int` จะได้ `422`
   ส่วน pydantic จะแปลงให้ ให้ส่งตัวเลขเป็นตัวเลข
+- **`app.state` ใน lifespan:** ค่าที่ lifespan เก็บไว้ (`app.state.pool = ...`) หรือ `yield` ออกมาเป็น dict (จะไปอยู่ใน
+  `request.state`) จะแยกเก็บตาม event loop และ handler จะได้ค่าของ loop ที่ตัวเองทำงานอยู่ pool ที่สร้างใน lifespan
+  จึงใช้ได้โดยไม่ต้องแก้โค้ด ส่วนค่าที่ตั้งจากที่อื่นใช้ร่วมกันทั้ง process
+- **เมื่ออยู่หลัง proxy** ค่า `request.client` และ `https` ใน `request.url` มาจาก `X-Forwarded-For` กับ
+  `X-Forwarded-Proto` แต่เชื่อเฉพาะที่ proxy ที่ไว้ใจส่งมา ค่าเริ่มต้นคือ proxy ในเครื่องเดียวกัน เหมือน uvicorn
+  ถ้า proxy อยู่ที่อื่น (Docker, load balancer) ใช้ `Salama(trusted_proxies=["172.16.0.0/12"])` ส่วน `"*"` คือเชื่อทุกคน
+  ใช้เฉพาะเมื่อคนนอกต่อเข้าเซิร์ฟเวอร์ตรง ๆ ไม่ได้ เพราะใครก็เขียน header พวกนี้เองได้
+- **`request.url.path` เป็นแบบที่ส่งมาจริง:** ได้ `/a%20b` ส่วน FastAPI ได้ `/a b` การจับคู่ route ก็ใช้แบบเดียวกัน
+  การเช็ก path ใน middleware จึงเห็นตรงกับที่ router เห็น
 - **`request.json()` และ `request.body` ไม่ต้อง `await`:** เขียน `data = request.json()` และ `request.body`
   (ไม่มี `await` และ `body` ไม่มีวงเล็บ) เพราะ body มาถึงครบแล้ว
 - **handler ที่ return `str` จะส่งเป็นข้อความธรรมดา** ไม่ใช่ JSON ที่มีเครื่องหมายคำพูด ถ้าต้องการแบบ JSON ใช้
@@ -168,7 +178,7 @@ async def genres():
 ## 5. ยังไม่มี
 
 HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า),
-ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url`, `request.client`, `request.state`, `request.app` (ให้ import `app` มาใช้ หรือใช้ dependency)
+ASGI middleware และแอปย่อย, WebSocket ใน `TestClient` และ `request.url_for()`
 
 ## 6. ใช้ workers หรือ threads?
 

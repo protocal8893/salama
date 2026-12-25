@@ -49,6 +49,7 @@ from pathlib import Path as _FsPath
 from typing import Any, Callable
 
 from . import salama_core, status
+from .datastructures import URL, Address, AppState, State, _STARTING
 from .salama_core import Request
 from .images import image_url, img_tag
 
@@ -579,6 +580,14 @@ class WebSocket:
         self.path_params = request.path_params
         self.url_path = request.path
 
+    # as in Request
+    app = property(lambda self: self._req.app)
+    url = property(lambda self: self._req.url)
+    base_url = property(lambda self: self._req.base_url)
+    client = property(lambda self: self._req.client)
+    state = property(lambda self: self._req.state)
+    cookies = property(lambda self: self._req.cookies)
+
     def __repr__(self) -> str:
         return f"<WebSocket {self.url_path} #{self._c.id()}>"
 
@@ -968,6 +977,7 @@ def _worker_main(app: "Salama", sock: socket.socket | None, host: str, port: int
         pass
 
 _SCALARS = {int: "int", float: "float", str: "str", bool: "bool"}
+_HOST_HEADER = re.compile(r"(?:[A-Za-z0-9._~%!$&'()*+,;=-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?")
 _LIFESPANS: dict = {}  # event loop -> entered lifespan context
 _PATH_PARAM = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*)(?::path)?}")
 _REST_PARAM = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*):path}")  # `{name:path}`: the rest of the path, with its slashes
@@ -2190,18 +2200,36 @@ class APIRouter(_RouteMethods):
         return decorator
 
 
+def _networks(proxies: Any) -> list[str]:
+    import ipaddress
+    out = []
+    for p in proxies:
+        try:
+            out.append("*" if p == "*" else str(ipaddress.ip_network(p, strict=False)))
+        except ValueError:
+            raise SalamaError(f"Salama(trusted_proxies=): {p!r} is not an IP address or a network like "
+                              f"'10.0.0.0/8'") from None
+    return out
+
+
 class Salama(_RouteMethods):
     def __init__(self, title: str = "Salama API", version: str = "0.0.1", lifespan: Callable | None = None,
                  cache_max_bytes: int = 64 * 1024 * 1024, cache_entry_max_bytes: int = 1024 * 1024,
                  max_body_bytes: int = 16 * 1024 * 1024, header_timeout: float = 30.0, body_timeout: float = 60.0,
                  max_connections: int = 10_000, *, description: str = "", summary: str | None = None,
                  dependencies: list[Depends] | None = None, docs_url: str | None = "/docs",
-                 openapi_url: str | None = "/openapi.json", openapi_tags: list[dict] | None = None):
+                 openapi_url: str | None = "/openapi.json", openapi_tags: list[dict] | None = None,
+                 trusted_proxies: list[str] | str = ("127.0.0.1", "::1")):
         """dependencies: run for every route. docs_url / openapi_url: None turns the page off.
 
         lifespan: like FastAPI's, an async context manager factory `lifespan(app)`; code before
         `yield` runs at start-up and code after it at shutdown. salama enters it once on *every*
-        event loop (per-loop resources such as database pools belong there).
+        event loop (per-loop resources such as database pools belong there). What it stores in
+        `app.state`, or yields as a dict (then in `request.state`), is the one of the handler's loop.
+
+        trusted_proxies: addresses or networks ("10.0.0.0/8") of proxies in front of salama, "*" = any.
+        Only their X-Forwarded-For / X-Forwarded-Proto headers set `request.client` and the https of
+        `request.url`; from anyone else they are ignored, because a client can write anything there.
 
         cache_max_bytes / cache_entry_max_bytes: limits of the response cache (routes with `cache=`),
         per process.
@@ -2230,7 +2258,10 @@ class Salama(_RouteMethods):
         self._module = sys._getframe(1).f_globals.get("__name__", "__main__")
         self.description, self.summary, self.openapi_tags = description, summary, openapi_tags
         self.docs_url, self.openapi_url = docs_url, openapi_url
-        self.state = types.SimpleNamespace()
+        self.state = AppState()
+        self._trusted_proxies = _networks([trusted_proxies] if isinstance(trusted_proxies, str) else trusted_proxies)
+        self._lifespan_states: dict[Any, dict] = {}  # event loop -> what its lifespan yielded
+        self._server = "127.0.0.1"
         #: {dependency: replacement}, for tests (as in FastAPI)
         self.dependency_overrides: dict[Callable, Callable] = {}
         self._dependencies = list(dependencies or [])
@@ -3160,8 +3191,9 @@ class Salama(_RouteMethods):
             if banner:
                 print(f"Salama serving {len(self._routes)} routes on http://{host}:{port} "
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
-            salama_core.serve(routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
-                            self._statics, self._gzip, self._limits, self._invalid_hook(), stop)
+            self._server = host if port == 80 else f"{host}:{port}"
+            salama_core.serve(self, routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
+                            self._statics, self._gzip, self._limits, self._invalid_hook(), self._trusted_proxies, stop)
         finally:
             _STOPPING.set()
             import signal
@@ -3197,6 +3229,22 @@ class Salama(_RouteMethods):
             else:
                 asyncio.run(wait())
 
+    # -- called from Rust for `request.url`, `.client` and `.state` ---------
+    def _url(self, scheme: str, host: str | None, path: str, query: str) -> URL:
+        m = _HOST_HEADER.fullmatch(host or "")
+        if m is None or int(m[1] or 0) > 65535:  # missing or nonsense
+            host = self._server
+        return URL(f"{scheme}://{host}{path}{'?' if query else ''}{query}")
+
+    _address = staticmethod(Address)
+
+    def _request_state(self) -> State:
+        states = self._lifespan_states
+        if not states:
+            return State()
+        mine = states.get(asyncio._get_running_loop())
+        return State(next(iter(states.values())) if mine is None else mine)  # a `def` handler runs on no loop
+
     async def _loop_exit(self) -> None:
         """Runs on each event loop at shutdown: background tasks finish, then on_loop_shutdown
         hooks, then the lifespan exit."""
@@ -3207,8 +3255,12 @@ class Salama(_RouteMethods):
         for fn in self._loop_shutdown:
             await fn()
         cm = _LIFESPANS.pop(asyncio.get_running_loop(), None)
-        if cm is not None:
-            await cm.__aexit__(None, None, None)
+        try:
+            if cm is not None:
+                await cm.__aexit__(None, None, None)
+        finally:
+            self._lifespan_states.pop(here, None)
+            self.state._loop_closed(here)
 
     def _start_loop(self, i: int) -> asyncio.AbstractEventLoop:
         try:
@@ -3229,17 +3281,21 @@ class Salama(_RouteMethods):
 
         def main() -> None:
             asyncio.set_event_loop(loop)
+            _STARTING.set(loop)
             try:
                 for fn in self._loop_startup:
                     loop.run_until_complete(fn())
                 if self._lifespan is not None:
                     cm = self._lifespan(self)
-                    loop.run_until_complete(cm.__aenter__())
+                    yielded = loop.run_until_complete(cm.__aenter__())
                     _LIFESPANS[loop] = cm
+                    if isinstance(yielded, dict):
+                        self._lifespan_states[loop] = yielded
             except BaseException as e:  # surface startup errors to the caller
                 error.append(e)
                 ready.set()
                 return
+            _STARTING.set(None)
             ready.set()
             loop.run_forever()
 

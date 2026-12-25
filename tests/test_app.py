@@ -1171,6 +1171,142 @@ def security_tests(check) -> None:
         p.wait(5)
 
 
+def request_tests(check) -> None:
+    """request.url, .client, .state, .app and app.state, also with several event loops and behind proxies."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from request_cases import results
+
+    from salama import JSONResponse, Request, RequestValidationError, Salama, SalamaError
+    from salama.datastructures import URL, Address, State
+
+    p = start(ROOT / "tests" / "app_request.py", 8328, "3")
+    try:
+        for name, got, expected in results("127.0.0.1:8328"):
+            check(f"request: {name}", got, expected)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(16) as pool:
+            seen = list(pool.map(lambda _: json.loads(call(8328, "/loop")[1]), range(200)))
+        check("request: lifespan values are those of the handler's loop",
+              (len({s["here"] for s in seen}), all(s["app"] and s["yielded"] for s in seen)), (3, True))
+        try:
+            import asyncio
+
+            import websockets
+
+            async def talk():
+                h = {"X-Forwarded-For": "1.2.3.4", "X-Forwarded-Proto": "https", "Cookie": "a=1"}
+                async with websockets.connect("ws://127.0.0.1:8328/ws?q=1", additional_headers=h) as ws:
+                    return json.loads(await ws.recv())
+            check("request: websocket", asyncio.run(talk()), ["wss://127.0.0.1:8328/ws?q=1", "1.2.3.4", True, "hi", 1, {"a": "1"}])
+        except ImportError:
+            print("SKIP request: websocket (needs websockets)")
+    finally:
+        p.terminate()
+        p.wait(5)
+
+    u = URL("https://ann:pw@[::1]:8000/a%20b?x=1#f")
+    check("request: URL parts", [u.username, u.password, u.hostname, u.port, u.path, u.query, u.fragment, u.is_secure],
+          ["ann", "pw", "::1", 8000, "/a%20b", "x=1", "f", True])
+    check("request: URL.replace", [str(u.replace(port=None)), str(u.replace(username=None, password=None, hostname="b.c")), str(URL(scheme="http", netloc="a", path="/b"))],
+          ["https://ann:pw@[::1]/a%20b?x=1#f", "https://b.c:8000/a%20b?x=1#f", "http://a/b"])
+    check("request: URL equality and repr", [u == str(u), "pw" in repr(u), len({u, URL(str(u))})], [True, False, 1])
+    import copy
+    s = State({"a": 1})
+    s.b = 2
+    s["c"] = 3
+    del s.a
+    check("request: State", [s.b, s["c"], "a" in s, sorted(s), len(s), copy.deepcopy(s).b], [2, 3, False, ["b", "c"], 2, 2])
+    try:
+        got = State({"user": 1}).usr
+    except AttributeError as e:
+        got = str(e)
+    check("request: a missing name says what there is", got, "nothing was stored as state.usr (there is: user)")
+
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP request: the rest (needs httpx)")
+        return
+
+    def make(**kw):
+        app = Salama(**kw)
+
+        @app.get("/who")
+        def who(request: Request, again: Request, n: int = 0):
+            again.state.x = 1
+            return [request.client.host, request.url.scheme, request.state.x, request is again, isinstance(request.client, Address)]
+
+        @app.get("/p/{rest}")
+        def path(request: Request, rest: str):
+            return [request.url.path, request.path, rest]
+
+        @app.get("/cycle")
+        def cycle(request: Request):
+            import weakref
+
+            class Thing:
+                pass
+            t = Thing()
+            alive.append(weakref.ref(t))
+            request.state.me, request.state.thing = request, t
+            return 1
+
+        @app.exception_handler(RequestValidationError)
+        def invalid(request, exc):
+            return JSONResponse([request.url.path, request.client.host, request.app is app], status_code=422)
+        return app
+
+    alive: list = []
+    h = {"X-Forwarded-For": "1.2.3.4", "X-Forwarded-Proto": "https"}
+    for trusted, want in ((["127.0.0.1"], ["1.2.3.4", "https"]), ([], ["127.0.0.1", "http"]), ("*", ["1.2.3.4", "https"]),
+                          (["10.0.0.0/8"], ["127.0.0.1", "http"]), (["127.0.0.0/8"], ["1.2.3.4", "https"])):
+        with TestClient(make(trusted_proxies=trusted)) as c:
+            check(f"request: trusted_proxies={trusted}", c.get("/who", headers=h).json(), [*want, 1, True, True])
+    with TestClient(make()) as c:
+        check("request: in a validation handler", c.get("/who?n=x").json(), ["/who", "127.0.0.1", True])
+        check("request: url.path is as it was sent, like the routes match it", c.get("/p/a%20b%2Fc").json(),
+              ["/p/a%20b%2Fc", "/p/a%20b%2Fc", "a b/c"])
+        for _ in range(5):
+            c.get("/cycle")
+        import gc
+        for _ in range(20):
+            gc.collect()
+            if not any(r() for r in alive):
+                break
+            time.sleep(0.05)
+        check("request: kept in its own state, it is still freed", [r() for r in alive], [None] * 5)
+    for wrong in ("localhost", "10.0.0.0/33", ""):
+        try:
+            Salama(trusted_proxies=[wrong])
+            got = "no error"
+        except SalamaError as e:
+            got = "not an IP address" in str(e)
+        check(f"request: trusted_proxies={wrong!r} is an error at once", got, True)
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.pool = "open"
+        yield
+    app = Salama(lifespan=lifespan)
+    app.state.pool = None
+
+    @app.get("/sync")
+    def sync():
+        return [app.state.pool]
+
+    @app.get("/set")
+    async def set_():
+        app.state.pool = "changed"
+        return [app.state.pool]
+    with TestClient(app) as c:
+        check("request: app.state from the lifespan, in def and async handlers",
+              [c.get(p).json() for p in ("/sync", "/set", "/sync")], [["open"], ["changed"], ["changed"]])
+    with TestClient(app) as c:
+        check("request: app.state after a restart", c.get("/sync").json(), ["open"])
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -1691,7 +1827,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

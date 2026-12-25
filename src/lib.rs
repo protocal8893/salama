@@ -5,6 +5,7 @@
 //! happens here, in Rust: HTTP, routing, query/body parsing, validation (with a
 //! FastAPI-style 422 before Python is touched) and JSON encoding of the result.
 
+mod client;
 mod form;
 mod images;
 mod pg;
@@ -162,6 +163,9 @@ struct App {
     limits: Limits,
     /// `@app.exception_handler(RequestValidationError)`: (Request, [errors]) -> Response
     on_invalid: Option<Py<PyAny>>,
+    /// the Salama object: `request.app`
+    py_app: Py<PyAny>,
+    proxies: client::Proxies,
 }
 
 /// Request limits (`Salama(max_body_bytes=..., ...)`).
@@ -795,6 +799,8 @@ fn build_app(
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
     on_invalid: Option<Py<PyAny>>,
+    py_app: Py<PyAny>,
+    trusted_proxies: Vec<String>,
 ) -> PyResult<App> {
     if !loops.is_empty() && submit.is_none() {
         return Err(PyValueError::new_err("event loops given without a submit function"));
@@ -852,6 +858,8 @@ fn build_app(
         gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
         limits,
         on_invalid,
+        py_app,
+        proxies: client::Proxies::new(&trusted_proxies)?,
     };
     for r in routes.iter() {
         // (method, path, handler, [(name, source, kind, required, default), ...], is_async)
@@ -954,11 +962,35 @@ struct ReqData {
     path_params: Vec<(String, String)>,
     body: Bytes,
     ws: Option<Arc<ws::WsShared>>,
+    app: Arc<App>,
+    peer: SocketAddr,
 }
 
+/// One object per request, whatever the number of parameters that ask for it: they share `state`.
 #[pyclass(frozen, name = "Request", module = "salama")]
 struct PyRequest {
     d: Arc<ReqData>,
+    state: pyo3::sync::PyOnceLock<Py<PyAny>>,
+}
+
+impl PyRequest {
+    fn make_url(&self, py: Python<'_>, path: &str, query: &str) -> PyResult<Py<PyAny>> {
+        let scheme = match (self.d.ws.is_some(), self.d.app.proxies.secure(self.d.peer, &self.d.headers)) {
+            (false, false) => "http",
+            (false, true) => "https",
+            (true, false) => "ws",
+            (true, true) => "wss",
+        };
+        self.d.app.py_app.call_method1(py, "_url", (scheme, self.header("host"), path, query))
+    }
+
+    fn new(d: Arc<ReqData>) -> PyRequest {
+        PyRequest { d, state: pyo3::sync::PyOnceLock::new() }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.d.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
 }
 
 #[pymethods]
@@ -969,6 +1001,43 @@ impl PyRequest {
             Some(sh) => Ok(ws::WsConn { sh: sh.clone() }),
             None => Err(PyRuntimeError::new_err("not a WebSocket request")),
         }
+    }
+
+    /// `state` may refer to the request again
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        // SAFETY of `get` here: no Python code runs, it only reads the cell
+        let py = unsafe { Python::assume_attached() };
+        match self.state.get(py) {
+            Some(s) => visit.call(s),
+            None => Ok(()),
+        }
+    }
+
+    /// The Salama app.
+    #[getter]
+    fn app(&self, py: Python<'_>) -> Py<PyAny> {
+        self.d.app.py_app.clone_ref(py)
+    }
+    /// Anything you want to keep during this request; starts with what the lifespan yielded.
+    #[getter]
+    fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.state.get_or_try_init(py, || self.d.app.py_app.call_method0(py, "_request_state")).map(|s| s.clone_ref(py))
+    }
+    /// The address of the client: `.host`, `.port`.
+    #[getter]
+    fn client(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (host, port) = self.d.app.proxies.client(self.d.peer, &self.d.headers);
+        self.d.app.py_app.call_method1(py, "_address", (host, port))
+    }
+    /// The whole URL, as `salama.datastructures.URL`.
+    #[getter]
+    fn url(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.make_url(py, &self.d.path, &self.d.query)
+    }
+    /// `http://host/`
+    #[getter]
+    fn base_url(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.make_url(py, "/", "")
     }
 
     #[getter]
@@ -1029,7 +1098,7 @@ impl PyRequest {
     }
     /// The fields of a form body (empty for any other content type), as `salama.FormData`.
     fn form<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let ctype = self.d.headers.iter().find(|(k, _)| k == "content-type").map_or("", |(_, v)| v.as_str());
+        let ctype = self.header("content-type").unwrap_or("");
         let salama = py.import("salama")?;
         match form::parse(ctype, &self.d.body) {
             Ok(f) => salama.getattr("FormData")?.call1((form::all_to_py(py, &salama.getattr("UploadFile")?.getattr("_part")?, &f)?,)),
@@ -1763,8 +1832,13 @@ fn discard(mut body: Incoming) {
     }));
 }
 
+/// The other end of the connection, in the extensions of each request.
+#[derive(Clone, Copy)]
+struct Peer(SocketAddr);
+
 async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
     let path = req.uri().path().to_owned();
+    let peer = req.extensions().get::<Peer>().map_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)), |p| p.0);
     // a WebSocket upgrade goes to the @app.websocket route of the path, if there is one
     let is_upgrade = req.headers().get(UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
     let ws_match = if is_upgrade {
@@ -1981,11 +2055,11 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     }
     if !errs.is_empty() {
         let Some(hook) = &app.on_invalid else { return Ok(validation_response(errs)) };
-        let d = Arc::new(ReqData { method, path, query: query_string, headers: raw_headers, path_params, body: bytes, ws: None });
+        let d = Arc::new(ReqData { method, path, query: query_string, headers: raw_headers, path_params, body: bytes, ws: None, app: app.clone(), peer });
         return Ok(tokio::task::block_in_place(|| {
             Python::attach(|py| {
                 let call = || -> PyResult<Resp> {
-                    let out = hook.bind(py).call1((Py::new(py, PyRequest { d })?, json_to_py(py, &error_list(errs))?))?;
+                    let out = hook.bind(py).call1((Py::new(py, PyRequest::new(d))?, json_to_py(py, &error_list(errs))?))?;
                     encode_result(&out)
                 };
                 call().unwrap_or_else(|e| error_response(py, e))
@@ -2003,6 +2077,8 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             path_params,
             body: bytes,
             ws: ws_conn.as_ref().map(|(sh, _)| sh.clone()),
+            app: app.clone(),
+            peer,
         }))
     } else {
         None
@@ -2340,9 +2416,16 @@ fn build_kwargs<'py>(
     req: Option<&Arc<ReqData>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let kwargs = PyDict::new(py);
+    let mut request: Option<Py<PyRequest>> = None;
     for (p, v) in route.params.iter().zip(values) {
         match v {
-            Val::Request => kwargs.set_item(&p.name, Py::new(py, PyRequest { d: req.unwrap().clone() })?)?,
+            Val::Request => {
+                let r = match &request {
+                    Some(r) => r.clone_ref(py),
+                    None => request.insert(Py::new(py, PyRequest::new(req.unwrap().clone()))?).clone_ref(py),
+                };
+                kwargs.set_item(&p.name, r)?
+            }
             Val::Part(part) => kwargs.set_item(&p.name, form::to_py(py, &p.kind, part)?)?,
             Val::Parts(parts) => {
                 let l = PyList::empty(py);
@@ -2464,7 +2547,7 @@ impl Responder {
 enum Acceptor {
     Tokio(TcpListener),
     /// connections accepted by a blocking thread (see serve_loop)
-    Thread(tokio::sync::mpsc::Receiver<std::io::Result<std::net::TcpStream>>),
+    Thread(tokio::sync::mpsc::Receiver<std::io::Result<(std::net::TcpStream, SocketAddr)>>),
 }
 
 impl Acceptor {
@@ -2472,7 +2555,7 @@ impl Acceptor {
         l.set_nonblocking(false)?;
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         std::thread::Builder::new().name("salama-accept".into()).spawn(move || loop {
-            let r = l.accept().map(|(s, _)| s).and_then(|s| s.set_nonblocking(true).map(|_| s));
+            let r = l.accept().and_then(|(s, peer)| s.set_nonblocking(true).map(|_| (s, peer)));
             let failed = r.is_err();
             if tx.blocking_send(r).is_err() {
                 return; // server stopped
@@ -2484,11 +2567,11 @@ impl Acceptor {
         Ok(Acceptor::Thread(rx))
     }
 
-    async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream> {
+    async fn accept(&mut self) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
         match self {
-            Acceptor::Tokio(l) => l.accept().await.map(|(s, _)| s),
+            Acceptor::Tokio(l) => l.accept().await,
             Acceptor::Thread(rx) => match rx.recv().await {
-                Some(r) => tokio::net::TcpStream::from_std(r?),
+                Some(r) => r.and_then(|(s, peer)| Ok((tokio::net::TcpStream::from_std(s)?, peer))),
                 None => Err(std::io::Error::other("accept thread stopped")),
             },
         }
@@ -2511,8 +2594,8 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
     loop {
         // at most max_connections at once: further clients wait in the listen backlog
         let Ok(slot) = slots.clone().acquire_owned().await else { return Ok(()) };
-        let stream = match listener.accept().await {
-            Ok(stream) => stream,
+        let (stream, peer) = match listener.accept().await {
+            Ok(x) => x,
             Err(e) => {
                 // out of file handles, connection reset before accept, ...: keep serving
                 eprintln!("salama: accept failed: {e}");
@@ -2525,7 +2608,10 @@ async fn serve_loop(app: Arc<App>, addr: SocketAddr, inherited: Option<std::net:
         tokio::spawn(async move {
             let _slot = slot;
             let timeout = app.limits.header_timeout;
-            let svc = service_fn(move |req| handle_top(app.clone(), req));
+            let svc = service_fn(move |mut req| {
+                req.extensions_mut().insert(Peer(peer));
+                handle_top(app.clone(), req)
+            });
             let _ = http1::Builder::new()
                 .keep_alive(true)
                 .timer(hyper_util::rt::TokioTimer::new())
@@ -2553,12 +2639,13 @@ impl StopHandle {
     }
 }
 
-/// serve(routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
+/// serve(app, routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), on_invalid = None, stop = None))]
+#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), on_invalid = None, trusted_proxies = Vec::new(), stop = None))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
+    py_app: Py<PyAny>,
     routes: &Bound<'_, PyList>,
     host: String,
     port: u16,
@@ -2571,9 +2658,10 @@ fn serve(
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
     on_invalid: Option<Py<PyAny>>,
+    trusted_proxies: Vec<String>,
     stop: Option<Py<StopHandle>>,
 ) -> PyResult<()> {
-    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, on_invalid)?);
+    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, on_invalid, py_app, trusted_proxies)?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
     // Takes ownership of an already listening socket (the caller must detach() it).
