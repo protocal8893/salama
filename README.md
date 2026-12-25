@@ -71,7 +71,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
   - รูปที่อยู่ใน cache แล้ว: ~40,000 req/s, p50 0.9 ms (1 process)
   - แปลงครั้งแรก (โปสเตอร์ 460px, กว้าง 256): JPEG 9 ms, WebP 15 ms, AVIF 360 ms (กว้าง 512: AVIF 1.3 วิ จึงทำเบื้องหลังและส่ง WebP ไปก่อน)
 - **CORS ทำใน Rust** (`app.add_cors(...)`): ตอบ preflight และเติม header โดยไม่เรียก Python
-- `@app.middleware("http")` แบบ FastAPI (`request, call_next`) รันใน Python จึงเป็น "ทางช้า" และไม่ครอบ 404/422 ที่ Rust ตอบเอง
+- `@app.middleware("http")` แบบ FastAPI (`request, call_next`) รันใน Python จึงเป็น "ทางช้า" ครอบ 404/422 ด้วยเมื่อแอปมี middleware
 - **WebSocket** (`@app.websocket`, `WebSocket`, `WebSocketDisconnect` แบบ FastAPI) socket อยู่ใน Rust: ping/pong, idle timeout, จำกัดขนาดข้อความ, คิวส่งต่อ connection พร้อมนโยบาย client ช้า (drop/close/wait), ตรวจ Origin และ `publish(topic, ...)` ที่กระจายให้ผู้ subscribe ทุกคนใน Rust (ข้าม worker ได้) ดู docs/websocket.th.md และ examples/iot
 - `app.run(workers=N)`: หลาย process ใช้ socket ที่ฟังอยู่ตัวเดียวกัน (ทำงานบน Linux และ Windows) worker จะปิดตัวเองถ้า process หลักตาย
 
@@ -197,7 +197,7 @@ maturin build --release             # สร้างไฟล์ wheel ใน t
 uv pip install asyncpg httpx
 psql -U postgres -f bench\setup_db.sql      # สร้างฐานข้อมูล bench ครั้งเดียว
 python tests\test_app.py             # ทั้งหมด
-python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port form security request links cli
+python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port form security request links port ported cli
 ```
 
 รัน benchmark (ต้องติดตั้ง `oha` ก่อน: `winget install hatoo.oha` หรือ `cargo install oha`)

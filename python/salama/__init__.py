@@ -51,7 +51,7 @@ from pathlib import Path as _FsPath
 from typing import Any, Callable
 
 from . import salama_core, status
-from .datastructures import URL, Address, AppState, State, URLPath, _STARTING
+from .datastructures import URL, Address, AppState, Body as _Body, Headers, QueryParams, State, URLPath, awaitable, _STARTING
 from .salama_core import Request
 from .images import image_url, img_tag
 
@@ -71,20 +71,30 @@ __all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Trans
 _REQ = "__salama_request__"  # hidden plan parameter used by middleware
 
 
+def _charset(media_type: str | None) -> str | None:
+    if media_type and media_type.startswith("text/") and "charset" not in media_type and media_type != "text/event-stream":
+        return media_type + "; charset=utf-8"
+    return media_type
+
+
 class Response:
     """Return this from a handler (or middleware) to control status and headers.
 
-    `content` is JSON-encoded in Rust (a `str` is sent as text); `body` is sent as is.
+    `content` is JSON-encoded in Rust, but a `str` is sent as text and `bytes` as they are, like `body`.
     """
 
     __salama_response__ = True
 
-    def __init__(self, content: Any = None, status_code: int = 200, headers: dict | None = None,
+    def __init__(self, content: Any = ..., status_code: int = 200, headers: dict | None = None,
                  media_type: str | None = None, body: bytes | str | None = None):
+        if content is ...:  # Response(status_code=202): nothing to send
+            content, body = None, b"" if body is None else body
+        elif isinstance(content, (bytes, bytearray, memoryview)) and body is None:
+            content, body = None, bytes(content)
         self.content = content
         self.status_code = status_code
-        self.headers = dict(headers or {})
-        self.media_type = media_type
+        self.headers = Headers(headers)
+        self.media_type = _charset(media_type)
         self.body = body
         self._cookies: list[str] = []
 
@@ -285,8 +295,8 @@ class StreamingResponse:
                  media_type: str = "text/plain; charset=utf-8", *, buffer: int = 16, timeout: float | None = None):
         self.content = content
         self.status_code = status_code
-        self.headers = dict(headers or {})
-        self.media_type = media_type
+        self.headers = Headers(headers)
+        self.media_type = _charset(media_type)
         self.buffer = buffer
         self.timeout = timeout
 
@@ -785,6 +795,16 @@ class HTTPException(Exception):
         return f"HTTPException(status_code={self.status_code}, detail={self.detail!r})"
 
 
+def _add_body(e: Exception, request: Any) -> None:
+    """`exc.body` for exception handlers: what was sent, if something in it is wrong."""
+    if isinstance(e, RequestValidationError) and e.body is None and any(list(x["loc"][:1]) == ["body"] for x in e.errors()):
+        try:
+            e.body = request.json()
+        except ValueError:
+            ctype = request.headers.get("content-type", "").lower()
+            e.body = request.form() if "form" in ctype else request.body
+
+
 class RequestValidationError(Exception):
     """The request does not match the handler's parameters (answered with 422). `errors()` lists
     what is wrong. Register `@app.exception_handler(RequestValidationError)` to answer differently."""
@@ -817,12 +837,20 @@ def _pydantic_errors(e: Exception, loc: tuple) -> list:
 _SUPPORTED_TYPES = ("int, float, str, bool, list[...], dict, Any, X | None, "
                     "a Pydantic model / dataclass / TypedDict, or another type pydantic can validate")
 
+_VALIDATION_ERROR = {
+    "title": "ValidationError", "type": "object", "required": ["loc", "msg", "type"],
+    "properties": {"loc": {"title": "Location", "type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+                   "msg": {"title": "Message", "type": "string"}, "type": {"title": "Error Type", "type": "string"}}}
+_HTTP_VALIDATION_ERROR = {
+    "title": "HTTPValidationError", "type": "object",
+    "properties": {"detail": {"title": "Detail", "type": "array", "items": {"$ref": "#/components/schemas/ValidationError"}}}}
+
 _DOCS_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>{title} - docs</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"></head>
 <body><div id="swagger-ui"></div>
 <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-<script>SwaggerUIBundle({{url: {url}, dom_id: "#swagger-ui", oauth2RedirectUrl: location.origin + {redirect}}});</script>
+<script>SwaggerUIBundle({{url: {url}, dom_id: "#swagger-ui", oauth2RedirectUrl: location.origin + {redirect}, ...{more}}});</script>
 </body></html>"""
 
 # where a login server sends the browser back to, in the window that Swagger UI opened
@@ -1545,6 +1573,53 @@ class _FormModel:
         return self.adapter.json_schema(**kw)
 
 
+class _ParamModel:
+    """The query parameters, headers or cookies as one model (`filters: Annotated[Filters, Query()]`)."""
+
+    def __init__(self, source: str, model: Any):
+        from pydantic import TypeAdapter
+        self.source, self.adapter = source, TypeAdapter(model)
+        self.__name__ = getattr(model, "__name__", "model")
+        fields = getattr(model, "model_fields", None)
+        if fields is not None:
+            self.fields = {(f.validation_alias if isinstance(f.validation_alias, str) else f.alias) or n: f.annotation
+                           for n, f in fields.items()}
+        else:
+            self.fields = typing.get_type_hints(model)
+
+    def wire(self, name: str) -> str:
+        return name.replace("_", "-").lower() if self.source == "header" else name
+
+    def __call__(self, __salama_request__: Any) -> Any:
+        request = __salama_request__
+        if self.source == "query":
+            params = request.query_params
+            data = {k: params.getlist(k) if _is_sequence(_unwrap_optional(self.fields.get(k, str))[0]) else v for k, v in params.items()}
+        elif self.source == "cookie":
+            data = dict(request.cookies)
+        else:
+            headers = request.headers
+            data = {}
+            for name, tp in self.fields.items():
+                if (v := headers.get(self.wire(name))) is not None:
+                    data[name] = [x.strip() for x in v.split(",")] if _is_sequence(_unwrap_optional(tp)[0]) else v
+        try:
+            return self.adapter.validate_python(data)
+        except ValueError as e:
+            if not hasattr(e, "errors"):
+                raise
+            raise RequestValidationError(_pydantic_errors(e, (self.source,))) from None
+
+    def openapi(self, components: dict) -> list[dict]:
+        schema = _adapter_schema(self.adapter, components)
+        if "$ref" in schema:
+            schema = components.get(schema["$ref"].rsplit("/", 1)[1], {})
+        needed = schema.get("required", ())
+        return [{"name": self.wire(n), "in": self.source, "required": n in needed, "schema": p,
+                 **({"description": p["description"]} if "description" in p else {})}
+                for n, p in schema.get("properties", {}).items()]
+
+
 def _rust_kind(kind: Any) -> Any:
     return kind[2] if kind[0] == "pydantic" else kind
 
@@ -1708,7 +1783,7 @@ def _wrap_output(handler: Callable, is_async: bool, adapter: Any, meta: dict, na
     force_json = response_class is not None and issubclass(response_class, JSONResponse)
     if force_json:
         response_class = None  # JSON is what happens anyway, except for a str
-    dump = {"mode": "json", "by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}}
+    dump = {"mode": "json", "by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}, **meta["fields"]}
 
     def finish(out: Any, resp: Any, tasks: Any) -> Any:
         if not isinstance(out, (Response, StreamingResponse, ProxyStream)):
@@ -2243,7 +2318,10 @@ class Salama(_RouteMethods):
                  max_connections: int = 10_000, *, description: str = "", summary: str | None = None,
                  dependencies: list[Depends] | None = None, docs_url: str | None = "/docs",
                  openapi_url: str | None = "/openapi.json", openapi_tags: list[dict] | None = None,
-                 trusted_proxies: list[str] | str = ("127.0.0.1", "::1")):
+                 trusted_proxies: list[str] | str = ("127.0.0.1", "::1"), contact: dict | None = None,
+                 license_info: dict | None = None, terms_of_service: str | None = None, servers: list[dict] | None = None,
+                 swagger_ui_parameters: dict | None = None, responses: dict | None = None,
+                 default_response_class: type | None = None, exception_handlers: dict | None = None):
         """dependencies: run for every route. docs_url / openapi_url: None turns the page off.
 
         lifespan: like FastAPI's, an async context manager factory `lifespan(app)`; code before
@@ -2291,6 +2369,12 @@ class Salama(_RouteMethods):
         self.dependency_overrides: dict[Callable, Callable] = {}
         self._dependencies = list(dependencies or [])
         self._exception_handlers: dict[Any, Callable] = {}
+        for exc, fn in (exception_handlers or {}).items():
+            self.add_exception_handler(exc, fn)
+        self._info = {k: v for k, v in (("termsOfService", terms_of_service), ("contact", contact), ("license", license_info)) if v}
+        self.servers = list(servers or [])
+        self._swagger = dict(swagger_ui_parameters or {})
+        self._responses, self._response_class = dict(responses or {}), default_response_class
         self._rebuild: dict[tuple[str, str], Callable] = {}  # route -> makes it again (dependency_overrides)
 
     def __reduce__(self):
@@ -2309,6 +2393,7 @@ class Salama(_RouteMethods):
               include_in_schema: bool = True, operation_id: str | None = None, name: str | None = None,
               response_class: type | None = None, response_model_exclude_none: bool = False,
               response_model_exclude_unset: bool = False, response_model_exclude_defaults: bool = False,
+              response_model_include: Any = None, response_model_exclude: Any = None,
               response_model_by_alias: bool = True) -> Callable[[Callable], Callable]:
         """Register a handler. `response_model` filters and serializes the result (and documents it);
         without it a `-> Model` return annotation is used, as in FastAPI (`response_model=None`
@@ -2342,9 +2427,10 @@ class Salama(_RouteMethods):
                     model = hints_return
             meta = {
                 "tags": list(tags or []), "summary": summary, "status_code": status_code or 200, "doc": description or inspect.getdoc(fn),
-                "cache": float(cache or 0), "vary": vary_list, "response_class": response_class, "responses": responses or {},
+                "cache": float(cache or 0), "vary": vary_list, "response_class": response_class or self._response_class, "responses": {**self._responses, **(responses or {})},
                 "response_description": response_description, "deprecated": deprecated, "include_in_schema": include_in_schema,
                 "operation_id": operation_id, "by_alias": response_model_by_alias,
+                "fields": {k: v for k, v in (("include", response_model_include), ("exclude", response_model_exclude)) if v is not None},
                 "exclude": [k for k, on in (("exclude_none", response_model_exclude_none), ("exclude_unset", response_model_exclude_unset),
                                             ("exclude_defaults", response_model_exclude_defaults)) if on],
             }
@@ -2368,20 +2454,25 @@ class Salama(_RouteMethods):
                 handler, is_async = fn, inspect.iscoroutinefunction(fn)
                 if deps:
                     handler, is_async = self._with_dependencies(fn, deps)
-                if adapter is not None or meta["status_code"] != 200 or response_class is not None or info["response"] or info["tasks"]:
+                if adapter is not None or meta["status_code"] != 200 or meta["response_class"] is not None or info["response"] or info["tasks"]:
                     handler = _wrap_output(handler, is_async, adapter, meta, fn.__name__, info["response"], info["tasks"])
                 if info["checks"]:
                     handler = _wrap_input(handler, is_async, info["checks"])
                 meta["params"] = info["params"]
                 meta["security"] = info["security"]
+                meta["models"] = info["models"]
                 return (method.upper(), path, handler, plan, is_async, fn.__name__)
 
             built = build()
             plan = built[3]
             if cache is not None:
                 # a cached answer is served to every caller: it may depend only on path, query and vary headers
+                for m in meta["models"]:
+                    if m.source != "query":
+                        raise SalamaError(f"{fn.__name__}(): cache= cannot be used with {m.source} parameters read as a "
+                                        f"model ({m.__name__}): declare each one, and list the headers in vary=")
                 for n, src, *_ in plan:
-                    if src == "request":
+                    if src == "request" and n != _REQ:
                         raise SalamaError(f"{fn.__name__}(): cache= cannot be used with a Request parameter "
                                         f"('{n}'): the cached answer would ignore what the handler reads from it")
                     hname = n.replace("_", "-").lower()
@@ -2485,17 +2576,18 @@ class Salama(_RouteMethods):
             options.setdefault("allow_origins", ())
             if options.pop("allow_origin_regex", None):
                 raise SalamaError("CORSMiddleware: allow_origin_regex is not supported yet; list the origins in allow_origins")
-            options.pop("expose_headers", None) and print("salama: warning: CORSMiddleware expose_headers is ignored", file=sys.stderr)
             methods = options["allow_methods"]
             if "*" in methods:
                 options["allow_methods"] = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
             self.add_cors(**options)
         elif kind == "gzip":
             self.add_gzip(options.get("minimum_size", 500), options.get("compresslevel", 6))
+        elif kind == "http":
+            self._middleware.append(middleware_class(self, **options).dispatch)
         else:
             raise SalamaError(f"add_middleware({getattr(middleware_class, '__name__', middleware_class)}): salama is not an ASGI "
-                              f"server, so only CORSMiddleware and GZipMiddleware from salama.middleware work here; write "
-                              f"others as `@app.middleware(\"http\") async def f(request, call_next)`")
+                              f"server, so only CORSMiddleware, GZipMiddleware and subclasses of BaseHTTPMiddleware from "
+                              f"salama.middleware work here; write others as `@app.middleware(\"http\") async def f(request, call_next)`")
 
     def mount(self, path: str, app: Any, name: str | None = None) -> None:
         """`app.mount("/static", StaticFiles(directory="static"))`. Sub-applications are not supported."""
@@ -2584,6 +2676,7 @@ class Salama(_RouteMethods):
                     fn = find(e)
                     if fn is None:
                         raise
+                    _add_body(e, request)
                     out = fn(request, e)
                     return await out if inspect.isawaitable(out) else out
         else:
@@ -2595,26 +2688,31 @@ class Salama(_RouteMethods):
                     fn = find(e)
                     if fn is None:
                         raise
+                    _add_body(e, request)
                     return _drive(fn(request, e))
         return (method, path, guarded, plan, is_async, name)
 
-    def _invalid_hook(self) -> Callable | None:
-        """For Rust: the user's handler for requests that fail validation there."""
-        fn = self._exception_handlers.get(RequestValidationError)
-        if fn is None:
+    def _fallback(self) -> tuple | None:
+        """The route that answers unknown paths, wrong methods and invalid input when the app has something to
+        say about them: middleware, or an exception handler for these errors. Otherwise Rust answers alone."""
+        mine = (404, 405, HTTPException, RequestValidationError, Exception)
+        if not self._middleware and not any(e in self._exception_handlers for e in mine):
             return None
 
-        def on_invalid(request, errors: list):
-            body = None
-            if any(e["loc"][:1] == ["body"] for e in errors):
-                try:
-                    body = request.json()
-                except ValueError:
-                    ctype = request.headers.get("content-type", "").lower()
-                    body = request.form() if "form" in ctype else request.body
-            return _drive(fn(request, RequestValidationError(errors, body)))
+        def answer(request: Any) -> None:
+            problem = request._problem()
+            if problem is None:
+                raise HTTPException(404)
+            if isinstance(problem, str):
+                raise HTTPException(405, headers={"Allow": problem})
+            raise RequestValidationError(problem)
 
-        return on_invalid
+        async def answer_async(request: Any) -> None:
+            answer(request)
+
+        code = [*self._middleware, *self._exception_handlers.values()]
+        is_async = (any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in self._middleware))
+        return ("FALLBACK", "/", answer_async if is_async else answer, [("request", "request", "any", False, None)], is_async, "fallback")
 
     def mount_static(self, path: str = "/", directory: str = "static", index: str = "index.html") -> None:
         """Serve the files in `directory` at `path` from Rust (only where no route matches).
@@ -2686,19 +2784,20 @@ class Salama(_RouteMethods):
         self._gzip = (int(minimum_size), int(compresslevel))
 
     def add_cors(self, allow_origins: list[str], allow_methods: list[str] = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
-                 allow_headers: list[str] = ("*",), allow_credentials: bool = False, max_age: int = 600) -> None:
+                 allow_headers: list[str] = ("*",), allow_credentials: bool = False, max_age: int = 600,
+                 expose_headers: list[str] = ()) -> None:
         """Native CORS: preflight answered in Rust, headers added in Rust."""
         if allow_credentials and "*" in allow_origins:
             raise SalamaError("add_cors(allow_origins=['*'], allow_credentials=True) would let any website read "
                             "responses of logged-in users; list the allowed origins instead")
-        self._cors = (list(allow_origins), list(allow_methods), list(allow_headers), allow_credentials, max_age)
+        self._cors = (list(allow_origins), list(allow_methods), list(allow_headers), allow_credentials, max_age, list(expose_headers))
 
     def middleware(self, kind: str = "http") -> Callable[[Callable], Callable]:
         """FastAPI-style middleware: `(request, call_next) -> Response`.
 
-        Runs in Python around the handler, after Rust routing and validation
-        (so 404 / 422 responses do not pass through it). Use `async def` if any
-        route is `async def`.
+        Runs in Python around the handler, after Rust routing and validation; 404, 405 and 422
+        answers pass through it too, static files do not. The last one added is the outermost.
+        Use `async def` if any route is `async def`.
         """
         if kind != "http":
             raise ValueError("only 'http' middleware is supported")
@@ -2716,7 +2815,7 @@ class Salama(_RouteMethods):
         if hidden:
             plan = plan + [(_REQ, "request", "any", False, None)]
             req_name = _REQ
-        mws = list(reversed(self._middleware))
+        mws = self._middleware  # the last one added is the outermost, as in FastAPI
         any_async_mw = any(inspect.iscoroutinefunction(m) for m in mws)
         if is_async:
             for m in mws:
@@ -2726,7 +2825,7 @@ class Salama(_RouteMethods):
                                     f"`await call_next(request)`")
 
         def to_response(out: Any) -> Response:
-            return out if isinstance(out, Response) else Response(content=out)
+            return out if isinstance(out, (Response, StreamingResponse, ProxyStream)) else Response(content=out)
 
         if is_async or any_async_mw:
             async def wrapped(**values):
@@ -2737,7 +2836,7 @@ class Salama(_RouteMethods):
                         out = handler(**values)
                         if inspect.isawaitable(out):
                             out = await out
-                    except HTTPException as e:
+                    except (HTTPException, RequestValidationError) as e:
                         return e._salama_as_response()
                     return to_response(out)
 
@@ -2754,7 +2853,7 @@ class Salama(_RouteMethods):
             def endpoint(_req):
                 try:
                     return to_response(handler(**values))
-                except HTTPException as e:
+                except (HTTPException, RequestValidationError) as e:
                     return e._salama_as_response()
 
             call = endpoint
@@ -2783,7 +2882,7 @@ class Salama(_RouteMethods):
 
     def _plan_route(self, path: str, fn: Callable, extra: list[Depends]) -> tuple:
         """(plan, dependencies, info) of a route; `extra`: its `dependencies=`, which run first."""
-        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "injected": {}, "security": []}
+        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "injected": {}, "security": [], "models": []}
         plan: list = []
         seen: set = set()
         deps: dict[str, _Dep] = {}
@@ -2875,6 +2974,14 @@ class Salama(_RouteMethods):
                 default = default.default
                 extra = [marker]  # not part of the type hint, so add its limits here
             source = marker.source if marker is not None else None
+            if source in ("query", "header", "cookie") and _is_model(inner):
+                read = _ParamModel(source, inner)
+                info["models"].append(read)
+                deps[name] = _Dep(read, [_REQ], {}, False)
+                if _REQ not in seen:
+                    seen.add(_REQ)
+                    plan.append((_REQ, "request", "any", False, None))
+                continue
             if source is None:
                 if name in path_names:
                     source = "path"
@@ -3036,8 +3143,11 @@ class Salama(_RouteMethods):
             elif meta.get("response") is not None:
                 ok["content"] = {"application/json": {"schema": _adapter_schema(meta["response"], components, "serialization")}}
             op: dict[str, Any] = {"operationId": meta.get("operation_id") or name, "responses": {code: ok}}
-            if any(s != "request" for _, s, *_ in plan):
-                op["responses"]["422"] = {"description": "Validation Error"}
+            if any(s != "request" for _, s, *_ in plan) or meta.get("models"):
+                components.setdefault("HTTPValidationError", _HTTP_VALIDATION_ERROR)
+                components.setdefault("ValidationError", _VALIDATION_ERROR)
+                op["responses"]["422"] = {"description": "Validation Error", "content": {"application/json": {
+                    "schema": {"$ref": "#/components/schemas/HTTPValidationError"}}}}
             for c, extra in meta.get("responses", {}).items():
                 extra = dict(extra)
                 model = extra.pop("model", None)
@@ -3066,6 +3176,8 @@ class Salama(_RouteMethods):
                 if marker is not None and marker.deprecated:
                     param["deprecated"] = True
                 params.append(param)
+            for m in meta.get("models", ()):
+                params += m.openapi(components)
             if params:
                 op["parameters"] = params
             body = [p for p in plan if p[1] == "body"]
@@ -3100,7 +3212,8 @@ class Salama(_RouteMethods):
             info["summary"] = self.summary
         if self.description:
             info["description"] = self.description
-        out = {"openapi": "3.1.0", "info": info, "paths": paths}
+        info.update(self._info)
+        out = {"openapi": "3.1.0", "info": info, **({"servers": self.servers} if self.servers else {}), "paths": paths}
         if components or schemes:
             out["components"] = {**({"schemas": components} if components else {}),
                                  **({"securitySchemes": schemes} if schemes else {})}
@@ -3197,7 +3310,7 @@ class Salama(_RouteMethods):
     def _check_middleware(self) -> None:
         """Raise SalamaError for middleware/route mismatches before any process starts."""
         for r in self._routes:
-            if self._middleware:
+            if self._middleware and r[0] != "WEBSOCKET":
                 self._with_middleware(r)
 
     def _serve(self, host: str, port: int, threads: int, loops: int, on_ready: Callable[[], socket.socket],
@@ -3208,6 +3321,9 @@ class Salama(_RouteMethods):
         else:
             routes = list(self._routes)
         spec = self.openapi()
+        fallback = self._fallback()
+        if fallback:
+            routes.append(fallback)
         if self._exception_handlers:
             routes = [r if r[0] == "WEBSOCKET" else self._with_exception_handlers(r) for r in routes]
         if self._middleware:
@@ -3227,6 +3343,7 @@ class Salama(_RouteMethods):
             routes.append(("GET", self.openapi_url, lambda: spec, [], False))
         if self.openapi_url and self.docs_url and ("GET", self.docs_url) not in taken:
             docs = HTMLResponse(_DOCS_HTML.format(title=html.escape(self.title), url=_json.dumps(self.openapi_url),
+                                                  more=_json.dumps(self._swagger).replace("<", "\\u003c"),
                                                   redirect=_json.dumps(self.docs_url.rstrip("/") + "/oauth2-redirect")))
             routes.append(("GET", self.docs_url, lambda: docs, [], False))
             flows = [f for m in self._meta.values() for s, _ in m.get("security", ()) for f in s.model.get("flows", ())]
@@ -3254,7 +3371,7 @@ class Salama(_RouteMethods):
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
             self._server = host if port == 80 else f"{host}:{port}"
             salama_core.serve(self, routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
-                            self._statics, self._gzip, self._limits, self._invalid_hook(), self._trusted_proxies, stop)
+                            self._statics, self._gzip, self._limits, self._trusted_proxies, stop)
         finally:
             _STOPPING.set()
             import signal
@@ -3301,6 +3418,16 @@ class Salama(_RouteMethods):
         return self.url_path_for(name, **(path_params or {})).make_absolute_url(base_url)
 
     _address = staticmethod(Address)
+    _headers = staticmethod(Headers._lower)
+    _query_params = staticmethod(QueryParams)
+    _body = staticmethod(_Body)
+    _json = staticmethod(awaitable)
+
+    @staticmethod
+    async def _body_stream(body: bytes):
+        if body:
+            yield body
+        yield b""
 
     def _request_state(self) -> State:
         states = self._lifespan_states

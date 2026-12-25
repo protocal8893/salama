@@ -22,7 +22,9 @@ app = Salama(title="Shop")
 ```
 
 The modules have the same names: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.middleware.cors`, `.middleware.gzip`.
+`.concurrency`, `.encoders`, `.security`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`. Names imported from
+`starlette` are found in the same places. A whole example: [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
+is a FastAPI app that the tests run on salama with nothing changed but the imports.
 
 Run with `salama run main:app` instead of `uvicorn main:app`.
 
@@ -35,6 +37,9 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `APIRouter(prefix=, tags=, dependencies=)` and `app.include_router(router, ...)` | same |
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
 | `BackgroundTasks`, a `response: Response` parameter, `response.set_cookie(...)` | same |
+| a model for all query parameters, headers or cookies: `Annotated[Filters, Query()]` | same |
+| `jsonable_encoder`, `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... of the app | same |
+| `await request.json()`, `await request.body()`, `request.stream()`, `request.query_params.getlist()` | same; `await` may be left out |
 | `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` without an argument | same |
 | `fastapi.security` (OAuth2, Bearer, Basic, API keys), `Security(scopes=)`, `SecurityScopes` | same, from `salama.security`: see [security](security.md) |
 | `Form()`, `File()`, `UploadFile`, form models, `await request.form()` | same, without `python-multipart`; uploads stay in memory, up to `max_body_bytes` (16 MB): see [forms](forms.md) |
@@ -55,18 +60,22 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `request.url_for("item", item_id=5)`, `app.url_path_for()`, `name=` of a route or of `mount()` | same; values are percent-encoded, so a link with a space or Thai text works |
 | `TestClient.websocket_connect()`, `WebSocketException` | same |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` with `status_code` and `headers` | same |
-| `@app.middleware("http")` with `(request, call_next)` | same signature |
+| `@app.middleware("http")` with `(request, call_next)`, `BaseHTTPMiddleware` classes with `add_middleware` | same |
 | `/docs` and `/openapi.json` | same |
 
 ## 3. What differs
 
 - **CORS:** `app.add_middleware(CORSMiddleware, allow_origins=[...])` works, and so does the shorter
   `app.add_cors(allow_origins=[...], allow_credentials=True)`. Both run in Rust and cost almost nothing.
-  `allow_origin_regex` and `expose_headers` are not supported. Other ASGI middleware cannot run in
-  salama: write it as `@app.middleware("http")`.
-- **Middleware does not wrap 404 and 422.** Rust answers unknown paths and invalid input before
-  any Python runs, so a middleware never sees those responses. If a route is `async def`, every
-  middleware must be `async def` too (salama tells you at startup).
+  `allow_origin_regex` is not supported. ASGI middleware (a class with `async def __call__(self, scope, receive,
+  send)`) cannot run in salama: write it as `@app.middleware("http")` or a `BaseHTTPMiddleware`.
+- **Middleware sees every answer but static files, redirects to `/items/`, `413` and cached answers;** those come
+  from Rust alone. Unknown paths and invalid input also stay in Rust, without running any Python, when the app has
+  no middleware and no exception handler for them. If a route is `async def`, every middleware must be
+  `async def` too (salama tells you at startup).
+- **Errors in two rounds:** what Rust checks (types, limits) is reported first; what only pydantic checks
+  (`pattern=`, validators) once that is right. FastAPI lists both in one 422.
+- **An unhandled error** gives `{"detail": "Internal Server Error"}`, not that text alone.
 - **Static files:** `app.mount("/", StaticFiles(directory="web"))` works; `app.mount_static("/", "web")` is the
   same in one call. Files are served from Rust with
   `ETag` / `Last-Modified` / `304`, only where no route matches. A relative folder is relative to
@@ -100,12 +109,9 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   these headers.
 - **`request.url.path` is as it was sent:** `/a%20b`, where FastAPI gives `/a b`. Routes are matched the same
   way, so a check on the path in a middleware sees what the router sees.
-- **`request.json()` and `request.body` are not awaited:** write `data = request.json()` and `request.body`
-  (no `await`, no parentheses), because the body has already arrived.
 - **A `str` returned from a handler is sent as text**, not as a quoted JSON string; `JSONResponse("hi")`
   sends `"hi"` in quotes.
-- **`@app.exception_handler(404)` sees `HTTPException(404)`** raised in your code, not unknown paths: those
-  are answered by Rust. In a `def` route, an `async def` exception handler must not wait for anything.
+- **In a `def` route**, an `async def` exception handler must not wait for anything.
 - **`response_model` (or `-> Model`) uses pydantic** to validate and filter the result (like FastAPI).
   Routes without it skip that step and encode the return value directly in Rust, which is faster;
   `response_model=None` turns the filter off for a route with a `-> Model` annotation.

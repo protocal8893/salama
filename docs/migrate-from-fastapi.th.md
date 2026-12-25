@@ -21,7 +21,9 @@ app = Salama(title="Shop")
 ```
 
 ชื่อโมดูลเหมือนกัน: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.middleware.cors`, `.middleware.gzip`
+`.concurrency`, `.encoders`, `.security`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base` ชื่อที่ import จาก
+`starlette` ก็อยู่ที่เดียวกัน ตัวอย่างทั้งแอปอยู่ที่ [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
+เป็นแอป FastAPI ที่ชุดเทสต์นำมารันบน salama โดยเปลี่ยนแค่ import
 
 รันด้วย `salama run main:app` แทน `uvicorn main:app`
 
@@ -34,6 +36,9 @@ app = Salama(title="Shop")
 | `APIRouter(prefix=, tags=, dependencies=)` และ `app.include_router(router, ...)` | เหมือนเดิม |
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
 | `BackgroundTasks`, พารามิเตอร์ `response: Response`, `response.set_cookie(...)` | เหมือนเดิม |
+| model เดียวรับ query, header หรือ cookie ทั้งหมด: `Annotated[Filters, Query()]` | เหมือนเดิม |
+| `jsonable_encoder` และ `default_response_class=`, `contact=`, `servers=`, `swagger_ui_parameters=`... ของแอป | เหมือนเดิม |
+| `await request.json()`, `await request.body()`, `request.stream()`, `request.query_params.getlist()` | เหมือนเดิม และไม่ใส่ `await` ก็ได้ |
 | `Query / Header / Cookie / Body(alias=, pattern=, embed=...)`, `Depends()` แบบไม่ใส่อะไร | เหมือนเดิม |
 | `fastapi.security` (OAuth2, Bearer, Basic, API key), `Security(scopes=)`, `SecurityScopes` | เหมือนเดิม import จาก `salama.security` ดู[ล็อกอิน](security.th.md) |
 | `Form()`, `File()`, `UploadFile`, form model, `await request.form()` | เหมือนเดิม ไม่ต้องใช้ `python-multipart` แต่ไฟล์ที่อัปโหลดเก็บใน RAM ไม่เกิน `max_body_bytes` (16 MB) ดู[ฟอร์ม](forms.th.md) |
@@ -54,17 +59,18 @@ app = Salama(title="Shop")
 | `request.url_for("item", item_id=5)`, `app.url_path_for()`, `name=` ของ route หรือของ `mount()` | เหมือนเดิม และเข้ารหัสค่าให้ ลิงก์ที่มีช่องว่างหรือภาษาไทยจึงใช้ได้ |
 | `TestClient.websocket_connect()`, `WebSocketException` | เหมือนเดิม |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` พร้อม `status_code` และ `headers` | เหมือนเดิม |
-| `@app.middleware("http")` แบบ `(request, call_next)` | รูปแบบเดียวกัน |
+| `@app.middleware("http")` แบบ `(request, call_next)` และคลาส `BaseHTTPMiddleware` ผ่าน `add_middleware` | เหมือนเดิม |
 | `/docs` และ `/openapi.json` | เหมือนเดิม |
 
 ## 3. สิ่งที่ต่าง
 
 - **CORS:** ใช้ `app.add_middleware(CORSMiddleware, allow_origins=[...])` ได้ หรือเขียนสั้น ๆ ว่า
   `app.add_cors(allow_origins=[...], allow_credentials=True)` ทั้งสองแบบทำงานใน Rust และแทบไม่มีต้นทุน
-  ยังไม่รองรับ `allow_origin_regex` และ `expose_headers` ส่วน ASGI middleware ตัวอื่นรันใน salama ไม่ได้
-  ให้เขียนเป็น `@app.middleware("http")`
-- **middleware ไม่ครอบ 404 และ 422** เพราะ Rust ตอบ path ที่ไม่มีและข้อมูลที่ผิดก่อนจะเรียก Python
-  middleware จึงไม่เห็น response เหล่านี้ ถ้ามี route แบบ `async def` middleware ทุกตัวต้องเป็น `async def` ด้วย
+  ยังไม่รองรับ `allow_origin_regex` ส่วน ASGI middleware (คลาสที่มี `async def __call__(self, scope, receive, send)`)
+  รันใน salama ไม่ได้ ให้เขียนเป็น `@app.middleware("http")` หรือ `BaseHTTPMiddleware`
+- **middleware เห็นทุกคำตอบ ยกเว้น**ไฟล์ static, การ redirect ไป `/items/`, `413` และคำตอบจาก cache เพราะ Rust ตอบเอง
+  ถ้าแอปไม่มี middleware และไม่มี exception handler ของเรื่องนั้น path ที่ไม่มีและข้อมูลที่ผิดจะตอบจาก Rust
+  โดยไม่เรียก Python เลย ถ้ามี route แบบ `async def` middleware ทุกตัวต้องเป็น `async def` ด้วย
   (salama จะบอกตอนเริ่ม)
 - **ไฟล์ static:** ใช้ `app.mount("/", StaticFiles(directory="web"))` ได้ หรือเขียนสั้น ๆ ว่า
   `app.mount_static("/", "web")` เสิร์ฟจาก Rust พร้อม `ETag` / `Last-Modified` / `304`
@@ -95,12 +101,12 @@ app = Salama(title="Shop")
   ใช้เฉพาะเมื่อคนนอกต่อเข้าเซิร์ฟเวอร์ตรง ๆ ไม่ได้ เพราะใครก็เขียน header พวกนี้เองได้
 - **`request.url.path` เป็นแบบที่ส่งมาจริง:** ได้ `/a%20b` ส่วน FastAPI ได้ `/a b` การจับคู่ route ก็ใช้แบบเดียวกัน
   การเช็ก path ใน middleware จึงเห็นตรงกับที่ router เห็น
-- **`request.json()` และ `request.body` ไม่ต้อง `await`:** เขียน `data = request.json()` และ `request.body`
-  (ไม่มี `await` และ `body` ไม่มีวงเล็บ) เพราะ body มาถึงครบแล้ว
+- **error มาเป็นสองรอบ:** salama แจ้งสิ่งที่ Rust ตรวจ (ชนิดข้อมูล, ขอบเขต) ก่อน เมื่อถูกแล้วจึงแจ้งสิ่งที่ pydantic
+  ตรวจ (`pattern=`, validator) ส่วน FastAPI รวมไว้ใน 422 เดียว
+- **error ที่ไม่มีใครจัดการ** ได้ `{"detail": "Internal Server Error"}` ไม่ใช่ข้อความล้วน
 - **handler ที่ return `str` จะส่งเป็นข้อความธรรมดา** ไม่ใช่ JSON ที่มีเครื่องหมายคำพูด ถ้าต้องการแบบ JSON ใช้
   `JSONResponse("hi")`
-- **`@app.exception_handler(404)` เห็นเฉพาะ `HTTPException(404)`** ที่โค้ดของคุณ raise ไม่เห็น path ที่ไม่มีอยู่
-  เพราะ Rust ตอบเอง และใน route แบบ `def` exception handler ที่เป็น `async def` ต้องไม่รออะไร (`await`)
+- **ใน route แบบ `def`** exception handler ที่เป็น `async def` ต้องไม่รออะไร (`await`)
 - **`response_model` (หรือ `-> Model`) ใช้ pydantic** ตรวจและกรองค่าที่ return (เหมือน FastAPI) route ที่ไม่ใส่จะข้ามขั้นนี้
   และแปลงเป็น JSON ใน Rust โดยตรง ซึ่งเร็วกว่า ถ้าใส่ `-> Model` แต่ไม่อยากให้กรอง ใช้ `response_model=None`
 - **มีขีดจำกัดคำขอในตัว** (uvicorn ไม่จำกัดขนาด body) ค่าเริ่มต้นคือ `Salama(max_body_bytes=16 MB,

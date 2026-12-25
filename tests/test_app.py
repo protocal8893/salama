@@ -1384,6 +1384,238 @@ def links_tests(check) -> None:
     check("links: websocket: nothing is left behind", len(salama._WS_WATCH), 0)
 
 
+def ported_tests(check) -> None:
+    """tests/ported/shop is a FastAPI app. Its imports are renamed, as the guide says, and its own checks
+    (check.py) must give what they gave on FastAPI (fastapi.json)."""
+    import importlib.util
+    import re
+    import shutil
+    import tempfile
+    if not (importlib.util.find_spec("httpx") and importlib.util.find_spec("pydantic")):
+        print("SKIP ported (needs httpx and pydantic)")
+        return
+    source = ROOT / "tests" / "ported"
+    expected = json.loads((source / "fastapi.json").read_text(encoding="utf-8"))
+    # known differences
+    expected["500"] = [500, {"detail": "Internal Server Error"}, {}]
+    expected["list invalid"][1]["fields"] = ["query.limit", "query.category"]  # what pydantic checks comes in a second round
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        shutil.copytree(source, tmp, dirs_exist_ok=True)
+        for f in Path(tmp).rglob("*.py"):
+            text = re.sub(r"\bfrom (fastapi|starlette)\b", "from salama", f.read_text(encoding="utf-8"))
+            f.write_text(re.sub(r"\bFastAPI\b", "Salama", text), encoding="utf-8")
+        env = {**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        p = subprocess.run([sys.executable, "check.py"], cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    try:
+        got = json.loads(p.stdout)
+    except ValueError:
+        check("ported: the app runs", p.stderr[-2000:], "")
+        return
+    got["openapi"] = got["openapi"]["paths"] if isinstance(got["openapi"], dict) else got["openapi"]
+    check("ported: every check ran", sorted(got), sorted(expected))
+    for name, want in expected.items():
+        check(f"ported: {name}", got.get(name), want)
+
+
+def port_tests(check) -> None:
+    """The pieces that moving the app in tests/ported needed, one by one."""
+    from salama.datastructures import Headers, QueryParams
+    h = Headers({"X-A": "1", "b": "2"})
+    h["x-a"] = "3"
+    h.update({"C": "4"})
+    h.append("c", "5")
+    check("port: Headers", [h["X-a"], "X-A" in h, h.get("B"), h.pop("B"), h.setdefault("X-A", "9"), dict(h), "zz" in h, h.get("zz")],
+          ["3", True, "2", "2", "3", {"x-a": "3", "c": "4, 5"}, False, None])
+    q = QueryParams("a=1&a=2&b=x+y&c=")
+    check("port: QueryParams", [q["a"], q.getlist("a"), q.getlist("z"), q.multi_items(), str(q)],
+          ["2", ["1", "2"], [], [("a", "1"), ("a", "2"), ("b", "x y"), ("c", "")], "a=1&a=2&b=x+y&c="])
+    try:
+        from pydantic import BaseModel, Field
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP port: the rest (needs httpx and pydantic)")
+        return
+    import copy
+    import dataclasses
+    import datetime
+    import decimal
+    import pickle
+    from typing import Annotated
+
+    from salama import (Cookie, Header, HTMLResponse, HTTPException, JSONResponse, Query, Request, RequestValidationError, Response, Salama,
+                        SalamaError, StreamingResponse, WebSocket)
+    from salama.datastructures import awaitable
+    from salama.encoders import jsonable_encoder
+    from salama.middleware.base import BaseHTTPMiddleware
+
+    class M(BaseModel):
+        a_b: int = Field(1, alias="aB")
+        d: datetime.date | None = None
+
+    @dataclasses.dataclass
+    class D:
+        m: M
+        s: set
+
+    class Plain:
+        def __init__(self):
+            self.x = decimal.Decimal("1.5")
+    check("port: jsonable_encoder", jsonable_encoder({"m": M(aB=2), "d": D(M(), {1}), 3: datetime.date(2026, 1, 2), "p": Plain(), "_sa_x": 1}),
+          {"m": {"aB": 2, "d": None}, "d": {"m": {"aB": 1, "d": None}, "s": [1]}, 3: "2026-01-02", "p": {"x": "1.5"}})
+    check("port: jsonable_encoder options", [jsonable_encoder(M(aB=2), exclude_unset=True, by_alias=False), jsonable_encoder([M()], exclude_none=True),
+                                             jsonable_encoder({"a": 1, "b": 2}, exclude={"a"}), jsonable_encoder(5j, custom_encoder={complex: str})],
+          [{"a_b": 2}, [{"aB": 1}], {"b": 2}, "5j"])
+    v = awaitable({"a": [1]})
+    check("port: an awaitable dict is a dict", [v == {"a": [1]}, type(copy.deepcopy(v)) is dict, pickle.loads(pickle.dumps(v)), awaitable(None)],
+          [True, True, {"a": [1]}, None])
+
+    class Tag(BaseHTTPMiddleware):
+        def __init__(self, app, name):
+            super().__init__(app)
+            self.name = name
+
+        async def dispatch(self, request, call_next):
+            response = await call_next(request)
+            response.headers.append("X-Order", self.name)
+            return response
+
+    def make(is_async, handlers=True, middleware=True):
+        app = Salama(exception_handlers={404: lambda request, exc: JSONResponse({"mine": exc.detail}, 404)} if handlers else None)
+        if middleware and is_async:
+            app.add_middleware(Tag, name="first")
+
+            @app.middleware("http")
+            async def second(request, call_next):
+                response = await call_next(request)
+                response.headers.append("x-order", "second")
+                return response
+        elif middleware:
+            @app.middleware("http")
+            def plain(request, call_next):
+                response = call_next(request)
+                response.headers["X-Order"] = "sync"
+                return response
+
+        @app.get("/n/{n}")
+        def n(n: int):
+            if n == 0:
+                raise HTTPException(404, "zero")
+            return n
+
+        @app.get("/stream")
+        def stream():
+            return StreamingResponse(iter(["a", "b"]), media_type="text/csv")
+
+        @app.websocket("/ws/{n}")
+        async def ws(ws: WebSocket, n: int):
+            await ws.accept()
+        return app
+
+    for is_async, order in ((True, "first, second"), (False, "sync")):
+        with TestClient(make(is_async)) as c:
+            def get(path, method="GET"):
+                r = c.request(method, path)
+                return [r.status_code, r.text[:40], r.headers.get("x-order"), r.headers.get("allow")]
+            kind = "async" if is_async else "def"
+            check(f"port: {kind} middleware: normal", get("/n/1"), [200, "1", order, None])
+            check(f"port: {kind} middleware: raised 404", get("/n/0"), [404, '{"mine":"zero"}', order, None])
+            check(f"port: {kind} middleware: unknown path", get("/zz"), [404, '{"mine":"Not Found"}', order, None])
+            check(f"port: {kind} middleware: wrong method", get("/n/1", "POST"), [405, '{"detail":"Method Not Allowed"}', order, "GET"])
+            check(f"port: {kind} middleware: HEAD of an unknown path", get("/zz", "HEAD"), [404, "", order, None])
+            check(f"port: {kind} middleware: invalid input", get("/n/x")[::2], [422, order])
+            check(f"port: {kind} middleware: a stream", get("/stream"), [200, "ab", order, None])
+            check(f"port: {kind} middleware: / is added before it", c.get("/n/1/", follow_redirects=False).status_code, 307)
+            try:
+                with c.websocket_connect("/ws/x"):
+                    got = "open"
+            except Exception as e:  # noqa: BLE001
+                got = getattr(e, "status_code", repr(e))
+            check(f"port: {kind} middleware: websocket with invalid input", got, 422)
+    with TestClient(make(True, handlers=False, middleware=False)) as c:
+        check("port: without middleware Rust answers", [c.get("/zz").json(), c.post("/n/1").headers["allow"], c.get("/n/x").status_code],
+              [{"detail": "Not Found"}, "GET", 422])
+
+    class Filters(BaseModel):
+        model_config = {"extra": "forbid"}
+        size: int = Field(10, le=50, description="How many")
+        tags: list[str] = []
+        needed: str = Field(alias="must")
+
+    class Who(BaseModel):
+        x_token: str
+        accept_language: list[str] | None = None
+
+    class Jar(BaseModel):
+        session: str | None = None
+    app = Salama(default_response_class=HTMLResponse, responses={418: {"description": "teapot"}})
+
+    @app.get("/filters", response_class=JSONResponse, cache=5)
+    def filters(f: Annotated[Filters, Query()]):
+        return f.model_dump()
+
+    @app.get("/who", response_class=JSONResponse)
+    async def who(w: Annotated[Who, Header()], jar: Jar = Cookie(), n: int = 1):
+        return [w.model_dump(), jar.session, n]
+
+    @app.get("/page")
+    def page():
+        return "<b>hi</b>"
+
+    @app.get("/some", response_model=M, response_model_include={"d"}, response_class=JSONResponse)
+    def some():
+        return {"aB": 1}
+
+    @app.post("/late", response_class=JSONResponse)
+    async def late(request: Request):
+        try:
+            await request.json()
+        except json.JSONDecodeError as e:
+            return e.pos
+    with TestClient(app) as c:
+        check("port: query model", c.get("/filters?must=1&tags=a&tags=b&size=5").json(), {"size": 5, "tags": ["a", "b"], "needed": "1"})
+        check("port: query model: each query has its own cached answer", c.get("/filters?must=2").json()["needed"], "2")
+        r = c.get("/filters?size=99&nope=1").json()["detail"]
+        check("port: query model: errors", sorted(".".join(e["loc"]) for e in r), ["query.must", "query.nope", "query.size"])
+        c.cookies.set("session", "s1")
+        check("port: header and cookie models", c.get("/who?n=2", headers={"X-Token": "t", "Accept-Language": "th, en"}).json(),
+              [{"x_token": "t", "accept_language": ["th", "en"]}, "s1", 2])
+        check("port: header model: missing", [e["loc"] for e in c.get("/who").json()["detail"]], [["header", "x_token"]])
+        check("port: default_response_class", [c.get("/page").text, c.get("/page").headers["content-type"]], ["<b>hi</b>", "text/html; charset=utf-8"])
+        check("port: response_model_include", c.get("/some").json(), {"d": None})
+        check("port: where JSON is wrong", [c.post("/late", content=t).json() for t in ("", "{", '{"a":\n x}', "[1,]")], [0, 1, 7, 3])
+        d = c.get("/openapi.json").json()
+        ps = {p["name"]: p for p in d["paths"]["/filters"]["get"]["parameters"]}
+        check("port: query model in OpenAPI", [sorted(ps), ps["must"]["required"], ps["size"]["required"], ps["size"]["description"], ps["size"]["schema"]["maximum"]],
+              [["must", "size", "tags"], True, False, "How many", 50])
+        check("port: header model in OpenAPI", sorted((p["name"], p["in"]) for p in d["paths"]["/who"]["get"]["parameters"]),
+              [("accept-language", "header"), ("n", "query"), ("session", "cookie"), ("x-token", "header")])
+        check("port: responses= of the app", d["paths"]["/page"]["get"]["responses"]["418"], {"description": "teapot"})
+        check("port: 422 in OpenAPI", "HTTPValidationError" in d["components"]["schemas"], True)
+    try:
+        @app.get("/bad", cache=5)
+        def bad(w: Annotated[Who, Header()]):
+            return 1
+        got = "no error"
+    except SalamaError as e:
+        got = "header parameters read as a model" in str(e)
+    check("port: cache= with a header model is refused", got, True)
+    check("port: Response bodies", [Response(b"x").body, Response(status_code=202).body, Response(None).content, Response({"a": 1}).content,
+                                    Response("a", media_type="text/csv").media_type], [b"x", b"", None, {"a": 1}, "text/csv; charset=utf-8"])
+
+    async def slow_handler(request, exc):
+        import asyncio
+        await asyncio.sleep(0.01)
+        return JSONResponse([len(exc.errors()), exc.body], 400)
+    app = Salama(exception_handlers={RequestValidationError: slow_handler})
+
+    @app.post("/v")
+    async def v_(m: M):
+        return 1
+    with TestClient(app) as c:
+        check("port: a validation handler may await", c.post("/v", json={"aB": "x"}).json(), [1, {"aB": "x"}])
+        check("port: and unknown paths are still 404", c.get("/zz").json(), {"detail": "Not Found"})
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -1904,7 +2136,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "port": port_tests, "ported": ported_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

@@ -1,0 +1,809 @@
+{
+ "404": [
+  404,
+  {
+   "code": "http_404",
+   "message": "Not Found"
+  },
+  {}
+ ],
+ "405": [
+  405,
+  {
+   "code": "http_405",
+   "message": "Method Not Allowed"
+  },
+  {
+   "allow": "GET"
+  }
+ ],
+ "500": [
+  500,
+  "Internal Server Error",
+  {}
+ ],
+ "background task": [
+  "Hello: ann@x.test"
+ ],
+ "cors": [
+  200,
+  {
+   "request_id": "z",
+   "started": true,
+   "status": "ok"
+  },
+  {
+   "access-control-allow-credentials": "true",
+   "access-control-allow-origin": "https://shop.test",
+   "access-control-expose-headers": "X-Request-ID"
+  }
+ ],
+ "create": [
+  201,
+  {
+   "available": true,
+   "category": "games",
+   "id": 1,
+   "imageUrl": null,
+   "name": "Chess Set",
+   "price": "19.90",
+   "stock": 5,
+   "tags": [
+    "gift",
+    "wood"
+   ]
+  },
+  {
+   "location": "http://testserver/api/v1/products/1"
+  }
+ ],
+ "create bad json": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body.1"
+   ]
+  },
+  {}
+ ],
+ "create forbidden": [
+  403,
+  {
+   "code": "http_403",
+   "message": "not enough permissions"
+  },
+  {
+   "www-authenticate": "Bearer scope=\"admin\""
+  }
+ ],
+ "create invalid": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body.price",
+    "body.category"
+   ]
+  },
+  {}
+ ],
+ "csv": [
+  200,
+  "id,name,price\r\n1,Chess Set,19.90\r\n2,Dune,8\r\n3,Kite,12.5\r\n4,Go Board,30\r\n",
+  {
+   "content-disposition": "attachment; filename=products.csv",
+   "content-type": "text/csv; charset=utf-8"
+  }
+ ],
+ "delete": [
+  204,
+  "",
+  {}
+ ],
+ "docs": 200,
+ "empty response": [
+  202,
+  ""
+ ],
+ "feed": [
+  "1: hi",
+  {
+   "event": "order",
+   "id": 2,
+   "total": "39.80"
+  }
+ ],
+ "feed refused": [
+  1008,
+  "login first"
+ ],
+ "global dependency": [
+  426,
+  {
+   "code": "http_426",
+   "message": "upgrade your client"
+  },
+  {}
+ ],
+ "health": [
+  200,
+  {
+   "request_id": "r1",
+   "started": true,
+   "status": "ok"
+  },
+  {
+   "x-request-id": "r1"
+  }
+ ],
+ "home redirects": [
+  307,
+  "",
+  {
+   "location": "/docs"
+  }
+ ],
+ "html": [
+  200,
+  "<h1>Hello Bob</h1>",
+  {
+   "content-type": "text/html; charset=utf-8"
+  }
+ ],
+ "image": [
+  "image/png",
+  7
+ ],
+ "list": [
+  200,
+  {
+   "items": [
+    {
+     "available": true,
+     "category": "games",
+     "id": 1,
+     "imageUrl": null,
+     "name": "Chess Set",
+     "price": "19.90",
+     "stock": 5,
+     "tags": [
+      "gift",
+      "wood"
+     ]
+    },
+    {
+     "available": false,
+     "category": "books",
+     "id": 2,
+     "imageUrl": null,
+     "name": "Dune",
+     "price": "8",
+     "stock": 0,
+     "tags": []
+    },
+    {
+     "available": true,
+     "category": "games",
+     "id": 4,
+     "imageUrl": null,
+     "name": "Go Board",
+     "price": "30",
+     "stock": 2,
+     "tags": [
+      "gift"
+     ]
+    },
+    {
+     "available": true,
+     "category": "toys",
+     "id": 3,
+     "imageUrl": null,
+     "name": "Kite",
+     "price": "12.5",
+     "stock": 1,
+     "tags": [
+      "gift"
+     ]
+    }
+   ],
+   "next": null,
+   "total": 4
+  },
+  {}
+ ],
+ "list filtered": [
+  200,
+  {
+   "items": [
+    {
+     "available": true,
+     "category": "games",
+     "id": 1,
+     "imageUrl": null,
+     "name": "Chess Set",
+     "price": "19.90",
+     "stock": 5,
+     "tags": [
+      "gift",
+      "wood"
+     ]
+    }
+   ],
+   "next": null,
+   "total": 1
+  },
+  {}
+ ],
+ "list invalid": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "query.limit",
+    "query.category",
+    "query.sort"
+   ]
+  },
+  {}
+ ],
+ "list next": [
+  200,
+  {
+   "items": [
+    {
+     "available": true,
+     "category": "games",
+     "id": 4,
+     "imageUrl": null,
+     "name": "Go Board",
+     "price": "30",
+     "stock": 2,
+     "tags": [
+      "gift"
+     ]
+    },
+    {
+     "available": true,
+     "category": "toys",
+     "id": 3,
+     "imageUrl": null,
+     "name": "Kite",
+     "price": "12.5",
+     "stock": 1,
+     "tags": [
+      "gift"
+     ]
+    }
+   ],
+   "next": null,
+   "total": 4
+  },
+  {}
+ ],
+ "list slash": [
+  200,
+  {
+   "items": [
+    {
+     "available": true,
+     "category": "games",
+     "id": 4,
+     "imageUrl": null,
+     "name": "Go Board",
+     "price": "30",
+     "stock": 2,
+     "tags": [
+      "gift"
+     ]
+    }
+   ],
+   "next": "http://testserver/api/v1/products/?limit=1&sort=-price&offset=1",
+   "total": 4
+  },
+  {}
+ ],
+ "login cookie": "session=X; HttpOnly; Max-Age=3600; Path=/; SameSite=lax",
+ "login wrong": [
+  400,
+  {
+   "code": "http_400",
+   "message": "Incorrect username or password"
+  },
+  {}
+ ],
+ "logout": [
+  204,
+  "",
+  {}
+ ],
+ "me": [
+  200,
+  {
+   "email": "ann@x.test",
+   "id": 1,
+   "name": "Ann",
+   "role": "customer"
+  },
+  {}
+ ],
+ "me anonymous": [
+  401,
+  {
+   "code": "http_401",
+   "message": "Not authenticated"
+  },
+  {
+   "www-authenticate": "Bearer"
+  }
+ ],
+ "me bad token": [
+  401,
+  {
+   "code": "http_401",
+   "message": "invalid token"
+  },
+  {
+   "www-authenticate": "Bearer"
+  }
+ ],
+ "openapi": {
+  "/accepted": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/v1/auth/logout": {
+   "post": [
+    "204",
+    "422"
+   ]
+  },
+  "/api/v1/auth/me": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/v1/auth/register": {
+   "post": [
+    "201",
+    "422"
+   ]
+  },
+  "/api/v1/auth/token": {
+   "post": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/v1/orders": {
+   "get": [
+    "200",
+    "422"
+   ],
+   "post": [
+    "201",
+    "422"
+   ]
+  },
+  "/api/v1/orders/{order_id}/status": {
+   "post": [
+    "200",
+    "422"
+   ]
+  },
+  "/api/v1/products": {
+   "get": [
+    "200",
+    "404",
+    "422"
+   ],
+   "post": [
+    "201",
+    "404",
+    "422"
+   ]
+  },
+  "/api/v1/products/export.csv": {
+   "get": [
+    "200",
+    "404",
+    "422"
+   ]
+  },
+  "/api/v1/products/search": {
+   "get": [
+    "200",
+    "404",
+    "422"
+   ]
+  },
+  "/api/v1/products/{product_id}": {
+   "delete": [
+    "204",
+    "404",
+    "422"
+   ],
+   "get": [
+    "200",
+    "404",
+    "422"
+   ],
+   "patch": [
+    "200",
+    "404",
+    "422"
+   ]
+  },
+  "/api/v1/products/{product_id}/image": {
+   "get": [
+    "200",
+    "404",
+    "422"
+   ],
+   "put": [
+    "200",
+    "404",
+    "422"
+   ]
+  },
+  "/boom": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/echo": {
+   "post": [
+    "200",
+    "422"
+   ]
+  },
+  "/feedlines": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/health": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/hello/{name}": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/raw": {
+   "get": [
+    "200",
+    "422"
+   ]
+  },
+  "/robots.txt": {
+   "get": [
+    "200",
+    "422"
+   ]
+  }
+ },
+ "order": [
+  201,
+  {
+   "created": "TIME",
+   "id": 1,
+   "lines": [
+    {
+     "product_id": 1,
+     "quantity": 2
+    }
+   ],
+   "status": "new",
+   "total": "39.80"
+  },
+  {}
+ ],
+ "order bad payment": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body.payment"
+   ]
+  },
+  {}
+ ],
+ "order out of stock": [
+  409,
+  {
+   "code": "out_of_stock",
+   "message": "Dune is out of stock",
+   "path": "/api/v1/orders"
+  },
+  {}
+ ],
+ "orders": [
+  200,
+  [
+   {
+    "created": "TIME",
+    "id": 1,
+    "lines": [
+     {
+      "product_id": 1,
+      "quantity": 2
+     }
+    ],
+    "status": "new",
+    "total": "39.80"
+   }
+  ],
+  {}
+ ],
+ "orders by status": [
+  200,
+  [],
+  {}
+ ],
+ "orders since": [
+  200,
+  [],
+  {}
+ ],
+ "patch": [
+  200,
+  {
+   "available": true,
+   "category": "games",
+   "id": 1,
+   "imageUrl": null,
+   "name": "Chess Set",
+   "price": "19.90",
+   "stock": 7,
+   "tags": [
+    "gift",
+    "wood"
+   ]
+  },
+  {}
+ ],
+ "preflight": 200,
+ "process time header": true,
+ "query model": [
+  200,
+  {
+   "category": null,
+   "min_price": "1.5",
+   "q": "a",
+   "tag": [
+    "x",
+    "y"
+   ]
+  },
+  {}
+ ],
+ "query model extra": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "query.nope"
+   ]
+  },
+  {}
+ ],
+ "raw request": [
+  200,
+  {
+   "a": [
+    "1",
+    "2"
+   ],
+   "data": {
+    "k": [
+     1
+    ]
+   },
+   "has": false,
+   "query": "a=1&a=2&b=x+y",
+   "size": 9,
+   "stream": 9,
+   "type": "application/json"
+  },
+  {}
+ ],
+ "raw request bad": [
+  400,
+  {
+   "code": "http_400",
+   "message": "not JSON at 6"
+  },
+  {}
+ ],
+ "raw request list": [
+  200,
+  {
+   "a": [],
+   "data": [
+    1,
+    2
+   ],
+   "has": false,
+   "query": "",
+   "size": 5,
+   "stream": 5,
+   "type": "application/json"
+  },
+  {}
+ ],
+ "raw response": [
+  "00ff",
+  "application/x-thing",
+  "1"
+ ],
+ "read": [
+  200,
+  {
+   "available": true,
+   "category": "games",
+   "id": 1,
+   "imageUrl": null,
+   "name": "Chess Set",
+   "price": "19.90",
+   "stock": 5,
+   "tags": [
+    "gift",
+    "wood"
+   ]
+  },
+  {
+   "cache-control": "max-age=60"
+  }
+ ],
+ "read invalid": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "path.product_id"
+   ]
+  },
+  {}
+ ],
+ "read missing": [
+  404,
+  {
+   "code": "http_404",
+   "message": "Product not found"
+  },
+  {}
+ ],
+ "register": [
+  201,
+  {
+   "created": "TIME",
+   "email": "ann@x.test",
+   "id": 1,
+   "name": "Ann",
+   "role": "customer"
+  },
+  {}
+ ],
+ "register admin": [
+  201,
+  {
+   "created": "TIME",
+   "email": "admin@x.test",
+   "id": 2,
+   "name": "Ann",
+   "role": "admin"
+  },
+  {}
+ ],
+ "register again": [
+  409,
+  {
+   "code": "email_taken",
+   "message": "this email is already registered",
+   "path": "/api/v1/auth/register"
+  },
+  {}
+ ],
+ "register invalid": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body.email",
+    "body.name"
+   ]
+  },
+  {}
+ ],
+ "register mismatch": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body"
+   ]
+  },
+  {}
+ ],
+ "robots": [
+  200,
+  "User-agent: *\nDisallow: /api",
+  {
+   "content-type": "text/plain; charset=utf-8"
+  }
+ ],
+ "rolled back": 5,
+ "set status": [
+  200,
+  {
+   "created": "TIME",
+   "id": 1,
+   "lines": [
+    {
+     "product_id": 1,
+     "quantity": 2
+    }
+   ],
+   "status": "sent",
+   "total": "39.80"
+  },
+  {}
+ ],
+ "set status invalid": [
+  422,
+  {
+   "code": "invalid",
+   "fields": [
+    "body.value"
+   ]
+  },
+  {}
+ ],
+ "static": [
+  200,
+  "body{color:red}\n",
+  {
+   "content-type": "text/css; charset=utf-8"
+  }
+ ],
+ "stream": [
+  200,
+  "line 0\nline 1\nline 2\n",
+  {
+   "content-type": "text/plain; charset=utf-8"
+  }
+ ],
+ "upload": [
+  200,
+  {
+   "alt": "a set",
+   "name": "a.png",
+   "size": 7
+  },
+  {}
+ ],
+ "upload wrong type": [
+  415,
+  {
+   "code": "http_415",
+   "message": {
+    "allowed": [
+     "image/png",
+     "image/jpeg"
+    ],
+    "got": "text/plain"
+   }
+  },
+  {}
+ ]
+}

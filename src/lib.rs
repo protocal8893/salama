@@ -162,7 +162,9 @@ struct App {
     gzip: Option<Gzip>,
     limits: Limits,
     /// `@app.exception_handler(RequestValidationError)`: (Request, [errors]) -> Response
-    on_invalid: Option<Py<PyAny>>,
+    /// The route that answers what no other can (404, 405, 422), when the app has middleware or
+    /// handlers for these errors; without them Rust answers alone.
+    fallback: Option<usize>,
     /// the Salama object: `request.app`
     py_app: Py<PyAny>,
     proxies: client::Proxies,
@@ -632,6 +634,7 @@ struct Cors {
     headers: Option<HeaderValue>, // None = echo the requested headers ("*")
     credentials: bool,
     max_age: HeaderValue,
+    expose: Option<HeaderValue>,
 }
 
 impl Cors {
@@ -682,6 +685,9 @@ impl Cors {
         h.insert("access-control-allow-origin", self.allow_origin_value(origin));
         if self.credentials {
             h.insert("access-control-allow-credentials", HeaderValue::from_static("true"));
+        }
+        if let Some(v) = &self.expose {
+            h.insert("access-control-expose-headers", v.clone());
         }
         if !(self.any_origin && !self.credentials) {
             h.append(VARY, HeaderValue::from_static("Origin"));
@@ -788,7 +794,7 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> PyResult<Value> {
 type StaticSpec = (String, String, String);
 type GzipSpec = (usize, u32);
 
-type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32);
+type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32, Vec<String>);
 
 fn build_app(
     routes: &Bound<'_, PyList>,
@@ -798,14 +804,13 @@ fn build_app(
     statics: Vec<StaticSpec>,
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
-    on_invalid: Option<Py<PyAny>>,
     py_app: Py<PyAny>,
     trusted_proxies: Vec<String>,
 ) -> PyResult<App> {
     if !loops.is_empty() && submit.is_none() {
         return Err(PyValueError::new_err("event loops given without a submit function"));
     }
-    if let Some((origins, _, _, true, _)) = &cors {
+    if let Some((origins, _, _, true, ..)) = &cors {
         if origins.iter().any(|o| o == "*") {
             return Err(PyValueError::new_err(
                 "CORS: allow_origins=['*'] with allow_credentials=True would let any website read \
@@ -828,7 +833,7 @@ fn build_app(
     };
     let cors = match cors {
         None => None,
-        Some((origins, methods, headers, credentials, max_age)) => {
+        Some((origins, methods, headers, credentials, max_age, expose)) => {
             let hv = |v: String| HeaderValue::from_str(&v).map_err(|e| PyValueError::new_err(e.to_string()));
             Some(Cors {
                 any_origin: origins.iter().any(|o| o == "*"),
@@ -837,6 +842,7 @@ fn build_app(
                 headers: if headers.iter().any(|h| h == "*") { None } else { Some(hv(headers.join(", "))?) },
                 credentials,
                 max_age: hv(max_age.to_string())?,
+                expose: if expose.is_empty() { None } else { Some(hv(expose.join(", "))?) },
             })
         }
     };
@@ -857,7 +863,7 @@ fn build_app(
             .collect(),
         gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
         limits,
-        on_invalid,
+        fallback: None,
         py_app,
         proxies: client::Proxies::new(&trusted_proxies)?,
     };
@@ -928,6 +934,11 @@ fn build_app(
             handler,
             params,
         };
+        if method == "FALLBACK" {
+            app.fallback = Some(app.routes.len());
+            app.routes.push(route);
+            continue;
+        }
         let m = Method::from_bytes(method.as_bytes())
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         app.routers
@@ -964,6 +975,15 @@ struct ReqData {
     ws: Option<Arc<ws::WsShared>>,
     app: Arc<App>,
     peer: SocketAddr,
+    /// why the fallback route got this request
+    problem: Option<Problem>,
+}
+
+enum Problem {
+    /// 404, or 405 with the methods that would work
+    NoRoute(Option<String>),
+    /// the errors of a 422
+    Invalid(Value),
 }
 
 /// One object per request, whatever the number of parameters that ask for it: they share `state`.
@@ -1045,6 +1065,15 @@ impl PyRequest {
         self.d.app.py_app.call_method1(py, "_url_for", (self.base_url(py)?, name, path_params))
     }
 
+    /// For the fallback route: None (not found), the allowed methods (a 405) or the list of errors (a 422).
+    fn _problem(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(match &self.d.problem {
+            Some(Problem::NoRoute(Some(allow))) => PyString::new(py, allow).into_any().unbind(),
+            Some(Problem::Invalid(errors)) => json_to_py(py, errors)?.unbind(),
+            _ => py.None(),
+        })
+    }
+
     #[getter]
     fn method(&self) -> &str {
         &self.d.method
@@ -1057,22 +1086,19 @@ impl PyRequest {
     fn query_string(&self) -> &str {
         &self.d.query
     }
-    /// Header names are lower-case.
+    /// A dict; upper and lower case do not matter in the names.
     #[getter]
-    fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn headers<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
         let d = PyDict::new(py);
         for (k, v) in &self.d.headers {
             d.set_item(k, v)?;
         }
-        Ok(d)
+        self.d.app.py_app.call_method1(py, "_headers", (d,))
     }
+    /// A dict (the last value of each name), with `getlist(name)`.
     #[getter]
-    fn query_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (k, v) in parse_query(&self.d.query) {
-            d.set_item(k, v)?;
-        }
-        Ok(d)
+    fn query_params(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.d.app.py_app.call_method1(py, "_query_params", (&self.d.query,))
     }
     #[getter]
     fn path_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -1083,8 +1109,13 @@ impl PyRequest {
         Ok(d)
     }
     #[getter]
-    fn body<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.d.body)
+    /// bytes; `await request.body()`, as in FastAPI, works too.
+    fn body(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.d.app.py_app.call_method1(py, "_body", (PyBytes::new(py, &self.d.body),))
+    }
+    /// `async for chunk in request.stream()`: the body, which is already here, in one chunk.
+    fn stream(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.d.app.py_app.call_method1(py, "_body_stream", (PyBytes::new(py, &self.d.body),))
     }
     #[getter]
     fn cookies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -1096,10 +1127,17 @@ impl PyRequest {
         }
         Ok(d)
     }
-    /// Parse the body as JSON (in Rust).
-    fn json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let v: Value = serde_json::from_slice(&self.d.body).map_err(to_pyerr)?;
-        json_to_py(py, &v)
+    /// Parse the body as JSON (in Rust). `await request.json()`, as in FastAPI, works too.
+    fn json(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match serde_json::from_slice::<Value>(&self.d.body) {
+            Ok(v) => self.d.app.py_app.call_method1(py, "_json", (json_to_py(py, &v)?,)),
+            Err(e) => {
+                let text = String::from_utf8_lossy(&self.d.body);
+                let at = json_error_at(&self.d.body, &e);
+                let err = py.import("json")?.getattr("JSONDecodeError")?.call1((e.to_string(), text, at))?;
+                Err(PyErr::from_value(err))
+            }
+        }
     }
     /// The fields of a form body (empty for any other content type), as `salama.FormData`.
     fn form<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1853,19 +1891,32 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         None
     };
-    let (route_ix, raw_params) = match ws_match {
+    let mut problem = None;
+    let (route_ix, raw_params): (usize, Vec<(String, String)>) = match ws_match {
         Some(m) => m,
         None => {
-            let Some(router) = app.routers.get(req.method()) else {
-                return Ok(not_found(&app, &req).await);
-            };
-            let Ok(matched) = router.at(&path) else {
-                return Ok(not_found(&app, &req).await);
-            };
-            (*matched.value, matched.params.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
+            let matched = app.routers.get(req.method()).and_then(|r| r.at(&path).ok());
+            match matched {
+                Some(m) => (*m.value, m.params.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()),
+                None => match (not_found(&app, &req).await, app.fallback) {
+                    (Ok(r), _) => return Ok(r),
+                    (Err(allow), Some(ix)) => {
+                        problem = Some(Problem::NoRoute(allow));
+                        (ix, Vec::new())
+                    }
+                    (Err(None), None) => return Ok(json_error(StatusCode::NOT_FOUND, "Not Found")),
+                    (Err(Some(allow)), None) => {
+                        let mut r = json_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+                        if let Ok(v) = HeaderValue::from_str(&allow) {
+                            r.headers_mut().insert(hyper::header::ALLOW, v);
+                        }
+                        return Ok(r);
+                    }
+                },
+            }
         }
     };
-    let route = &app.routes[route_ix];
+    let mut route = &app.routes[route_ix];
     // WebSocket: check the handshake now; the handler decides (accept) later
     let ws_up = match &route.ws {
         Some(cfg) => match ws::check_request(&req, cfg, app.limits.max_connections) {
@@ -1888,7 +1939,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request || app.on_invalid.is_some() {
+    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request || app.fallback.is_some() {
         req.headers()
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
@@ -1901,7 +1952,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let (method, query_string) = if route.needs_request || app.on_invalid.is_some() {
+    let (method, query_string) = if route.needs_request || app.fallback.is_some() {
         (req.method().as_str().to_owned(), req.uri().query().unwrap_or("").to_owned())
     } else {
         (String::new(), String::new())
@@ -1911,7 +1962,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         String::new()
     };
-    let bytes = if (route.needs_body || route.needs_form || route.needs_request) && route.ws.is_none() {
+    let bytes = if (route.needs_body || route.needs_form || route.needs_request) && route.ws.is_none() && problem.is_none() {
         let lim = app.limits;
         let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         let expects = req.headers().contains_key(hyper::header::EXPECT); // it sends the body only when asked to
@@ -1943,7 +1994,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             Err(_) if bytes.is_empty() => None, // no body: each parameter is missing or has its default
             Err(e) => {
                 bad_json = Some(ValidationError {
-                    loc: vec!["body".into()],
+                    loc: vec!["body".into(), Loc::Index(json_error_at(&bytes, &e))],
                     err: verr("json_invalid", format!("JSON decode error: {e}")),
                     input: None,
                 });
@@ -2059,17 +2110,10 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
         }
     }
     if !errs.is_empty() {
-        let Some(hook) = &app.on_invalid else { return Ok(validation_response(errs)) };
-        let d = Arc::new(ReqData { method, path, query: query_string, headers: raw_headers, path_params, body: bytes, ws: None, app: app.clone(), peer });
-        return Ok(tokio::task::block_in_place(|| {
-            Python::attach(|py| {
-                let call = || -> PyResult<Resp> {
-                    let out = hook.bind(py).call1((Py::new(py, PyRequest::new(d))?, json_to_py(py, &error_list(errs))?))?;
-                    encode_result(&out)
-                };
-                call().unwrap_or_else(|e| error_response(py, e))
-            })
-        }));
+        let Some(ix) = app.fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
+        problem = Some(Problem::Invalid(error_list(errs)));
+        route = &app.routes[ix];
+        values = vec![Val::Request];
     }
 
     let ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
@@ -2084,6 +2128,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             ws: ws_conn.as_ref().map(|(sh, _)| sh.clone()),
             app: app.clone(),
             peer,
+            problem,
         }))
     } else {
         None
@@ -2168,10 +2213,20 @@ fn error_response(py: Python<'_>, e: PyErr) -> Resp {
 
 // ------------------------------------------------------------- static files
 
-async fn not_found(app: &App, req: &Request<Incoming>) -> Resp {
+/// Where the JSON is wrong, in bytes from the start.
+fn json_error_at(text: &[u8], e: &serde_json::Error) -> usize {
+    if e.is_eof() {
+        return text.len();
+    }
+    let lines: usize = text.split_inclusive(|b| *b == b'\n').take(e.line().saturating_sub(1)).map(<[u8]>::len).sum();
+    (lines + e.column().saturating_sub(1)).min(text.len())
+}
+
+/// A static file or a redirect to the path with or without the last `/`; else Err: the methods this path has.
+async fn not_found(app: &App, req: &Request<Incoming>) -> Result<Resp, Option<String>> {
     if !app.statics.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
         if let Some(r) = serve_static(app, req).await {
-            return r;
+            return Ok(r);
         }
     }
     let path = req.uri().path();
@@ -2183,11 +2238,7 @@ async fn not_found(app: &App, req: &Request<Incoming>) -> Resp {
         .collect();
     if !allow.is_empty() {
         allow.sort_unstable();
-        let mut r = json_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
-        if let Ok(v) = HeaderValue::from_str(&allow.join(", ")) {
-            r.headers_mut().insert(hyper::header::ALLOW, v);
-        }
-        return r;
+        return Err(Some(allow.join(", ")));
     }
     // `/items` <-> `/items/`, like FastAPI. Not for `//host...`: a browser would leave the site.
     if path.len() > 1 && !path.starts_with("//") && !path.contains('\\') {
@@ -2203,11 +2254,11 @@ async fn not_found(app: &App, req: &Request<Incoming>) -> Resp {
             if let Ok(v) = HeaderValue::from_str(&to) {
                 let mut r = respond(StatusCode::TEMPORARY_REDIRECT, "text/plain; charset=utf-8", Bytes::new());
                 r.headers_mut().insert(hyper::header::LOCATION, v);
-                return r;
+                return Ok(r);
             }
         }
     }
-    json_error(StatusCode::NOT_FOUND, "Not Found")
+    Err(None)
 }
 
 /// Percent-decoding for URL paths ('+' stays '+').
@@ -2646,7 +2697,7 @@ impl StopHandle {
 
 /// serve(app, routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), on_invalid = None, trusted_proxies = Vec::new(), stop = None))]
+#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
@@ -2662,11 +2713,10 @@ fn serve(
     statics: Vec<StaticSpec>,
     gzip: Option<GzipSpec>,
     limits: LimitsSpec,
-    on_invalid: Option<Py<PyAny>>,
     trusted_proxies: Vec<String>,
     stop: Option<Py<StopHandle>>,
 ) -> PyResult<()> {
-    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, on_invalid, py_app, trusted_proxies)?);
+    let app = Arc::new(build_app(routes, loops, submit, cors, statics, gzip, limits, py_app, trusted_proxies)?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
     // Takes ownership of an already listening socket (the caller must detach() it).
