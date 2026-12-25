@@ -1417,23 +1417,23 @@ def ported_tests(check) -> None:
         check(f"ported: {name}", got.get(name), want)
 
 
-def port_tests(check) -> None:
+def compat_tests(check) -> None:
     """The pieces that moving the app in tests/ported needed, one by one."""
     from salama.datastructures import Headers, QueryParams
     h = Headers({"X-A": "1", "b": "2"})
     h["x-a"] = "3"
     h.update({"C": "4"})
     h.append("c", "5")
-    check("port: Headers", [h["X-a"], "X-A" in h, h.get("B"), h.pop("B"), h.setdefault("X-A", "9"), dict(h), "zz" in h, h.get("zz")],
+    check("compat: Headers", [h["X-a"], "X-A" in h, h.get("B"), h.pop("B"), h.setdefault("X-A", "9"), dict(h), "zz" in h, h.get("zz")],
           ["3", True, "2", "2", "3", {"x-a": "3", "c": "4, 5"}, False, None])
     q = QueryParams("a=1&a=2&b=x+y&c=")
-    check("port: QueryParams", [q["a"], q.getlist("a"), q.getlist("z"), q.multi_items(), str(q)],
+    check("compat: QueryParams", [q["a"], q.getlist("a"), q.getlist("z"), q.multi_items(), str(q)],
           ["2", ["1", "2"], [], [("a", "1"), ("a", "2"), ("b", "x y"), ("c", "")], "a=1&a=2&b=x+y&c="])
     try:
         from pydantic import BaseModel, Field
         from salama.testclient import TestClient
     except ImportError:
-        print("SKIP port: the rest (needs httpx and pydantic)")
+        print("SKIP compat: the rest (needs httpx and pydantic)")
         return
     import copy
     import dataclasses
@@ -1460,13 +1460,13 @@ def port_tests(check) -> None:
     class Plain:
         def __init__(self):
             self.x = decimal.Decimal("1.5")
-    check("port: jsonable_encoder", jsonable_encoder({"m": M(aB=2), "d": D(M(), {1}), 3: datetime.date(2026, 1, 2), "p": Plain(), "_sa_x": 1}),
+    check("compat: jsonable_encoder", jsonable_encoder({"m": M(aB=2), "d": D(M(), {1}), 3: datetime.date(2026, 1, 2), "p": Plain(), "_sa_x": 1}),
           {"m": {"aB": 2, "d": None}, "d": {"m": {"aB": 1, "d": None}, "s": [1]}, 3: "2026-01-02", "p": {"x": "1.5"}})
-    check("port: jsonable_encoder options", [jsonable_encoder(M(aB=2), exclude_unset=True, by_alias=False), jsonable_encoder([M()], exclude_none=True),
+    check("compat: jsonable_encoder options", [jsonable_encoder(M(aB=2), exclude_unset=True, by_alias=False), jsonable_encoder([M()], exclude_none=True),
                                              jsonable_encoder({"a": 1, "b": 2}, exclude={"a"}), jsonable_encoder(5j, custom_encoder={complex: str})],
           [{"a_b": 2}, [{"aB": 1}], {"b": 2}, "5j"])
     v = awaitable({"a": [1]})
-    check("port: an awaitable dict is a dict", [v == {"a": [1]}, type(copy.deepcopy(v)) is dict, pickle.loads(pickle.dumps(v)), awaitable(None)],
+    check("compat: an awaitable dict is a dict", [v == {"a": [1]}, type(copy.deepcopy(v)) is dict, pickle.loads(pickle.dumps(v)), awaitable(None)],
           [True, True, {"a": [1]}, None])
 
     class Tag(BaseHTTPMiddleware):
@@ -1517,22 +1517,22 @@ def port_tests(check) -> None:
                 r = c.request(method, path)
                 return [r.status_code, r.text[:40], r.headers.get("x-order"), r.headers.get("allow")]
             kind = "async" if is_async else "def"
-            check(f"port: {kind} middleware: normal", get("/n/1"), [200, "1", order, None])
-            check(f"port: {kind} middleware: raised 404", get("/n/0"), [404, '{"mine":"zero"}', order, None])
-            check(f"port: {kind} middleware: unknown path", get("/zz"), [404, '{"mine":"Not Found"}', order, None])
-            check(f"port: {kind} middleware: wrong method", get("/n/1", "POST"), [405, '{"detail":"Method Not Allowed"}', order, "GET"])
-            check(f"port: {kind} middleware: HEAD of an unknown path", get("/zz", "HEAD"), [404, "", order, None])
-            check(f"port: {kind} middleware: invalid input", get("/n/x")[::2], [422, order])
-            check(f"port: {kind} middleware: a stream", get("/stream"), [200, "ab", order, None])
-            check(f"port: {kind} middleware: / is added before it", c.get("/n/1/", follow_redirects=False).status_code, 307)
+            check(f"compat: {kind} middleware: normal", get("/n/1"), [200, "1", order, None])
+            check(f"compat: {kind} middleware: raised 404", get("/n/0"), [404, '{"mine":"zero"}', order, None])
+            check(f"compat: {kind} middleware: unknown path", get("/zz"), [404, '{"mine":"Not Found"}', order, None])
+            check(f"compat: {kind} middleware: wrong method", get("/n/1", "POST"), [405, '{"detail":"Method Not Allowed"}', order, "GET"])
+            check(f"compat: {kind} middleware: HEAD of an unknown path", get("/zz", "HEAD"), [404, "", order, None])
+            check(f"compat: {kind} middleware: invalid input", get("/n/x")[::2], [422, order])
+            check(f"compat: {kind} middleware: a stream", get("/stream"), [200, "ab", order, None])
+            check(f"compat: {kind} middleware: / is added before it", c.get("/n/1/", follow_redirects=False).status_code, 307)
             try:
                 with c.websocket_connect("/ws/x"):
                     got = "open"
             except Exception as e:  # noqa: BLE001
                 got = getattr(e, "status_code", repr(e))
-            check(f"port: {kind} middleware: websocket with invalid input", got, 422)
+            check(f"compat: {kind} middleware: websocket with invalid input", got, 422)
     with TestClient(make(True, handlers=False, middleware=False)) as c:
-        check("port: without middleware Rust answers", [c.get("/zz").json(), c.post("/n/1").headers["allow"], c.get("/n/x").status_code],
+        check("compat: without middleware Rust answers", [c.get("/zz").json(), c.post("/n/1").headers["allow"], c.get("/n/x").status_code],
               [{"detail": "Not Found"}, "GET", 422])
 
     class Filters(BaseModel):
@@ -1572,25 +1572,25 @@ def port_tests(check) -> None:
         except json.JSONDecodeError as e:
             return e.pos
     with TestClient(app) as c:
-        check("port: query model", c.get("/filters?must=1&tags=a&tags=b&size=5").json(), {"size": 5, "tags": ["a", "b"], "needed": "1"})
-        check("port: query model: each query has its own cached answer", c.get("/filters?must=2").json()["needed"], "2")
+        check("compat: query model", c.get("/filters?must=1&tags=a&tags=b&size=5").json(), {"size": 5, "tags": ["a", "b"], "needed": "1"})
+        check("compat: query model: each query has its own cached answer", c.get("/filters?must=2").json()["needed"], "2")
         r = c.get("/filters?size=99&nope=1").json()["detail"]
-        check("port: query model: errors", sorted(".".join(e["loc"]) for e in r), ["query.must", "query.nope", "query.size"])
+        check("compat: query model: errors", sorted(".".join(e["loc"]) for e in r), ["query.must", "query.nope", "query.size"])
         c.cookies.set("session", "s1")
-        check("port: header and cookie models", c.get("/who?n=2", headers={"X-Token": "t", "Accept-Language": "th, en"}).json(),
+        check("compat: header and cookie models", c.get("/who?n=2", headers={"X-Token": "t", "Accept-Language": "th, en"}).json(),
               [{"x_token": "t", "accept_language": ["th", "en"]}, "s1", 2])
-        check("port: header model: missing", [e["loc"] for e in c.get("/who").json()["detail"]], [["header", "x_token"]])
-        check("port: default_response_class", [c.get("/page").text, c.get("/page").headers["content-type"]], ["<b>hi</b>", "text/html; charset=utf-8"])
-        check("port: response_model_include", c.get("/some").json(), {"d": None})
-        check("port: where JSON is wrong", [c.post("/late", content=t).json() for t in ("", "{", '{"a":\n x}', "[1,]")], [0, 1, 7, 3])
+        check("compat: header model: missing", [e["loc"] for e in c.get("/who").json()["detail"]], [["header", "x_token"]])
+        check("compat: default_response_class", [c.get("/page").text, c.get("/page").headers["content-type"]], ["<b>hi</b>", "text/html; charset=utf-8"])
+        check("compat: response_model_include", c.get("/some").json(), {"d": None})
+        check("compat: where JSON is wrong", [c.post("/late", content=t).json() for t in ("", "{", '{"a":\n x}', "[1,]")], [0, 1, 7, 3])
         d = c.get("/openapi.json").json()
         ps = {p["name"]: p for p in d["paths"]["/filters"]["get"]["parameters"]}
-        check("port: query model in OpenAPI", [sorted(ps), ps["must"]["required"], ps["size"]["required"], ps["size"]["description"], ps["size"]["schema"]["maximum"]],
+        check("compat: query model in OpenAPI", [sorted(ps), ps["must"]["required"], ps["size"]["required"], ps["size"]["description"], ps["size"]["schema"]["maximum"]],
               [["must", "size", "tags"], True, False, "How many", 50])
-        check("port: header model in OpenAPI", sorted((p["name"], p["in"]) for p in d["paths"]["/who"]["get"]["parameters"]),
+        check("compat: header model in OpenAPI", sorted((p["name"], p["in"]) for p in d["paths"]["/who"]["get"]["parameters"]),
               [("accept-language", "header"), ("n", "query"), ("session", "cookie"), ("x-token", "header")])
-        check("port: responses= of the app", d["paths"]["/page"]["get"]["responses"]["418"], {"description": "teapot"})
-        check("port: 422 in OpenAPI", "HTTPValidationError" in d["components"]["schemas"], True)
+        check("compat: responses= of the app", d["paths"]["/page"]["get"]["responses"]["418"], {"description": "teapot"})
+        check("compat: 422 in OpenAPI", "HTTPValidationError" in d["components"]["schemas"], True)
     try:
         @app.get("/bad", cache=5)
         def bad(w: Annotated[Who, Header()]):
@@ -1598,8 +1598,8 @@ def port_tests(check) -> None:
         got = "no error"
     except SalamaError as e:
         got = "header parameters read as a model" in str(e)
-    check("port: cache= with a header model is refused", got, True)
-    check("port: Response bodies", [Response(b"x").body, Response(status_code=202).body, Response(None).content, Response({"a": 1}).content,
+    check("compat: cache= with a header model is refused", got, True)
+    check("compat: Response bodies", [Response(b"x").body, Response(status_code=202).body, Response(None).content, Response({"a": 1}).content,
                                     Response("a", media_type="text/csv").media_type], [b"x", b"", None, {"a": 1}, "text/csv; charset=utf-8"])
 
     async def slow_handler(request, exc):
@@ -1612,8 +1612,8 @@ def port_tests(check) -> None:
     async def v_(m: M):
         return 1
     with TestClient(app) as c:
-        check("port: a validation handler may await", c.post("/v", json={"aB": "x"}).json(), [1, {"aB": "x"}])
-        check("port: and unknown paths are still 404", c.get("/zz").json(), {"detail": "Not Found"})
+        check("compat: a validation handler may await", c.post("/v", json={"aB": "x"}).json(), [1, {"aB": "x"}])
+        check("compat: and unknown paths are still 404", c.get("/zz").json(), {"detail": "Not Found"})
 
 
 def cli_tests(check) -> None:
@@ -2136,7 +2136,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "port": port_tests, "ported": ported_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "ported": ported_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:
