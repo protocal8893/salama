@@ -1,0 +1,2 @@
+# compared byte for byte with what FastAPI served
+tests/ported/** text eol=lf
