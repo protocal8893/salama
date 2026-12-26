@@ -36,6 +36,8 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | a `-> Model` return annotation filters and documents the response | same |
 | `APIRouter(prefix=, tags=, dependencies=)` and `app.include_router(router, ...)` | same |
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
+| `app.frontend("/", directory="dist")` for a built React or Vue app, also on a router | same, from Rust; see the notes below for `dependencies=` and middleware |
+| `generate_unique_id_function=`, `operation_id=`, `fastapi.routing.APIRoute`, a loop over `app.routes` that sets `operation_id` | same, from `salama.routing` |
 | `app.mount("/admin", admin_app)`: another `Salama` app with its own middleware, exception handlers and `/admin/docs` | same; its `lifespan` does not run either, and salama says so at startup |
 | `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})`, `url_for` in templates (needs `jinja2`) | same |
 | SQLAlchemy (`Session` from a `yield` dependency, rows with `from_attributes`), PyJWT | same: [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) is a FastAPI app with both |
@@ -97,6 +99,10 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 - **Errors in two rounds:** what Rust checks (types, limits) is reported first; what only pydantic checks
   (`pattern=`, validators) once that is right. FastAPI lists both in one 422.
 - **An unhandled error** gives `{"detail": "Internal Server Error"}`, not that text alone.
+- **Frontend:** `app.frontend()` does not run `@app.middleware("http")` functions for its files, and salama refuses to start
+  if the app or router has `dependencies=[...]`, because the files would be served without them (FastAPI runs them).
+- **OpenAPI:** the operation ids are FastAPI's (`read_item_items__item_id__get`), so a client generated from the
+  document keeps its names. Before 0.0.12 they were only the function name.
 - **Static files:** `app.mount("/", StaticFiles(directory="web"))` works; `app.mount_static("/", "web")` is the
   same in one call. Files are served from Rust with
   `ETag` / `Last-Modified` / `304`, only where no route matches. A relative folder is relative to

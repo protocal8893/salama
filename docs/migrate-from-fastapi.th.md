@@ -35,6 +35,8 @@ app = Salama(title="Shop")
 | ใส่ `-> Model` แล้วกรองคำตอบและขึ้นในเอกสารให้ | เหมือนเดิม |
 | `APIRouter(prefix=, tags=, dependencies=)` และ `app.include_router(router, ...)` | เหมือนเดิม |
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
+| `app.frontend("/", directory="dist")` สำหรับหน้าเว็บ React หรือ Vue ที่ build แล้ว ใช้กับ router ก็ได้ | เหมือนกัน เสิร์ฟจาก Rust (ดูเรื่อง `dependencies=` และ middleware ในหมายเหตุด้านล่าง) |
+| `generate_unique_id_function=`, `operation_id=`, `fastapi.routing.APIRoute` และการวน `app.routes` เพื่อตั้ง `operation_id` | เหมือนกัน จาก `salama.routing` |
 | `app.mount("/admin", admin_app)`: แอป `Salama` อีกตัวที่มี middleware, exception handler และ `/admin/docs` ของตัวเอง | เหมือนเดิม `lifespan` ของแอปย่อยก็ไม่ทำงานเหมือนกัน และ salama จะเตือนตอนเริ่มแอป |
 | `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})` และ `url_for` ใน template (ต้องมี `jinja2`) | เหมือนเดิม |
 | SQLAlchemy (`Session` จาก dependency แบบ `yield` และแถวข้อมูลที่ใช้ `from_attributes`) และ PyJWT | เหมือนเดิม ดูแอป FastAPI ตัวอย่างที่ใช้ทั้งสองตัวได้ที่ [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) |
@@ -92,6 +94,10 @@ app = Salama(title="Shop")
   ถ้าแอปไม่มี middleware และไม่มี exception handler ของเรื่องนั้น path ที่ไม่มีและข้อมูลที่ผิดจะตอบจาก Rust
   โดยไม่เรียก Python เลย ถ้ามี route แบบ `async def` middleware ทุกตัวต้องเป็น `async def` ด้วย
   (salama จะบอกตอนเริ่ม)
+- **หน้าเว็บ (frontend):** `app.frontend()` ไม่รัน `@app.middleware("http")` ให้ไฟล์เหล่านี้ และถ้าแอปหรือ router มี `dependencies=[...]`
+  salama จะแจ้ง error ตั้งแต่เริ่ม เพราะไฟล์จะถูกส่งออกไปโดยไม่ผ่านการตรวจ (FastAPI รันให้)
+- **OpenAPI:** operation id เป็นแบบเดียวกับ FastAPI (`read_item_items__item_id__get`) โค้ดฝั่งหน้าเว็บที่สร้างจากเอกสารนี้จึงใช้ชื่อเดิมได้
+  ก่อน 0.0.12 ใช้แค่ชื่อฟังก์ชัน
 - **ไฟล์ static:** ใช้ `app.mount("/", StaticFiles(directory="web"))` ได้ หรือเขียนสั้น ๆ ว่า
   `app.mount_static("/", "web")` เสิร์ฟจาก Rust พร้อม `ETag` / `Last-Modified` / `304`
   เฉพาะ path ที่ไม่มี route ตรง ถ้าใส่โฟลเดอร์แบบ relative จะนับจากไฟล์ที่เรียก `mount_static`

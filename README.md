@@ -197,7 +197,7 @@ maturin build --release             # สร้างไฟล์ wheel ใน t
 uv pip install asyncpg httpx
 psql -U postgres -f bench\setup_db.sql      # สร้างฐานข้อมูล bench ครั้งเดียว
 python tests\test_app.py             # ทั้งหมด
-python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port form security request links compat mount ported blog answer guards session loops cli
+python tests\test_app.py port cli    # เฉพาะบางส่วน: basic errors phase1 cache audit images db lifespan slow_start stream ws port form security request links compat mount ported blog answer guards session frontend loops cli
 ```
 
 รัน benchmark (ต้องติดตั้ง `oha` ก่อน: `winget install hatoo.oha` หรือ `cargo install oha`)

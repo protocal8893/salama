@@ -47,6 +47,7 @@ import traceback
 import json as _json
 import types
 import typing
+import warnings
 from urllib.parse import quote as _quote
 from pathlib import Path as _FsPath
 from typing import Any, Callable
@@ -879,7 +880,8 @@ _SUPPORTED_TYPES = ("int, float, str, bool, list[...], dict, Any, X | None, "
 _VALIDATION_ERROR = {
     "title": "ValidationError", "type": "object", "required": ["loc", "msg", "type"],
     "properties": {"loc": {"title": "Location", "type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
-                   "msg": {"title": "Message", "type": "string"}, "type": {"title": "Error Type", "type": "string"}}}
+                   "msg": {"title": "Message", "type": "string"}, "type": {"title": "Error Type", "type": "string"},
+                   "input": {"title": "Input"}, "ctx": {"title": "Context", "type": "object"}}}
 _HTTP_VALIDATION_ERROR = {
     "title": "HTTPValidationError", "type": "object",
     "properties": {"detail": {"title": "Detail", "type": "array", "items": {"$ref": "#/components/schemas/ValidationError"}}}}
@@ -2305,17 +2307,57 @@ def _merge_route(kw: dict, tags: list, dependencies: list, responses: dict | Non
             "responses": {**(responses or {}), **(kw.get("responses") or {})}}
 
 
+def _merge_options(kw: dict, *outer: dict) -> dict:
+    """The options that a route leaves open come from its router, then from include_router."""
+    kw = dict(kw)
+    for o in outer:
+        for k in ("response_class", "generate_unique_id_function", "deprecated"):
+            if kw.get(k) is None and o.get(k) is not None:
+                kw[k] = o[k]
+        if not o.get("include_in_schema", True):
+            kw["include_in_schema"] = False
+    return kw
+
+
+def _frontend_spec(path: str, directory: Any, fallback: str | None, check_dir: Any, routers_deps: Any) -> tuple:
+    where = f"frontend({path!r}, directory={str(directory)!r})"
+    if not path.startswith("/"):
+        raise SalamaError(f"{where}: the path must start with '/'")
+    if "{" in path:
+        raise SalamaError(f"{where}: the path cannot have parameters")
+    if fallback not in ("auto", "index.html", "404.html", None):
+        raise SalamaError(f"{where}: fallback={fallback!r} must be 'auto', 'index.html', '404.html' or None")
+    if routers_deps:  # FastAPI runs them for these files too: serving without them could show what a login protects
+        raise SalamaError(f"{where}: files are served by Rust, without running dependencies=[...] of the app or router. "
+                          f"Call frontend() on an app or router without dependencies, or serve private files from a route "
+                          f"with FileResponse")
+    folder = _FsPath(directory).absolute()
+    if not folder.is_dir():
+        problem = f"{where}: folder {folder} does not exist"
+        if check_dir is True or (check_dir == "auto" and os.environ.get("FASTAPI_ENV") != "development"):
+            raise SalamaError(f"{problem}; build the frontend first, or pass check_dir=False")
+        if check_dir == "auto":
+            warnings.warn(problem, stacklevel=4)
+    elif check_dir and fallback in ("index.html", "404.html") and not (folder / fallback).is_file():
+        raise SalamaError(f"{where}: fallback={fallback!r}, but {folder / fallback} does not exist")
+    return ("/" + path.strip("/"), os.path.realpath(folder), "index.html", fallback or "")
+
+
 class APIRouter(_RouteMethods):
     """Group routes under a prefix, tags and dependencies, then `app.include_router(router)` (like FastAPI)."""
 
     def __init__(self, prefix: str = "", tags: list[str] | None = None, dependencies: list[Depends] | None = None,
-                 responses: dict | None = None):
+                 responses: dict | None = None, *, default_response_class: type | None = None,
+                 deprecated: bool | None = None, include_in_schema: bool = True,
+                 generate_unique_id_function: Callable | None = None):
         if prefix and not prefix.startswith("/"):
             raise SalamaError(f"APIRouter(prefix={prefix!r}): the prefix must start with '/'")
         self.prefix = prefix.rstrip("/")
         self.tags = list(tags or [])
         self.dependencies = list(dependencies or [])
         self.responses = dict(responses or {})
+        self._options = {"response_class": default_response_class, "deprecated": deprecated,
+                         "include_in_schema": include_in_schema, "generate_unique_id_function": generate_unique_id_function}
         self._entries: list[tuple[str, str, Callable, dict]] = []
 
     def route(self, method: str, path: str, **kw) -> Callable[[Callable], Callable]:
@@ -2326,18 +2368,38 @@ class APIRouter(_RouteMethods):
         return decorator
 
     def include_router(self, router: "APIRouter", prefix: str = "", tags: list[str] | None = None,
-                       dependencies: list[Depends] | None = None, responses: dict | None = None) -> None:
-        self._entries += router._collect(prefix, tags, dependencies, responses)
+                       dependencies: list[Depends] | None = None, responses: dict | None = None, *,
+                       default_response_class: type | None = None, deprecated: bool | None = None,
+                       include_in_schema: bool = True, generate_unique_id_function: Callable | None = None) -> None:
+        self._entries += router._collect(prefix, tags, dependencies, responses, {
+            "response_class": default_response_class, "deprecated": deprecated, "include_in_schema": include_in_schema,
+            "generate_unique_id_function": generate_unique_id_function})
 
-    def _collect(self, prefix: str, tags, dependencies, responses) -> list[tuple]:
+    def frontend(self, path: str, *, directory: Any, fallback: str | None = "auto", check_dir: Any = "auto") -> None:
+        """Like Salama.frontend, under the prefix of this router."""
+        spec = _frontend_spec(path, directory, fallback, check_dir, self.dependencies)
+        self._entries.append(("FRONTEND", spec[0], spec, {}))
+
+    @property
+    def routes(self) -> list:
+        """The routes so far, as `salama.routing.APIRoute`."""
+        from .routing import APIRoute
+        return [APIRoute(m, _join_path(self.prefix, p), fn, kw, kw.get("name") or fn.__name__)
+                for m, p, fn, kw in self._entries if m not in ("WEBSOCKET", "FRONTEND")]
+
+    def _collect(self, prefix: str, tags, dependencies, responses, options: dict | None = None) -> list[tuple]:
         """This router's routes as whoever includes it sees them."""
         out = []
         deps = list(dependencies or []) + self.dependencies
         for method, path, fn, kw in self._entries:
-            if method == "WEBSOCKET":
+            if method == "FRONTEND":
+                if deps:
+                    _frontend_spec(path, fn[1], "auto", False, deps)
+            elif method == "WEBSOCKET":
                 kw = {**kw, "dependencies": deps + list(kw.get("dependencies") or [])}
             else:
                 kw = _merge_route(kw, list(tags or []) + self.tags, deps, {**(responses or {}), **self.responses})
+                kw = _merge_options(kw, self._options, options or {})
             out.append((method, _join_path(prefix, self.prefix, path), fn, kw))
         return out
 
@@ -2371,7 +2433,8 @@ class Salama(_RouteMethods):
                  trusted_proxies: list[str] | str = ("127.0.0.1", "::1"), contact: dict | None = None,
                  license_info: dict | None = None, terms_of_service: str | None = None, servers: list[dict] | None = None,
                  swagger_ui_parameters: dict | None = None, responses: dict | None = None,
-                 default_response_class: type | None = None, exception_handlers: dict | None = None):
+                 default_response_class: type | None = None, exception_handlers: dict | None = None,
+                 generate_unique_id_function: Callable | None = None):
         """dependencies: run for every route. docs_url / openapi_url: None turns the page off.
 
         lifespan: like FastAPI's, an async context manager factory `lifespan(app)`; code before
@@ -2407,7 +2470,8 @@ class Salama(_RouteMethods):
         self._guard: tuple = (None, True, False)  # checked first, in Rust: allowed hosts, www redirect, https only
         self._cors: tuple | None = None
         self._meta: dict[tuple[str, str], dict] = {}
-        self._statics: list[tuple[str, str, str]] = []
+        self._statics: list[tuple[str, str, str, str | None]] = []  # the last one: see frontend()
+        self._unique_id = generate_unique_id_function
         self._mounts: list[tuple[str, Salama, str | None, int]] = []  # (prefix, app, name, routes before it)
         self._images: list[tuple] = []
         self._gzip: tuple[int, int] | None = None
@@ -2447,7 +2511,8 @@ class Salama(_RouteMethods):
               response_class: type | None = None, response_model_exclude_none: bool = False,
               response_model_exclude_unset: bool = False, response_model_exclude_defaults: bool = False,
               response_model_include: Any = None, response_model_exclude: Any = None,
-              response_model_by_alias: bool = True) -> Callable[[Callable], Callable]:
+              response_model_by_alias: bool = True,
+              generate_unique_id_function: Callable | None = None) -> Callable[[Callable], Callable]:
         """Register a handler. `response_model` filters and serializes the result (and documents it);
         without it a `-> Model` return annotation is used, as in FastAPI (`response_model=None`
         turns that off). `status_code` is the success status (e.g. 201), `tags` group routes in
@@ -2482,7 +2547,8 @@ class Salama(_RouteMethods):
                 "tags": list(tags or []), "summary": summary, "status_code": status_code or 200, "doc": description or inspect.getdoc(fn),
                 "cache": float(cache or 0), "vary": vary_list, "response_class": response_class or self._response_class, "responses": {**self._responses, **(responses or {})},
                 "response_description": response_description, "deprecated": deprecated, "include_in_schema": include_in_schema,
-                "operation_id": operation_id, "by_alias": response_model_by_alias,
+                "operation_id": operation_id, "by_alias": response_model_by_alias, "name": name or fn.__name__,
+                "unique_id": generate_unique_id_function or self._unique_id, "endpoint": fn,
                 "fields": {k: v for k, v in (("include", response_model_include), ("exclude", response_model_exclude)) if v is not None},
                 "exclude": [k for k, on in (("exclude_none", response_model_exclude_none), ("exclude_unset", response_model_exclude_unset),
                                             ("exclude_defaults", response_model_exclude_defaults)) if on],
@@ -2500,6 +2566,7 @@ class Salama(_RouteMethods):
                     raise SalamaError(f"{fn.__name__}(): response_model={_type_name(model)} is not supported "
                                     f"({str(e).splitlines()[0]}). Use {_SUPPORTED_TYPES}") from None
             meta["response"] = adapter
+            meta["returns"] = hints_return if adapter is None else None  # `-> bool`: only documented
             all_deps = [*self._dependencies, *(dependencies or [])]
 
             def build() -> tuple:
@@ -2611,10 +2678,16 @@ class Salama(_RouteMethods):
         return decorator
 
     def include_router(self, router: "APIRouter", prefix: str = "", tags: list[str] | None = None,
-                       dependencies: list[Depends] | None = None, responses: dict | None = None) -> None:
+                       dependencies: list[Depends] | None = None, responses: dict | None = None, *,
+                       default_response_class: type | None = None, deprecated: bool | None = None,
+                       include_in_schema: bool = True, generate_unique_id_function: Callable | None = None) -> None:
         """Add every route of `router` (like FastAPI's app.include_router)."""
-        for method, path, fn, kw in router._collect(prefix, tags, dependencies, responses):
-            if method == "WEBSOCKET":
+        options = {"response_class": default_response_class, "deprecated": deprecated, "include_in_schema": include_in_schema,
+                   "generate_unique_id_function": generate_unique_id_function}
+        for method, path, fn, kw in router._collect(prefix, tags, dependencies, responses, options):
+            if method == "FRONTEND":
+                self._add_frontend(("/" + path.strip("/"), *fn[1:]))
+            elif method == "WEBSOCKET":
                 self.websocket(path, **kw)(fn)
             else:
                 self.route(method, path, **kw)(fn)
@@ -2819,6 +2892,29 @@ class Salama(_RouteMethods):
         is_async = (any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in middleware))
         return ("FALLBACK", "/", answer_async if is_async else answer, [("request", "request", "any", False, None)], is_async, "fallback")
 
+    def frontend(self, path: str, *, directory: Any, fallback: str | None = "auto", check_dir: Any = "auto") -> None:
+        """Serve a built frontend (React, Vue...) from Rust, where nothing else matches, as FastAPI's app.frontend().
+
+        For a missing file: `404.html` if the folder has one, else `index.html` when a browser asks for a page
+        (so /settings works in a single-page app). fallback="index.html", "404.html" or None picks one.
+        A relative `directory` is relative to the current folder. It must exist, unless FASTAPI_ENV=development
+        (then it is a warning) or check_dir=False. Middleware does not run for these files."""
+        self._add_frontend(_frontend_spec(path, directory, fallback, check_dir, self._dependencies))
+
+    def _add_frontend(self, spec: tuple) -> None:
+        if self._dependencies:
+            _frontend_spec(spec[0], spec[1], "auto", False, self._dependencies)
+        if any(s[0] == spec[0] and s[3] is not None for s in self._statics):
+            raise SalamaError(f"frontend({spec[0]!r}): another frontend is already there")
+        self._statics.append(spec)
+
+    @property
+    def routes(self) -> list:
+        """The HTTP routes, as `salama.routing.APIRoute`. Setting `route.operation_id` changes the OpenAPI document."""
+        from .routing import APIRoute
+        return [APIRoute(m, p, self._meta[(m, p)]["endpoint"], self._meta[(m, p)], self._meta[(m, p)]["name"])
+                for m, p, *_ in self._routes if "endpoint" in self._meta.get((m, p), {})]
+
     def mount_static(self, path: str = "/", directory: str = "static", index: str = "index.html") -> None:
         """Serve the files in `directory` at `path` from Rust (only where no route matches).
 
@@ -2833,7 +2929,7 @@ class Salama(_RouteMethods):
             raise SalamaError(f"mount_static({path!r}, {directory!r}): folder {folder} does not exist; "
                             f"create it or fix the path")
         prefix = "/" + path.strip("/")
-        self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index))
+        self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index, None))
 
     def images(self, path: str = "/img", directory: str | None = None, sources: list[str] = (),
                cache_dir: str | None = ".salama-image-cache", memory_mb: int = 64,
@@ -3300,6 +3396,21 @@ class Salama(_RouteMethods):
         paths: dict[str, dict] = {}
         components: dict[str, dict] = {}
         schemes: dict[str, dict] = {}
+        from .encoders import jsonable_encoder
+        from .routing import APIRoute, generate_unique_id
+
+        def with_default(schema: dict, required: bool, default: Any) -> dict:
+            if required or default is None or "$ref" in schema and not isinstance(default, (str, int, float)):
+                return schema
+            try:
+                return {**schema, "default": jsonable_encoder(default)}
+            except Exception:  # a default that has no JSON form is not documented
+                return schema
+
+        def named(schema: dict, unique: str) -> dict:
+            """The fields of a form or of several body parameters as a schema of its own, for generated clients."""
+            components[f"Body_{unique}"] = {**schema, "title": f"Body_{unique}"}
+            return {"$ref": f"#/components/schemas/Body_{unique}"}
 
         def schema_of(name: str, kind: Any, params: dict) -> dict:
             tp, marker = params.get(name, (None, None))
@@ -3332,7 +3443,17 @@ class Salama(_RouteMethods):
                 ok["content"] = {"text/html" if issubclass(rclass, HTMLResponse) else "text/plain": {"schema": {"type": "string"}}}
             elif meta.get("response") is not None:
                 ok["content"] = {"application/json": {"schema": _adapter_schema(meta["response"], components, "serialization")}}
-            op: dict[str, Any] = {"operationId": meta.get("operation_id") or name, "responses": {code: ok}}
+            elif meta.get("returns") is not None and not _holds_response(meta["returns"]):
+                try:
+                    from pydantic import TypeAdapter
+                    ok["content"] = {"application/json": {"schema": _adapter_schema(TypeAdapter(meta["returns"]), components, "serialization")}}
+                except Exception:  # no pydantic, or a type that it does not know
+                    pass
+            unique = meta.get("operation_id")
+            if not unique:
+                unique = (meta.get("unique_id") or generate_unique_id)(
+                    APIRoute(method, _REST_PARAM.sub(r"{\1}", path), meta.get("endpoint"), meta, meta.get("name") or name))
+            op: dict[str, Any] = {"operationId": unique, "responses": {code: ok}}
             if any(s != "request" for _, s, *_ in plan) or meta.get("models"):
                 components.setdefault("HTTPValidationError", _HTTP_VALIDATION_ERROR)
                 components.setdefault("ValidationError", _VALIDATION_ERROR)
@@ -3360,7 +3481,8 @@ class Salama(_RouteMethods):
                 marker = known.get(n, (None, None))[1]
                 if s in ("body", "form", "request") or n.startswith("__") or (marker is not None and not marker.include_in_schema):
                     continue
-                param = {"name": rest[0] if rest else n, "in": s, "required": req or s == "path", "schema": schema_of(n, k, known)}
+                param = {"name": rest[0] if rest else n, "in": s, "required": req or s == "path",
+                         "schema": with_default(schema_of(n, k, known), req or s == "path", _d)}
                 if marker is not None and marker.description:
                     param["description"] = marker.description
                 if marker is not None and marker.deprecated:
@@ -3373,8 +3495,9 @@ class Salama(_RouteMethods):
             body = [p for p in plan if p[1] == "body"]
             if body:
                 if len(body) > 1 or body[0][6]:
-                    schema = {"type": "object", "properties": {p[5]: schema_of(p[0], p[2], known) for p in body},
-                              "required": [p[5] for p in body if p[3]]}
+                    schema = named({"type": "object", "properties": {
+                        p[5]: with_default(schema_of(p[0], p[2], known), p[3], p[4]) for p in body},
+                        **({"required": need} if (need := [p[5] for p in body if p[3]]) else {})}, unique)
                 else:
                     schema = schema_of(body[0][0], body[0][2], known)
                 op["requestBody"] = {"required": any(p[3] for p in body), "content": {"application/json": {"schema": schema}}}
@@ -3384,8 +3507,9 @@ class Salama(_RouteMethods):
                 fields = [p for p in form if p not in models]
                 parts = [schema_of(p[0], p[2], known) for p in models]
                 if fields:
-                    parts.append({"type": "object", "properties": {p[5]: schema_of(p[0], p[2], known) for p in fields},
-                                  "required": [p[5] for p in fields if p[3]]})
+                    parts.append(named({"type": "object", "properties": {
+                        p[5]: with_default(schema_of(p[0], p[2], known), p[3], p[4]) for p in fields},
+                        **({"required": need} if (need := [p[5] for p in fields if p[3]]) else {})}, unique))
                 files = any(p[2][1].has_files for p in models) or any(_file_type(known[p[0]][0]) for p in fields)
                 ctype = "multipart/form-data" if files else "application/x-www-form-urlencoded"
                 op["requestBody"] = {"required": any(p[3] for p in form),

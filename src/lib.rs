@@ -573,6 +573,8 @@ struct StaticMount {
     /// canonical form of `dir`, computed once (None: folder missing)
     root: Option<std::path::PathBuf>,
     index: String,
+    /// app.frontend(): "auto", "index.html", "404.html" or "" (nothing) for a missing file; None: a plain folder
+    frontend: Option<String>,
     /// request path -> file, like nginx's open_file_cache: re-checked on disk at most once a second
     cache: std::sync::RwLock<HashMap<String, Arc<CachedFile>>>,
 }
@@ -603,7 +605,9 @@ impl StaticMount {
                 return cached;
             }
         }
-        let root = self.root.as_ref()?;
+        // a frontend may be built after the app started
+        let late = if self.root.is_none() { std::fs::canonicalize(&self.dir).ok() } else { None };
+        let root = self.root.as_ref().or(late.as_ref())?;
         let mut file = self.dir.join(clean);
         let meta = match std::fs::metadata(&file) {
             Ok(md) if md.is_dir() => {
@@ -844,7 +848,8 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
 }
 
-type StaticSpec = (String, String, String);
+/// prefix, folder, index file, and for app.frontend() what to send for a missing file
+type StaticSpec = (String, String, String, Option<String>);
 type GzipSpec = (usize, u32);
 
 /// allowed hosts, www redirect, https only
@@ -938,10 +943,10 @@ fn build_app(
         cors,
         statics: statics
             .into_iter()
-            .map(|(prefix, dir, index)| {
+            .map(|(prefix, dir, index, frontend)| {
                 let dir = std::path::PathBuf::from(dir);
                 let root = std::fs::canonicalize(&dir).ok();
-                StaticMount { prefix, dir, root, index, cache: std::sync::RwLock::new(HashMap::new()) }
+                StaticMount { prefix, dir, root, index, frontend, cache: std::sync::RwLock::new(HashMap::new()) }
             })
             .collect(),
         gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
@@ -2408,7 +2413,7 @@ async fn not_found(app: &App, req: &Request<Incoming>) -> Result<Resp, Option<St
             }
         }
     }
-    Err(None)
+    serve_frontend(app, req).await
 }
 
 /// Percent-decoding for URL paths ('+' stays '+').
@@ -2447,7 +2452,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 
 async fn serve_static(app: &App, req: &Request<Incoming>) -> Option<Resp> {
     let path = req.uri().path();
-    for m in &app.statics {
+    for m in app.statics.iter().filter(|m| m.frontend.is_none()) {
         let Some(rest) = path.strip_prefix(m.prefix.as_str()) else { continue };
         if !(m.prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')) {
             continue; // "/static" must not match "/staticfoo"
@@ -2471,52 +2476,127 @@ async fn serve_static(app: &App, req: &Request<Incoming>) -> Option<Resp> {
         }
         let key = clean.to_string_lossy().into_owned();
         let Some(f) = m.lookup(&key, &clean) else { continue };
-        let etag = f.etag.as_str();
-        let secs = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let not_modified = match req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-            Some(v) => v.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == etag),
-            None => {
-                let since = req
-                    .headers()
-                    .get(IF_MODIFIED_SINCE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| httpdate::parse_http_date(v).ok());
-                matches!((since, f.mtime), (Some(since), Some(mt)) if secs(mt) <= secs(since))
-            }
-        };
-        let mut r = if not_modified {
-            let mut r = Response::new(full(Bytes::new()));
-            *r.status_mut() = StatusCode::NOT_MODIFIED;
-            r
-        } else {
-            let head = req.method() == Method::HEAD;
-            let body = if head || f.body.is_some() {
-                full(if head { Bytes::new() } else { f.body.clone().unwrap_or_default() }) // cached: no disk access
-            } else {
-                // big file: streamed from disk in chunks, never loaded whole
-                let Ok(file) = tokio::fs::File::open(&f.path).await else { continue };
-                let Ok(len) = file.metadata().await.map(|m| m.len()) else { continue };
-                FileBody { file, left: len }.boxed_unsync()
-            };
-            let len = if head { Some(f.len) } else { hyper::body::Body::size_hint(&body).exact() };
-            let mut r = Response::new(body);
-            r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(f.content_type));
-            if let Some(len) = len {
-                r.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
-            }
-            r
-        };
-        let h = r.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(etag) {
-            h.insert(ETAG, v);
-        }
-        if let Some(v) = &f.last_modified {
-            h.insert(LAST_MODIFIED, v.clone());
-        }
-        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let Some(r) = send_file(&f, req).await else { continue };
         return Some(r);
     }
     None
+}
+
+/// Does a browser ask for a page (not a script, an image or an API answer)?
+fn wants_page(h: &HeaderMap) -> bool {
+    h.get_all(hyper::header::ACCEPT).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let kind = parts.next().unwrap_or("");
+        (kind.eq_ignore_ascii_case("text/html") || kind.eq_ignore_ascii_case("application/xhtml+xml"))
+            && !parts.any(|p| p.split_once('=').is_some_and(|(k, q)| k.trim() == "q" && q.trim().parse::<f32>().ok() == Some(0.0)))
+    })
+}
+
+/// `app.frontend()`: after everything else. The longest prefix that fits decides; Err: the methods of an existing file.
+async fn serve_frontend(app: &App, req: &Request<Incoming>) -> Result<Resp, Option<String>> {
+    let path = req.uri().path();
+    let best = app
+        .statics
+        .iter()
+        .filter(|m| m.frontend.is_some())
+        .filter_map(|m| {
+            let rest = path.strip_prefix(m.prefix.as_str())?;
+            (m.prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')).then_some((m, rest))
+        })
+        .max_by_key(|(m, _)| m.prefix.len());
+    let Some((m, rest)) = best else { return Err(None) };
+    let rel = path_decode(rest);
+    // the same names as in serve_static are never looked up
+    let safe = |p: &&str| {
+        !(p.contains(['\\', ':', '\0']) || (p.starts_with('.') && *p != ".well-known") || p.ends_with(['.', ' ']))
+    };
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    let file = if parts.iter().all(|p| safe(&p)) {
+        let clean: std::path::PathBuf = parts.iter().collect();
+        m.lookup(&clean.to_string_lossy(), &clean).map(|f| (f, clean))
+    } else {
+        None
+    };
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return Err(file.map(|_| "GET, HEAD".to_owned()));
+    }
+    if let Some((f, clean)) = file {
+        // the index of a folder: relative links in it need the last `/` (not for `//host`: a browser would leave the site)
+        if !path.ends_with('/') && !path.starts_with("//") && f.path != m.dir.join(&clean) {
+            let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+            if let Ok(v) = HeaderValue::from_str(&format!("{}{path}/{query}", root_of(req))) {
+                let mut r = respond(StatusCode::TEMPORARY_REDIRECT, "text/plain; charset=utf-8", Bytes::new());
+                r.headers_mut().insert(hyper::header::LOCATION, v);
+                return Ok(r);
+            }
+        }
+        return send_file(&f, req).await.ok_or(None);
+    }
+    let fallback = m.frontend.as_deref().unwrap_or("");
+    let page = |name: &str| m.lookup(name, std::path::Path::new(name));
+    if matches!(fallback, "auto" | "404.html") {
+        if let Some(f) = page("404.html") {
+            let mut r = send_file(&f, req).await.ok_or(None)?;
+            if r.status() == StatusCode::OK {
+                *r.status_mut() = StatusCode::NOT_FOUND;
+            }
+            return Ok(r);
+        }
+    }
+    if matches!(fallback, "auto" | "index.html") && wants_page(req.headers()) {
+        if let Some(f) = page("index.html") {
+            return send_file(&f, req).await.ok_or(None);
+        }
+    }
+    Err(None)
+}
+
+/// The answer with a file: 304 when the client has it already.
+async fn send_file(f: &CachedFile, req: &Request<Incoming>) -> Option<Resp> {
+    let etag = f.etag.as_str();
+    let secs = |t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let not_modified = match req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        Some(v) => v.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == etag),
+        None => {
+            let since = req
+                .headers()
+                .get(IF_MODIFIED_SINCE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| httpdate::parse_http_date(v).ok());
+            matches!((since, f.mtime), (Some(since), Some(mt)) if secs(mt) <= secs(since))
+        }
+    };
+    let mut r = if not_modified {
+        let mut r = Response::new(full(Bytes::new()));
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
+    } else {
+        let head = req.method() == Method::HEAD;
+        let body = if head || f.body.is_some() {
+            full(if head { Bytes::new() } else { f.body.clone().unwrap_or_default() }) // cached: no disk access
+        } else {
+            // big file: streamed from disk in chunks, never loaded whole
+            let file = tokio::fs::File::open(&f.path).await.ok()?;
+            let len = file.metadata().await.ok()?.len();
+            FileBody { file, left: len }.boxed_unsync()
+        };
+        let len = if head { Some(f.len) } else { hyper::body::Body::size_hint(&body).exact() };
+        let mut r = Response::new(body);
+        r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(f.content_type));
+        if let Some(len) = len {
+            r.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        r
+    };
+    let h = r.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        h.insert(ETAG, v);
+    }
+    if let Some(v) = &f.last_modified {
+        h.insert(LAST_MODIFIED, v.clone());
+    }
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Some(r)
 }
 
 // ------------------------------------------------------------------- gzip

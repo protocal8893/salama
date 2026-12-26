@@ -1046,10 +1046,14 @@ def form_tests(check) -> None:
             check(f"form: {name}", (r.status_code, answer(r)), (status, expected))
         paths = c.get("/openapi.json").json()["paths"]
         body = lambda p: paths[p]["post"]["requestBody"]  # noqa: E731
-        check("form: openapi of fields", (list(body("/login")["content"]), body("/login")["content"]
-              ["application/x-www-form-urlencoded"]["schema"]["required"]), (["application/x-www-form-urlencoded"], ["username", "password"]))
+        named = c.get("/openapi.json").json()["components"]["schemas"]
+
+        def fields(p: str, ctype: str) -> dict:
+            return named[body(p)["content"][ctype]["schema"]["$ref"].rsplit("/", 1)[1]]
+        check("form: openapi of fields", (list(body("/login")["content"]), fields("/login", "application/x-www-form-urlencoded")["required"]),
+              (["application/x-www-form-urlencoded"], ["username", "password"]))
         file = {"type": "string", "format": "binary"}
-        check("form: openapi of files", [body(p)["content"]["multipart/form-data"]["schema"]["properties"][n] for p, n in
+        check("form: openapi of files", [fields(p, "multipart/form-data")["properties"][n] for p, n in
               (("/upload", "file"), ("/upload/many", "files"), ("/upload/optional", "file"))], [file, {"type": "array", "items": file}, file])
 
     from pydantic import BaseModel
@@ -2355,6 +2359,97 @@ def loops_tests(check) -> None:
             check(f"loops: {kind} engine, loops={loops_}", [int(found[1]) if found else out[-600:], says in out if says else "salama: " not in out], [want, True])
 
 
+def frontend_tests(check) -> None:
+    """app.frontend() for a built React/Vue app, `APIRoute`, and the operation ids that generated clients use."""
+    try:
+        import pydantic  # noqa: F401
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP frontend (needs httpx and pydantic)")
+        return
+    import tempfile
+    from typing import Annotated
+
+    from salama import APIRouter, Depends, Form, Salama, SalamaError
+    from salama.routing import APIRoute
+    _run_ported(check, "ported_frontend", [], lambda expected: None)
+    page = {"accept": "text/html"}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        dist = Path(tmp) / "dist"
+        app = Salama(dependencies=[])
+        app.frontend("/", directory=dist, check_dir=False)
+        sub = Salama()
+
+        @sub.get("/hi")
+        def hi() -> bool:
+            return True
+        sub.frontend("/", directory=dist, check_dir=False)
+        app.mount("/sub", sub)
+        with TestClient(app, follow_redirects=False) as c:
+            check("frontend: before it is built", c.get("/", headers=page).status_code, 404)
+            (dist / "deep").mkdir(parents=True)
+            (Path(tmp) / "secret.txt").write_text("secret")
+            for name in ("index.html", ".env", "deep/index.html"):
+                (dist / name).write_text(name)
+            time.sleep(0.1)
+            check("frontend: built while running", c.get("/", headers=page).text, "index.html")
+            check("frontend: never outside the folder or hidden files",
+                  [c.get(u, headers=h).text for u in ("/.env", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/..%5csecret.txt", "/deep/..%2f..%2fsecret.txt", "/C:/x")
+                   for h in ({}, page)], ['{"detail":"Not Found"}', "index.html"] * 6)
+            r = c.get("/some/page", headers=page)
+            again = c.get("/some/page", headers={**page, "if-none-match": r.headers["etag"]})
+            check("frontend: 304 for the fallback page", [r.status_code, again.status_code, again.content], [200, 304, b""])
+            check("frontend: in a mounted app", [c.get("/sub/hi").json(), c.get("/sub/x", headers=page).text, c.get("/sub/deep?a=1").headers["location"]],
+                  [True, "index.html", "/sub/deep/?a=1"])
+            check("frontend: no redirect to another site", c.get("http://testserver//evil.com/deep", headers=page).headers.get("location"), None)
+
+        def login():
+            return 1
+
+        def refused(call) -> bool:
+            try:
+                call()
+            except SalamaError as e:
+                return "dependencies" in str(e)
+            return False
+        router, inner = APIRouter(dependencies=[Depends(login)]), APIRouter()
+        inner.frontend("/", directory=dist)
+        check("frontend: refused where a login would be skipped", [refused(f) for f in (
+            lambda: router.frontend("/", directory=dist), lambda: Salama(dependencies=[Depends(login)]).frontend("/", directory=dist),
+            lambda: Salama().include_router(inner, dependencies=[Depends(login)]), lambda: router.include_router(inner) or Salama().include_router(router),
+            lambda: Salama(dependencies=[Depends(login)]).include_router(inner))], [True] * 5)
+
+    app = Salama()
+    r = APIRouter(prefix="/r", tags=["t"])
+
+    @r.get("/list")
+    def items(skip: int = 0, q: str | None = None, sort: str = "new") -> bool:
+        return True
+
+    @app.get("/list", name="other")
+    def items2() -> list[int]:
+        return []
+
+    @app.post("/form")
+    def items3(a: Annotated[int, Form()], b: Annotated[str, Form()] = "x"):
+        return a
+    app.include_router(r)
+    d = app.openapi()
+    check("ids: as in FastAPI", [o["operationId"] for p in d["paths"].values() for o in p.values()], ["other_list_get", "items3_form_post", "items_r_list_get"])
+    get = d["paths"]["/r/list"]["get"]
+    check("openapi: defaults", [p["schema"].get("default", "none") for p in get["parameters"]], [0, "none", "new"])
+    check("openapi: -> bool, -> list[int]", [d["paths"][p]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["type"] for p in ("/r/list", "/list")],
+          ["boolean", "array"])
+    check("openapi: a form has a name", [d["paths"]["/form"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"],
+                                         d["components"]["schemas"]["Body_items3_form_post"]["properties"]["b"]["default"]],
+          [{"$ref": "#/components/schemas/Body_items3_form_post"}, "x"])
+    for route in app.routes:
+        if isinstance(route, APIRoute):
+            route.operation_id = route.name
+    check("ids: set in a loop over app.routes", [o["operationId"] for p in app.openapi()["paths"].values() for o in p.values()], ["other", "items3", "items"])
+    check("routes: what they tell", [(x.path, x.methods, x.tags, x.endpoint is items) for x in app.routes][-1], ("/r/list", {"GET"}, ["t"], True))
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -2875,7 +2970,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "loops": loops_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "loops": loops_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:
