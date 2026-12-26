@@ -72,6 +72,13 @@ app = Salama(title="Shop")
   `app.add_cors(allow_origins=[...], allow_credentials=True)` ทั้งสองแบบทำงานใน Rust และแทบไม่มีต้นทุน
   ยังไม่รองรับ `allow_origin_regex` ส่วน ASGI middleware (คลาสที่มี `async def __call__(self, scope, receive, send)`)
   รันใน salama ไม่ได้ ให้เขียนเป็น `@app.middleware("http")` หรือ `BaseHTTPMiddleware`
+- **SQLAlchemy แบบ async:** `create_async_engine` ที่ประกาศไว้บนสุดของไฟล์ใช้ได้เลย แต่การเชื่อมต่อแต่ละเส้นใช้ได้เฉพาะ event loop
+  ที่เปิดมันขึ้นมา และบน Python แบบ free-threaded (3.14t) salama มีหนึ่ง loop ต่อหนึ่ง core แอปแบบนี้ salama จึงใช้ loop เดียว
+  และบอกไว้ตอนเริ่ม ถ้าอยากใช้ครบทุก core ให้แต่ละ loop มีการเชื่อมต่อของตัวเอง:
+  `create_async_engine(URL, poolclass=PerLoopPool, pool_size=2, max_overflow=2)` โดย
+  `from salama.sqlalchemy import PerLoopPool` ขนาดนี้นับต่อ loop ให้คุม `loops x (pool_size + max_overflow)` ไม่ให้เกินที่ฐานข้อมูลรับได้
+  client แบบ async ตัวอื่น (เช่น Redis หรือ HTTP) ที่สร้างไว้บนสุดของไฟล์ก็มีข้อจำกัดเดียวกัน แต่ salama ตรวจไม่เจอ
+  ให้สร้างใน lifespan หรือรันด้วย `loops=1`
 - **Session:** `app.add_middleware(SessionMiddleware, secret_key=...)` ทำให้ใช้ `request.session` ได้ โดยไม่ต้องติดตั้ง
   `itsdangerous` ผู้ใช้อ่านข้อมูลในคุกกี้ได้ แต่แก้ไม่ได้ ถ้าแก้ค่าที่อยู่ข้างใน เช่น `request.session["cart"].append(3)`
   ให้เรียก `request.session.mark_modified()` ด้วย middleware ทุกตัวใช้ session ได้ ไม่ว่าจะเพิ่มตามลำดับไหน

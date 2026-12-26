@@ -35,6 +35,10 @@ except ImportError:
 
 from . import WebSocketDisconnect, _WS_WATCH, _listen, salama_core
 
+# without an expiry: httpcore reads that time twice, and on free-threaded Python another thread that uses the same client
+# can clear it in between (TypeError: '>' not supported between 'float' and 'NoneType')
+_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=None)
+
 __all__ = ["TestClient", "WebSocketDenialResponse", "WebSocketTestSession"]
 
 
@@ -317,14 +321,14 @@ class _Transport(httpx.BaseTransport):
 
     def __init__(self, client: TestClient):
         self._client = client
-        self._http = httpx.HTTPTransport()
+        self._http = httpx.HTTPTransport(limits=_LIMITS)
         self._used = 0
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         port = self._client._port()
         if port != self._used:  # restarted: the old connections are dead
             self._http.close()
-            self._http, self._used = httpx.HTTPTransport(), port
+            self._http, self._used = httpx.HTTPTransport(limits=_LIMITS), port
         # a new request: the client files cookies under the host of the original
         url = request.url.copy_with(scheme="http", host="127.0.0.1", port=port)
         return self._http.handle_request(httpx.Request(request.method, url, headers=request.headers, stream=request.stream,

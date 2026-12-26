@@ -2234,6 +2234,127 @@ def session_tests(check) -> None:
         check("session: only one", True, True)
 
 
+_LOOPS_APP = '''
+import sys
+from contextlib import asynccontextmanager
+from salama import Salama
+from salama.sqlalchemy import PerLoopPool
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
+kind, port, loops = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+engine = None
+if kind != "lifespan":
+    engine = create_async_engine("sqlite+aiosqlite://", **{"shared": {}, "per_loop": {"poolclass": PerLoopPool}, "null": {"poolclass": NullPool}}[kind])
+@asynccontextmanager
+async def lifespan(app):
+    mine = engine or create_async_engine("sqlite+aiosqlite://")
+    async with mine.connect() as c:
+        await c.execute(text("select 1"))
+    yield
+    await mine.dispose()
+app = Salama(lifespan=lifespan)
+@app.get("/")
+async def home():
+    return {}
+app.run(port=port, loops=loops, threads=4)
+'''
+
+
+def loops_tests(check) -> None:
+    """Async SQLAlchemy with several event loops: a connection must stay on the loop that opened it."""
+    import importlib.util
+    if missing := [m for m in ("sqlalchemy", "greenlet", "aiosqlite") if not importlib.util.find_spec(m)]:
+        print(f"SKIP loops (needs {', '.join(missing)})")
+        return
+    import asyncio
+    import re
+    import tempfile
+    import threading
+
+    from sqlalchemy import event, text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from salama.sqlalchemy import PerLoopPool, _shared_engines
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp}/x.db", poolclass=PerLoopPool, pool_size=2, max_overflow=1)
+        crossed, opened, lock = [], [], threading.Lock()
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def connected(dbapi, record):
+            record.info["loop"] = asyncio.get_running_loop()
+            with lock:
+                opened.append(asyncio.get_running_loop())
+
+        @event.listens_for(engine.sync_engine, "checkout")
+        def checkout(dbapi, record, proxy):
+            if record.info["loop"] is not asyncio.get_running_loop():
+                crossed.append(1)
+        loops = [asyncio.new_event_loop() for _ in range(4)]
+        for loop in loops:
+            threading.Thread(target=loop.run_forever, daemon=True).start()
+
+        def everywhere(coro, *on) -> list:
+            return [f.result(60) for f in [asyncio.run_coroutine_threadsafe(coro(), loop) for loop in on or loops]]
+
+        async def query():
+            async with engine.connect() as c:
+                await asyncio.sleep(0)
+                return await c.scalar(text("select 1"))
+
+        async def many():
+            return sum(await asyncio.gather(*(query() for _ in range(50))))
+        check("loops: 4 x 50 queries", everywhere(many), [50] * 4)
+        check("loops: no connection changed its loop", crossed, [])
+        check("loops: pool_size + max_overflow hold for each loop", all(1 <= opened.count(loop) for loop in loops), True)
+        check("loops: what stays open", [engine.sync_engine.pool.checkedout(), engine.sync_engine.pool.checkedin() <= 8], [0, True])
+
+        async def held() -> str:
+            conns = [await engine.connect() for _ in range(3)]
+            try:
+                await asyncio.wait_for(engine.connect().start(), 0.3)
+                return "a fourth"
+            except TimeoutError:
+                return "full"
+            finally:
+                for c in conns:
+                    await c.close()
+        check("loops: the limit of one loop", everywhere(held, loops[0]), ["full"])
+
+        async def dispose():
+            await engine.dispose()
+        before = engine.sync_engine.pool.checkedin()
+        everywhere(dispose, loops[0])
+        after = engine.sync_engine.pool.checkedin()
+        check("loops: dispose() closes only those of its loop", [after < before, after > 0, "3 event loops" in engine.sync_engine.pool.status()], [True] * 3)
+        check("loops: and the engine still works", everywhere(many), [50] * 4)
+        everywhere(dispose)
+        check("loops: all closed", engine.sync_engine.pool.checkedin(), 0)
+        check("loops: a PerLoopPool engine is not reported", engine in _shared_engines(), False)
+        for loop in loops:
+            loop.call_soon_threadsafe(loop.stop)
+
+        # what the server does with each kind of engine
+        script = Path(tmp) / "loops_app.py"
+        script.write_text(_LOOPS_APP, encoding="utf-8")
+        gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        auto = 1 if gil else 4
+        for n, (kind, loops_, want, says) in enumerate((("shared", 0, 1, None if gil else "using 1 event loop"), ("shared", 3, 3, "will fail"), ("per_loop", 3, 3, None),
+                                                        ("per_loop", 0, auto, None), ("null", 3, 3, None), ("lifespan", 3, 3, None), ("lifespan", 0, auto, None))):
+            p = subprocess.Popen([sys.executable, "-u", str(script), kind, str(8390 + n), str(loops_)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1", "PYTHONPATH": os.pathsep.join(sys.path)})
+            lines: list = []
+            for line in p.stdout:
+                lines.append(line)
+                if "event loops=" in line or len(lines) > 200:
+                    break
+            p.kill()
+            p.wait()
+            out = "".join(lines)
+            found = re.search(r"event loops=(\d+)", out)
+            check(f"loops: {kind} engine, loops={loops_}", [int(found[1]) if found else out[-600:], says in out if says else "salama: " not in out], [want, True])
+
+
 def cli_tests(check) -> None:
     import shutil
     import tempfile
@@ -2754,7 +2875,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "loops": loops_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

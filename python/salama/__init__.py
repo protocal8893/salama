@@ -3579,6 +3579,18 @@ class Salama(_RouteMethods):
         # ~30% slower than 1), so default to one loop; free-threaded: one per thread.
         default_loops = 1 if gil else (threads or os.cpu_count() or 1)
         nloops = (loops or default_loops) if needs_loops else 0
+        if nloops > 1:
+            from .sqlalchemy import _shared_engines
+            if _shared_engines():
+                fix = ("create_async_engine(..., poolclass=PerLoopPool) from salama.sqlalchemy gives each loop its own "
+                       "connections")
+                if loops:
+                    print(f"salama: warning: an SQLAlchemy AsyncEngine is shared by {nloops} event loops and will fail: a "
+                          f"connection works only on the loop that opened it. {fix}", file=sys.stderr)
+                else:
+                    print(f"salama: using 1 event loop, because the app has an SQLAlchemy AsyncEngine for all of them; to use "
+                          f"every core: {fix}", file=sys.stderr)
+                    nloops = 1
         event_loops: list = []
         try:
             # inside try: if loop k fails to start, the loops already started still shut down

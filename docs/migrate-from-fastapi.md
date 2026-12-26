@@ -73,6 +73,13 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   `app.add_cors(allow_origins=[...], allow_credentials=True)`. Both run in Rust and cost almost nothing.
   `allow_origin_regex` is not supported. ASGI middleware (a class with `async def __call__(self, scope, receive,
   send)`) cannot run in salama: write it as `@app.middleware("http")` or a `BaseHTTPMiddleware`.
+- **Async SQLAlchemy:** `create_async_engine` at the top of a module works as it is. A connection works only on the
+  event loop that opened it, and on free-threaded Python (3.14t) salama has one loop per CPU core, so for such an
+  app it uses one loop and says so at startup. To use every core, give each loop its own connections:
+  `create_async_engine(URL, poolclass=PerLoopPool, pool_size=2, max_overflow=2)`, with
+  `from salama.sqlalchemy import PerLoopPool`. The sizes count per loop: keep `loops x (pool_size + max_overflow)`
+  under the database's connection limit. Other async clients (Redis, HTTP) made at the top of a module have the same
+  limit, and salama does not notice them: make them in the lifespan, or run with `loops=1`.
 - **Sessions:** `app.add_middleware(SessionMiddleware, secret_key=...)` gives `request.session`, without
   `itsdangerous`. The browser can read what is in the cookie, but not change it. After changing a value inside
   the session (`request.session["cart"].append(3)`) call `request.session.mark_modified()`. Any middleware can

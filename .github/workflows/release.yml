@@ -98,6 +98,8 @@ jobs:
             "$PY" -c "import sys; assert sys._is_gil_enabled() == ('$py' == '3.14+gil'), sys.version"
             uv pip install -p "$PY" --no-index --find-links dist salama
             uv pip install -p "$PY" pydantic asyncpg httpx websockets
+            # apps with these libraries (tests: blog, loops); skipped where one has no wheel
+            uv pip install -p "$PY" --only-binary :all: sqlalchemy greenlet aiosqlite pyjwt jinja2 || echo "::warning::no wheels: blog and loops tests are skipped"
             # run from another folder so `import salama` cannot pick up the source tree
             # a failure on one Python must not hide the results of the other
             (cd tests && "../$PY" test_app.py) || failed="$failed $py"
