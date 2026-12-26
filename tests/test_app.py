@@ -1918,6 +1918,13 @@ def answer_tests(check) -> None:
     def plain():
         return PlainTextResponse("x", 418, {"x-c": "2"})
 
+    @app.get("/cookies")
+    def cookies():
+        r = StreamingResponse(iter("ab"))
+        r.set_cookie("a", "1")
+        r.set_cookie("b", "2")
+        return r
+
     def logged(n: int) -> list:
         for _ in range(100):
             if len(log) >= n:
@@ -1937,10 +1944,294 @@ def answer_tests(check) -> None:
             r = c.get(f"/bg/{kind}", follow_redirects=False)
             check(f"answer: background= of {kind}", logged(n), [kind])
         check("answer: background= after the stream", [c.get("/bg/astream").text, logged(3)], ["ab", ["a", "b", "astream"]])
+        r = c.get("/cookies")
+        check("answer: cookies on a stream", [r.text, r.headers.get_list("set-cookie")], ["ab", ["a=1; Path=/; SameSite=lax", "b=2; Path=/; SameSite=lax"]])
         r = c.get("/plain")
         check("answer: positional arguments", [r.status_code, r.headers["x-c"], r.headers["content-type"]], [418, "2", "text/plain; charset=utf-8"])
         r = c.get("/bg/redirect", follow_redirects=False)
         check("answer: an empty body has no content type", "content-type" in r.headers, False)
+
+
+def _raw(port: int, method: str, path: str, host: str | None, headers: dict = {}, body: bytes = b"") -> list:
+    """[status, location, body] with exactly this Host header."""
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for k, v in {**({} if host is None else {"Host": host}), **headers}.items():
+            c.putheader(k, v)
+        if body:
+            c.putheader("Content-Length", str(len(body)))
+        c.endheaders(body)
+        r = c.getresponse()
+        return [r.status, r.getheader("location"), "" if r.status == 101 else r.read().decode()]
+    finally:
+        c.close()
+
+
+def guards_tests(check) -> None:
+    """TrustedHostMiddleware and HTTPSRedirectMiddleware (compared with FastAPI on uvicorn), and `def` routes
+    under async middleware."""
+    try:
+        import httpx  # noqa: F401
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP guards (needs httpx)")
+        return
+    import tempfile
+
+    from salama import Depends, Salama, SalamaError, WebSocket
+    from salama.middleware.httpsredirect import HTTPSRedirectMiddleware
+    from salama.middleware.trustedhost import TrustedHostMiddleware
+    from salama.staticfiles import StaticFiles
+    up = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    bad = [400, None, "Invalid host header"]
+
+    def build(tmp: str) -> Salama:
+        app, sub = Salama(), Salama()
+
+        @app.get("/a/{x}", cache=60)
+        def a(x: str):
+            return x
+
+        @app.post("/p")
+        def p():
+            return "p"
+
+        @app.websocket("/ws")
+        async def ws(w: WebSocket):
+            await w.accept()
+
+        @sub.get("/s")
+        def s():
+            return "sub"
+        app.mount("/static", StaticFiles(directory=tmp))
+        app.mount("/sub", sub)
+        return app
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "f.txt").write_text("file")
+        app = build(tmp)
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=["Example.com", "*.wild.org", "www.site.com", "[::1]"])
+        with TestClient(app) as c:
+            port = c._port()
+            for host, want in (("example.com", [200, None, "1"]), ("EXAMPLE.com:81", [200, None, "1"]), ("a.wild.org", [200, None, "1"]),
+                               ("a.b.wild.org:5", [200, None, "1"]), ("[::1]:80", [200, None, "1"]), ("wild.org", bad), ("evilwild.org", bad),
+                               ("evil.com", bad), ("evil.com/.wild.org", bad), ("example.com:x", bad), ("ex ample.com", bad), ("", bad), (None, bad),
+                               ("site.com:8080", [307, "http://www.site.com:8080/a/1?q=%20", ""])):
+                check(f"guards: host {host}", _raw(port, "GET", "/a/1?q=%20", host), want)
+            for name, method, path, more, body in (("static file", "GET", "/static/f.txt", {}, b""), ("cached answer", "GET", "/a/1?q=%20", {}, b""), ("mounted app", "GET", "/sub/s", {}, b""),
+                                                   ("websocket", "GET", "/ws", up, b""), ("404", "GET", "/nope", {}, b""), ("upload", "POST", "/p", {}, b"x" * 300_000)):
+                check(f"guards: {name} of a wrong host", _raw(port, method, path, "evil.com", more, body), bad)
+            check("guards: the rest works", [_raw(port, "GET", "/static/f.txt", "example.com")[2], _raw(port, "GET", "/sub/s", "example.com")[2], _raw(port, "GET", "/ws", "example.com", up)[0]], ["file", "sub", 101])
+        app = build(tmp)
+        app.add_middleware(HTTPSRedirectMiddleware)
+        with TestClient(app) as c:
+            port = c._port()
+            for path, host, want in (("/a/%20b?q=1&r=%2F", "e.com", "https://e.com/a/%20b?q=1&r=%2F"), ("/a/1", "e.com:80", "https://e.com/a/1"), ("/a/1", "e.com:8000", "https://e.com:8000/a/1"),
+                                     ("/static/f.txt", "e.com", "https://e.com/static/f.txt"), ("/sub/s?x=1", "e.com", "https://e.com/sub/s?x=1")):
+                check(f"guards: https for {host}{path}", _raw(port, "GET", path, host), [307, want, ""])
+            check("guards: websocket to wss", _raw(port, "GET", "/ws", "e.com", up)[:2], [307, "wss://e.com/ws"])
+            check("guards: already https at the proxy", _raw(port, "GET", "/a/1", "e.com", {"X-Forwarded-Proto": "https"}), [200, None, "1"])
+        app = Salama(trusted_proxies=["10.0.0.1"])
+        app.add_middleware(HTTPSRedirectMiddleware)
+        with TestClient(app) as c:
+            check("guards: a stranger cannot claim https", _raw(c._port(), "GET", "/", "e.com", {"X-Forwarded-Proto": "https"})[0], 307)
+    for hosts in (["*evil.com"], ["a.*"], ["https://a.com"], ["a.com:80"], "a.com"):
+        try:
+            Salama().add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+            check(f"guards: {hosts} is refused", "accepted", "SalamaError")
+        except SalamaError:
+            check(f"guards: {hosts} is refused", True, True)
+
+    # `def` routes may block: at the same time, whatever is async around them
+    import threading
+    for kind in ("middleware", "dependency"):
+        app, gate = Salama(), threading.Barrier(5)
+
+        async def dep():
+            return 1
+
+        @app.get("/wait")
+        def wait(d: int = Depends(dep) if kind == "dependency" else 0):
+            gate.wait(10)  # opens only when five are here together
+            return "ok"
+        if kind == "middleware":
+            @app.middleware("http")
+            async def mw(request, call_next):
+                return await call_next(request)
+        with TestClient(app) as c:
+            port, got = c._port(), []
+            ts = [threading.Thread(target=lambda: got.append(_raw(port, "GET", "/wait", "x")[0])) for _ in range(5)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            check(f"guards: def routes run together under an async {kind}", got, [200] * 5)
+
+
+def session_tests(check) -> None:
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP session (needs httpx)")
+        return
+    from salama import HTTPException, PlainTextResponse, Request, Salama, SalamaError, StreamingResponse, WebSocket
+    from salama.middleware.sessions import SessionMiddleware
+    shared = PlainTextResponse("shared", headers={"Vary": "Accept"})
+
+    def build(**options) -> Salama:
+        app, sub, own = Salama(), Salama(), Salama()
+
+        @app.get("/set/{v}")
+        def set_(request: Request, v: str):
+            request.session["v"] = v
+            return {"ok": True}
+
+        @app.get("/aset/{v}")
+        async def aset(request: Request, v: str):
+            request.session["v"] = v
+            return {"ok": True}
+
+        @app.get("/get")
+        def get(request: Request):
+            return {"v": request.session.get("v")}
+
+        @app.get("/none")
+        def none():
+            return {}
+
+        @app.get("/clear")
+        def clear(request: Request):
+            request.session.clear()
+            return {}
+
+        @app.get("/shared/{v}")
+        def shared_(request: Request, v: str):
+            request.session["v"] = v
+            return shared
+
+        @app.get("/shared-plain")
+        def shared_plain():
+            return shared
+
+        @app.get("/raise")
+        def raise_(request: Request):
+            request.session["v"] = "raised"
+            raise HTTPException(418, "tea")
+
+        @app.get("/stream")
+        def stream(request: Request):
+            request.session["v"] = "streamed"
+            return StreamingResponse(iter("ab"))
+
+        @app.get("/append")
+        def append(request: Request):
+            request.session.setdefault("l", []).append(1)
+            request.session.mark_modified()
+            return request.session["l"]
+
+        @app.get("/cached", cache=60)
+        def cached():
+            return {}
+
+        @app.websocket("/ws")
+        async def ws(w: WebSocket):
+            await w.accept()
+            await w.send_text(str(w.session.get("v")))
+            await w.close()
+
+        @app.middleware("http")
+        async def mw(request, call_next):
+            if request.url.path == "/mw":
+                request.session["v"] = "from middleware"
+            return await call_next(request)
+
+        @sub.get("/get")
+        def sub_get(request: Request):
+            return {"v": request.session.get("v")}
+
+        @own.get("/set")
+        def own_set(request: Request):
+            request.session["own"] = 1
+            return {}
+        own.add_middleware(SessionMiddleware, secret_key="other", session_cookie="own")
+        app.mount("/sub", sub)
+        app.mount("/own", own)
+        app.add_middleware(SessionMiddleware, **{"secret_key": "s3cret", **options})
+        return app
+    with TestClient(build()) as c:
+        r = c.get("/none")
+        check("session: not used, no headers", ["set-cookie" in r.headers, "vary" in r.headers], [False, False])
+        r = c.get("/get")
+        check("session: only read", [r.json(), "set-cookie" in r.headers, r.headers["vary"]], [{"v": None}, False, "Cookie"])
+        r = c.get("/set/a")
+        cookie = r.headers["set-cookie"]
+        check("session: cookie attributes", cookie.split("; ")[1:], ["path=/", "Max-Age=1209600", "httponly", "samesite=lax"])
+        check("session: comes back", [c.get("/get").json(), c.get("/sub/get").json()], [{"v": "a"}] * 2)
+        with c.websocket_connect("/ws") as w:
+            check("session: in a WebSocket", w.receive_text(), "a")
+        c.get("/aset/b")
+        check("session: async route", c.get("/get").json(), {"v": "b"})
+        r = c.get("/raise")
+        check("session: kept when HTTPException is raised", [r.status_code, c.get("/get").json()], [418, {"v": "raised"}])
+        check("session: with a stream", [c.get("/stream").text, c.get("/get").json()], ["ab", {"v": "streamed"}])
+        check("session: from middleware, on a 404", [c.get("/mw").status_code, c.get("/get").json()], [404, {"v": "from middleware"}])
+        check("session: mark_modified", [c.get("/append").json(), c.get("/append").json()], [[1], [1, 1]])
+        r = c.get("/own/set")
+        check("session: a mounted app has its own", [r.headers["set-cookie"].split("=")[0], c.get("/get").json()], ["own", {"v": "from middleware"}])
+        r = c.get("/clear")
+        check("session: cleared", [r.headers["set-cookie"].split(";")[0], c.get("/get").json()], ["session=null", {"v": None}])
+        r = c.get("/shared/secret")
+        check("session: vary is kept", r.headers["vary"], "Accept, Cookie")
+        r = c.get("/shared-plain")
+        check("session: a Response object used for everyone does not carry a cookie", ["set-cookie" in r.headers, r.headers["vary"]], [False, "Accept"])
+        good = cookie.split(";")[0].split("=", 1)[1]
+        data, stamp, sig = good.split(".")
+        import base64
+        forged = base64.b64encode(b'{"v": "admin"}').decode()
+        for name, value in (("changed data", f"{forged}.{stamp}.{sig}"), ("no signature", forged), ("changed time", f"{data}.zzzzzz.{sig}"), ("empty signature", f"{data}.{stamp}."),
+                            ("junk", "...."), ("null", "null"), ("empty", "")):
+            c.cookies.clear()
+            check(f"session: {name} is ignored", c.get("/get", headers={"Cookie": f"session={value}"}).json(), {"v": None})
+        check("session: the good one is not", c.get("/get", headers={"Cookie": f"session={good}"}).json(), {"v": "a"})
+    with TestClient(build(secret_key="another")) as c:
+        check("session: signed with another key", c.get("/get", headers={"Cookie": f"session={good}"}).json(), {"v": None})
+    signer = SessionMiddleware(None, "s3cret", max_age=10)
+    real = time.time
+    try:
+        old = signer.sign(b"x")
+        time.time = lambda: real() + 9
+        fresh = signer.unsign(old)
+        time.time = lambda: real() + 12
+        check("session: too old", [fresh, signer.unsign(old), SessionMiddleware(None, "s3cret", max_age=None).unsign(old)], [b"x", None, b"x"])
+        time.time = lambda: real() - 60
+        check("session: from the future", signer.unsign(old), None)
+    finally:
+        time.time = real
+    with TestClient(build(https_only=True, same_site="strict", domain="e.com", max_age=None, path="/x", session_cookie="sid")) as c:
+        check("session: options", c.get("/set/a").headers["set-cookie"].split("; ")[1:], ["path=/x", "httponly", "samesite=strict", "secure", "domain=e.com"])
+    app = Salama()
+
+    @app.get("/")
+    def home(request: Request):
+        try:
+            return request.session
+        except AssertionError as e:
+            return str(e)[:27]
+    with TestClient(app) as c:
+        check("session: not installed", c.get("/").text, "SessionMiddleware must be i")
+    for bad in ({"secret_key": ""}, {"secret_key": "x", "same_site": "Lux"}):
+        try:
+            Salama().add_middleware(SessionMiddleware, **bad)
+            check(f"session: {bad} is refused", "accepted", "ValueError")
+        except ValueError:
+            check(f"session: {bad} is refused", True, True)
+    app = build()
+    try:
+        app.add_middleware(SessionMiddleware, secret_key="2")
+        check("session: only one", "accepted", "SalamaError")
+    except SalamaError:
+        check("session: only one", True, True)
 
 
 def cli_tests(check) -> None:
@@ -2463,7 +2754,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

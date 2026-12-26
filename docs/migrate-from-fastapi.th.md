@@ -21,7 +21,7 @@ app = Salama(title="Shop")
 ```
 
 ชื่อโมดูลเหมือนกัน: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base` ชื่อที่ import จาก
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect` ชื่อที่ import จาก
 `starlette` ก็อยู่ที่เดียวกัน ตัวอย่างทั้งแอปอยู่ที่ [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 เป็นแอป FastAPI ที่ชุดเทสต์นำมารันบน salama โดยเปลี่ยนแค่ import
 
@@ -72,6 +72,15 @@ app = Salama(title="Shop")
   `app.add_cors(allow_origins=[...], allow_credentials=True)` ทั้งสองแบบทำงานใน Rust และแทบไม่มีต้นทุน
   ยังไม่รองรับ `allow_origin_regex` ส่วน ASGI middleware (คลาสที่มี `async def __call__(self, scope, receive, send)`)
   รันใน salama ไม่ได้ ให้เขียนเป็น `@app.middleware("http")` หรือ `BaseHTTPMiddleware`
+- **Session:** `app.add_middleware(SessionMiddleware, secret_key=...)` ทำให้ใช้ `request.session` ได้ โดยไม่ต้องติดตั้ง
+  `itsdangerous` ผู้ใช้อ่านข้อมูลในคุกกี้ได้ แต่แก้ไม่ได้ ถ้าแก้ค่าที่อยู่ข้างใน เช่น `request.session["cart"].append(3)`
+  ให้เรียก `request.session.mark_modified()` ด้วย middleware ทุกตัวใช้ session ได้ ไม่ว่าจะเพิ่มตามลำดับไหน
+- **`TrustedHostMiddleware` และ `HTTPSRedirectMiddleware`** ทำงานใน Rust ก่อนทุกอย่าง จึงคุมไฟล์ static, คำตอบจาก cache
+  และ WebSocket ด้วย salama รับแค่ http และรู้ว่าผู้ใช้มาทาง https จาก `X-Forwarded-Proto` ของ proxy ที่อยู่ใน
+  `trusted_proxies` ถ้าไม่ได้ใส่ proxy นั้นไว้ `HTTPSRedirectMiddleware` จะ redirect วนไม่จบ
+- **route แบบ `def` รันใน thread** ถ้ามี middleware หรือ dependency แบบ `async def` จะรันพร้อมกันได้ 40 คำขอต่อ event loop
+  ส่วน *dependency* แบบ `def` ของ route แบบ `async def` จะรันบน event loop ถ้าต้องรออะไร เช่น query ฐานข้อมูล
+  ให้เขียน dependency เป็น `async def` หรือเขียน route เป็น `def`
 - **middleware เห็นทุกคำตอบ ยกเว้น**ไฟล์ static, การ redirect ไป `/items/`, `413` และคำตอบจาก cache เพราะ Rust ตอบเอง
   ถ้าแอปไม่มี middleware และไม่มี exception handler ของเรื่องนั้น path ที่ไม่มีและข้อมูลที่ผิดจะตอบจาก Rust
   โดยไม่เรียก Python เลย ถ้ามี route แบบ `async def` middleware ทุกตัวต้องเป็น `async def` ด้วย

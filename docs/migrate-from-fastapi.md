@@ -22,7 +22,7 @@ app = Salama(title="Shop")
 ```
 
 The modules have the same names: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`. Names imported from
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect`. Names imported from
 `starlette` are found in the same places. A whole example: [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 is a FastAPI app that the tests run on salama with nothing changed but the imports.
 
@@ -73,6 +73,16 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   `app.add_cors(allow_origins=[...], allow_credentials=True)`. Both run in Rust and cost almost nothing.
   `allow_origin_regex` is not supported. ASGI middleware (a class with `async def __call__(self, scope, receive,
   send)`) cannot run in salama: write it as `@app.middleware("http")` or a `BaseHTTPMiddleware`.
+- **Sessions:** `app.add_middleware(SessionMiddleware, secret_key=...)` gives `request.session`, without
+  `itsdangerous`. The browser can read what is in the cookie, but not change it. After changing a value inside
+  the session (`request.session["cart"].append(3)`) call `request.session.mark_modified()`. Any middleware can
+  use it, whatever the order they were added in.
+- **`TrustedHostMiddleware`, `HTTPSRedirectMiddleware`** run in Rust before everything else, so also for static
+  files, cached answers and WebSockets. salama speaks http; https is known from the `X-Forwarded-Proto` of a
+  proxy in `trusted_proxies`. If that proxy is not listed, `HTTPSRedirectMiddleware` redirects forever.
+- **`def` routes run in threads**, up to 40 at a time per event loop when middleware or a dependency is
+  `async def`. A `def` *dependency* of an `async def` route runs on the event loop, so one that waits (a
+  database query) should be `async def`, or the route a `def`.
 - **Middleware sees every answer but static files, redirects to `/items/`, `413` and cached answers;** those come
   from Rust alone. Unknown paths and invalid input also stay in Rust, without running any Python, when the app has
   no middleware and no exception handler for them. If a route is `async def`, every middleware must be

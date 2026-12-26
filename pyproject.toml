@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "salama"
-version = "0.0.9"
+version = "0.0.10"
 description = "FastAPI-style Python web APIs with a Rust core (hyper + tokio): routing, validation and JSON in Rust"
 readme = "README.md"
 license = "MIT"

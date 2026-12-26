@@ -158,6 +158,7 @@ struct App {
     submit: Option<Py<PyAny>>,
     next_loop: std::sync::atomic::AtomicUsize,
     cors: Option<Cors>,
+    guard: Option<Guard>,
     statics: Vec<StaticMount>,
     gzip: Option<Gzip>,
     limits: Limits,
@@ -846,6 +847,9 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> PyResult<Value> {
 type StaticSpec = (String, String, String);
 type GzipSpec = (usize, u32);
 
+/// allowed hosts, www redirect, https only
+type GuardSpec = (Option<Vec<String>>, bool, bool);
+
 type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32, Vec<String>);
 
 fn build_app(
@@ -861,11 +865,12 @@ fn build_app(
     trusted_proxies: Vec<String>,
     user_routes: usize,
     mounts: &Bound<'_, PyList>,
+    guard: GuardSpec,
 ) -> PyResult<App> {
     let py = routes.py();
     let mut inner = Vec::new();
     for m in mounts.iter() {
-        // (prefix, after, routes, app, cors, statics, gzip, limits, user_routes, mounts)
+        // (prefix, after, routes, app, cors, statics, gzip, limits, user_routes, mounts, guard)
         let t = m.cast::<PyTuple>()?;
         let sub = build_app(
             t.get_item(2)?.cast::<PyList>()?,
@@ -880,6 +885,7 @@ fn build_app(
             trusted_proxies.clone(),
             t.get_item(8)?.extract()?,
             t.get_item(9)?.cast::<PyList>()?,
+            t.get_item(10)?.extract()?,
         )?;
         inner.push(AppMount { prefix: t.get_item(0)?.extract()?, after: t.get_item(1)?.extract()?, app: Arc::new(sub) });
     }
@@ -944,6 +950,7 @@ fn build_app(
         py_app,
         root_app,
         proxies: client::Proxies::new(&trusted_proxies)?,
+        guard: (guard.0.is_some() || guard.2).then_some(Guard { hosts: guard.0, www: guard.1, https: guard.2 }),
         mounts: inner,
         user_routes,
     };
@@ -1073,6 +1080,8 @@ enum Problem {
 struct PyRequest {
     d: Arc<ReqData>,
     state: pyo3::sync::PyOnceLock<Py<PyAny>>,
+    /// the sessions read so far, by app
+    sessions: pyo3::sync::PyOnceLock<Py<PyDict>>,
     /// `request.app` while middleware of an outer app runs
     outer: std::sync::Mutex<Option<Py<PyAny>>>,
 }
@@ -1089,7 +1098,7 @@ impl PyRequest {
     }
 
     fn new(d: Arc<ReqData>) -> PyRequest {
-        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None) }
+        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), sessions: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None) }
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -1111,6 +1120,9 @@ impl PyRequest {
     fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
         // SAFETY of `get` here: no Python code runs, it only reads the cell
         let py = unsafe { Python::assume_attached() };
+        if let Some(s) = self.sessions.get(py) {
+            visit.call(s)?;
+        }
         match self.state.get(py) {
             Some(s) => visit.call(s),
             None => Ok(()),
@@ -1135,6 +1147,16 @@ impl PyRequest {
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.state.get_or_try_init(py, || self.d.app.root_app.call_method0(py, "_request_state")).map(|s| s.clone_ref(py))
+    }
+    #[getter]
+    fn _sessions(&self, py: Python<'_>) -> Py<PyDict> {
+        self.sessions.get_or_init(py, || PyDict::new(py).unbind()).clone_ref(py)
+    }
+    /// A dict kept in a signed cookie (needs SessionMiddleware).
+    #[getter]
+    fn session(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        slf.get().d.app.root_app.call_method1(py, "_session_of", (slf,))
     }
     /// The address of the client: `.host`, `.port`.
     #[getter]
@@ -2561,8 +2583,82 @@ async fn gzip_response(resp: Resp, g: &Gzip) -> Resp {
     Response::from_parts(parts, full(Bytes::from(out)))
 }
 
-/// Outermost layer: CORS, then gzip when the client accepts it.
+/// TrustedHostMiddleware and HTTPSRedirectMiddleware: before everything else.
+struct Guard {
+    hosts: Option<Vec<String>>,
+    www: bool,
+    https: bool,
+}
+
+/// "Example.com:80" -> ("example.com", Some("80")); None when it is not a host.
+fn split_host(host: &str) -> Option<(String, Option<&str>)> {
+    let end = if host.starts_with('[') { host.find(']')? + 1 } else { host.find(':').unwrap_or(host.len()) };
+    let (name, rest) = host.split_at(end);
+    let port = match rest.strip_prefix(':') {
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => Some(p).filter(|p| !p.is_empty()),
+        None if rest.is_empty() => None,
+        _ => return None,
+    };
+    let ok = match name.strip_prefix('[') {
+        Some(v6) => v6.trim_end_matches(']').parse::<std::net::Ipv6Addr>().is_ok(),
+        None => !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+    };
+    ok.then(|| (name.to_ascii_lowercase(), port))
+}
+
+impl Guard {
+    /// The answer for a request that must not go on.
+    fn refuse(&self, app: &App, req: &Request<Incoming>) -> Option<Resp> {
+        let bad = || Some(respond(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "Invalid host header"));
+        let mut given = req.headers().get_all(hyper::header::HOST).iter();
+        let (Some(host), None) = (given.next().and_then(|v| v.to_str().ok()), given.next()) else {
+            return bad();
+        };
+        let Some((name, port)) = split_host(host) else {
+            return bad();
+        };
+        let peer = req.extensions().get::<Peer>().map_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)), |p| p.0);
+        let proto: Vec<(String, String)> = req
+            .headers()
+            .get_all("x-forwarded-proto")
+            .iter()
+            .filter_map(|v| Some(("x-forwarded-proto".to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let secure = app.proxies.secure(peer, &proto);
+        let ws = req.headers().get(UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let go = |secure: bool, host: &str| {
+            let scheme = if ws { "ws" } else { "http" };
+            let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+            let url = format!("{scheme}{}://{host}{}{}{query}", if secure { "s" } else { "" }, root_of(req), req.uri().path());
+            let mut r = Response::new(full(Bytes::new()));
+            *r.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+            r.headers_mut().insert(hyper::header::LOCATION, HeaderValue::from_str(&url).ok()?);
+            Some(r)
+        };
+        if let Some(hosts) = &self.hosts {
+            if !hosts.iter().any(|h| *h == name || h.strip_prefix('*').is_some_and(|end| name.ends_with(end))) {
+                return if self.www && hosts.iter().any(|h| h.strip_prefix("www.") == Some(&name)) {
+                    go(secure, &format!("www.{host}")).or_else(bad)
+                } else {
+                    bad()
+                };
+            }
+        }
+        if self.https && !secure {
+            return go(true, if matches!(port, Some("80" | "443")) { &name } else { host }).or_else(bad);
+        }
+        None
+    }
+}
+
+/// Outermost layer: the guard, CORS, then gzip when the client accepts it.
 async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infallible> {
+    if let Some(r) = app.guard.as_ref().and_then(|g| g.refuse(&app, &req)) {
+        if !hyper::body::Body::is_end_stream(req.body()) {
+            discard(req.into_body());
+        }
+        return Ok(r);
+    }
     // HEAD on a GET route: run it as GET and drop the body (like FastAPI/Starlette)
     let path = req.uri().path();
     let own = || app.routers.get(&Method::GET).and_then(|r| r.at(path).ok()).map(|m| *m.value);
@@ -2663,6 +2759,12 @@ fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     Ok(respond(StatusCode::OK, "application/json", buf))
 }
 
+/// Response.set_cookie(): one Set-Cookie header each.
+fn cookies_of(out: &Bound<'_, PyAny>) -> PyResult<Vec<HeaderValue>> {
+    let cookies = out.getattr("_cookies").and_then(|c| c.extract::<Vec<String>>().map_err(Into::into)).unwrap_or_default();
+    cookies.iter().map(|c| HeaderValue::from_str(c).map_err(|e| PyValueError::new_err(e.to_string()))).collect()
+}
+
 /// salama.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
 fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let status = StatusCode::from_u16(out.getattr("status_code")?.extract()?)
@@ -2713,12 +2815,8 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             tasks.call_method0("_start")?;
         }
     }
-    // Response.set_cookie(): one Set-Cookie header each
-    if let Ok(cookies) = out.getattr("_cookies").and_then(|c| c.extract::<Vec<String>>()) {
-        for c in cookies {
-            let v = HeaderValue::from_str(&c).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            r.headers_mut().append(SET_COOKIE, v);
-        }
+    for v in cookies_of(out)? {
+        r.headers_mut().append(SET_COOKIE, v);
     }
     Ok(r)
 }
@@ -2840,7 +2938,7 @@ impl StopHandle {
 
 /// serve(app, routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None, user_routes = usize::MAX, mounts = None))]
+#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None, user_routes = usize::MAX, mounts = None, guard = (None, true, false)))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
@@ -2860,11 +2958,12 @@ fn serve(
     stop: Option<Py<StopHandle>>,
     user_routes: usize,
     mounts: Option<Bound<'_, PyList>>,
+    guard: GuardSpec,
 ) -> PyResult<()> {
     let root_app = py_app.clone_ref(py);
     let mounts = mounts.unwrap_or_else(|| PyList::empty(py));
     let app = Arc::new(build_app(
-        routes, loops, submit, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts,
+        routes, loops, submit, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts, guard,
     )?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });

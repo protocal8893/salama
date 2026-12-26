@@ -22,6 +22,7 @@ Prototype limits: HTTP/1.1 only.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import collections
 import dataclasses
 import datetime
@@ -330,6 +331,9 @@ class StreamingResponse:
         self.media_type = _charset(media_type)
         self.buffer = buffer
         self.timeout = timeout
+        self._cookies: list[str] = []
+
+    set_cookie, delete_cookie = Response.set_cookie, Response.delete_cookie
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.status_code}>"
@@ -589,6 +593,9 @@ class ProxyStream:
         self.done_marker = done_marker.encode() if isinstance(done_marker, str) else bytes(done_marker)
         self.buffer = int(buffer)
         self.on_done = on_done
+        self._cookies: list[str] = []
+
+    set_cookie, delete_cookie = Response.set_cookie, Response.delete_cookie
 
 
 # ------------------------------------------------------------------ WebSockets
@@ -646,6 +653,7 @@ class WebSocket:
     base_url = property(lambda self: self._req.base_url)
     client = property(lambda self: self._req.client)
     state = property(lambda self: self._req.state)
+    session = property(lambda self: self._req.session)  # to read: a WebSocket cannot set cookies
     cookies = property(lambda self: self._req.cookies)
 
     def url_for(self, name: str, /, **path_params: Any) -> URL:
@@ -2395,6 +2403,8 @@ class Salama(_RouteMethods):
         self._shutdown: list[Callable] = []
         self._lifespan = lifespan
         self._middleware: list[Callable] = []
+        self._sessions: Any = None  # the SessionMiddleware
+        self._guard: tuple = (None, True, False)  # checked first, in Rust: allowed hosts, www redirect, https only
         self._cors: tuple | None = None
         self._meta: dict[tuple[str, str], dict] = {}
         self._statics: list[tuple[str, str, str]] = []
@@ -2611,8 +2621,9 @@ class Salama(_RouteMethods):
 
     # -- the FastAPI spelling of things that live in Rust here ----------------
     def add_middleware(self, middleware_class: type, **options: Any) -> None:
-        """`CORSMiddleware` (salama.middleware.cors) and `GZipMiddleware` (salama.middleware.gzip)
-        switch on the Rust versions. Other (ASGI) middleware cannot run in salama."""
+        """CORSMiddleware, GZipMiddleware, TrustedHostMiddleware and HTTPSRedirectMiddleware (from
+        salama.middleware) switch on the Rust versions; SessionMiddleware adds `request.session`; your own are
+        subclasses of BaseHTTPMiddleware. Other (ASGI) middleware cannot run in salama."""
         kind = getattr(middleware_class, "__salama_middleware__", None)
         if kind == "cors":
             options.setdefault("allow_methods", ("GET",))
@@ -2628,9 +2639,28 @@ class Salama(_RouteMethods):
             self.add_gzip(options.get("minimum_size", 500), options.get("compresslevel", 6))
         elif kind == "http":
             self._middleware.append(middleware_class(self, **options).dispatch)
+        elif kind == "session":
+            if self._sessions is not None:
+                raise SalamaError("add_middleware(SessionMiddleware): the app already has one")
+            self._sessions = middleware_class(self, **options)
+        elif kind == "hosts":
+            hosts = options.pop("allowed_hosts", None) or ["*"]
+            if isinstance(hosts, str):
+                raise SalamaError(f"TrustedHostMiddleware: allowed_hosts must be a list: [{hosts!r}]")
+            for h in hosts:
+                if h != "*" and ("*" in h[1:] or h.startswith("*") and not h.startswith("*.")):
+                    raise SalamaError(f"TrustedHostMiddleware: {h!r}: a wildcard must look like '*.example.com'")
+                if ":" in h and not h.startswith("[") or "/" in h:
+                    raise SalamaError(f"TrustedHostMiddleware: {h!r}: write only the host name, without scheme or port")
+            www = options.pop("www_redirect", True)
+            if options:
+                raise TypeError(f"TrustedHostMiddleware has no option {next(iter(options))!r}")
+            self._guard = (None if "*" in hosts else [h.lower() for h in hosts], bool(www), self._guard[2])
+        elif kind == "https":
+            self._guard = (*self._guard[:2], True)
         else:
             raise SalamaError(f"add_middleware({getattr(middleware_class, '__name__', middleware_class)}): salama is not an ASGI "
-                              f"server, so only CORSMiddleware, GZipMiddleware and subclasses of BaseHTTPMiddleware from "
+                              f"server, so only CORSMiddleware, GZipMiddleware, SessionMiddleware, TrustedHostMiddleware, HTTPSRedirectMiddleware and subclasses of BaseHTTPMiddleware from "
                               f"salama.middleware work here; write others as `@app.middleware(\"http\") async def f(request, call_next)`")
 
     def mount(self, path: str, app: Any, name: str | None = None) -> None:
@@ -2913,7 +2943,8 @@ class Salama(_RouteMethods):
                     if inner is not None:
                         request._set_app(inner)
                     try:
-                        out = handler(**values)
+                        # a `def` route may block: not on the event loop
+                        out = handler(**values) if is_async else await asyncio.to_thread(handler, **values)
                         if inspect.isawaitable(out):
                             out = await out
                     except (HTTPException, RequestValidationError) as e:
@@ -2946,6 +2977,67 @@ class Salama(_RouteMethods):
             return call(request)
 
         return (method, path, wrapped_sync, plan, False, name)
+
+    def _session_of(self, request: Any) -> Any:
+        """`request.session`: of the nearest app around the route that has a SessionMiddleware. Read when first used."""
+        for app in self._chain(request.app):
+            if app._sessions is not None:
+                mine = request._sessions
+                if app not in mine:
+                    mine[app] = app._sessions.load(request)
+                mine[app].accessed = True
+                return mine[app]
+        raise AssertionError("SessionMiddleware must be installed to access request.session: "
+                             "app.add_middleware(SessionMiddleware, secret_key=...) from salama.middleware.sessions")
+
+    def _chain(self, app: Any) -> "list[Salama]":
+        """`app` and the apps it is mounted in, up to this one; [] if it is not in here."""
+        if app is self:
+            return [self]
+        for _, sub, *_ in self._mounts:
+            if inner := sub._chain(app):
+                return [*inner, self]
+        return []
+
+    def _with_sessions(self, route: tuple) -> tuple:
+        method, path, handler, plan, is_async, name = route
+        req_name = next((n for n, src, *_ in plan if src == "request"), None)
+        hidden = req_name is None
+        if hidden:
+            plan = plan + [(_REQ, "request", "any", False, None)]
+            req_name = _REQ
+
+        def finish(request: Any, out: Any, error: Any) -> Any:
+            session = request._sessions.get(self)
+            if session is None:  # nobody asked for it
+                if error is not None:
+                    raise error
+                return out
+            if error is not None:
+                out = error._salama_as_response()
+            elif not isinstance(out, (Response, StreamingResponse, ProxyStream)):
+                out = Response(content=out)
+            return self._sessions.save(session, out)
+
+        if is_async:
+            async def wrapped(**values):
+                request = values.pop(req_name) if hidden else values[req_name]
+                out = error = None
+                try:
+                    out = await handler(**values)
+                except (HTTPException, RequestValidationError) as e:
+                    error = e
+                return finish(request, out, error)
+        else:
+            def wrapped(**values):
+                request = values.pop(req_name) if hidden else values[req_name]
+                out = error = None
+                try:
+                    out = handler(**values)
+                except (HTTPException, RequestValidationError) as e:
+                    error = e
+                return finish(request, out, error)
+        return (method, path, wrapped, plan, is_async, name)
 
     def on_loop_startup(self, fn: Callable) -> Callable:
         """Register `async def fn()` to run once on every event loop before serving
@@ -3113,7 +3205,8 @@ class Salama(_RouteMethods):
         def any_async(ds: dict[str, _Dep]) -> bool:
             return any(d.is_async or any_async(d.deps) for d in ds.values())
 
-        is_async = force_async or inspect.iscoroutinefunction(fn) or any_async(deps)
+        fn_async = inspect.iscoroutinefunction(fn)
+        is_async = force_async or fn_async or any_async(deps)
 
         if not is_async:
             def resolve(d: _Dep, values: dict, cache: dict, cleanup: list):
@@ -3182,10 +3275,18 @@ class Salama(_RouteMethods):
                     v = await aresolve(d, values, cache, cleanup)
                     if not n.startswith("__dep"):  # dependencies=[...]: only run
                         kw[n] = v
-                out = fn(**kw)
+                if fn_async:
+                    out = await fn(**kw)
+                    return out if finish is None else finish(out, values)
+
+                def call() -> tuple:  # a `def` route may block, and so may its response_model (lazy loading)
+                    out = fn(**kw)
+                    ready = finish is not None and not inspect.isawaitable(out)
+                    return (finish(out, values) if ready else out), ready
+                out, ready = await asyncio.to_thread(call)
                 if inspect.isawaitable(out):
                     out = await out
-                return out if finish is None else finish(out, values)
+                return out if finish is None or ready else finish(out, values)
             except BaseException as e:
                 exc = e
                 raise
@@ -3448,6 +3549,8 @@ class Salama(_RouteMethods):
         for app in (self, *outer):
             if app._middleware:
                 routes = [r if r[0] == "WEBSOCKET" else app._with_middleware(r, self if outer else None) for r in routes]
+            if app._sessions is not None:  # around the middleware: it can use request.session too, whatever the order
+                routes = [r if r[0] == "WEBSOCKET" else app._with_sessions(r) for r in routes]
         if outer and (self._lifespan or self._startup or self._shutdown or self._loop_startup or self._loop_shutdown):
             print(f"salama: warning: the lifespan and startup / shutdown functions of {self.title!r}, mounted at {root or '/'}, "
                   f"do not run (as in FastAPI); start what it needs in the lifespan of the main app", file=sys.stderr)
@@ -3458,7 +3561,7 @@ class Salama(_RouteMethods):
         mounts = []
         for prefix, app, _, after in self._mounts:
             sub, n, deeper = app._build((self, *outer), root + prefix)
-            mounts.append((prefix, after, sub, app, app._cors, app._statics, app._gzip, app._limits, n, deeper))
+            mounts.append((prefix, after, sub, app, app._cors, app._statics, app._gzip, app._limits, n, deeper, app._guard))
         return out, count, mounts
 
     def _serve(self, host: str, port: int, threads: int, loops: int, on_ready: Callable[[], socket.socket],
@@ -3490,7 +3593,7 @@ class Salama(_RouteMethods):
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
             self._server = host if port == 80 else f"{host}:{port}"
             salama_core.serve(self, routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
-                            self._statics, self._gzip, self._limits, self._trusted_proxies, stop, count, mounts)
+                            self._statics, self._gzip, self._limits, self._trusted_proxies, stop, count, mounts, self._guard)
         finally:
             _STOPPING.set()
             import signal
@@ -3586,6 +3689,8 @@ class Salama(_RouteMethods):
             loop = uvloop.new_event_loop()
         except ImportError:
             loop = asyncio.new_event_loop()
+        # for `def` routes that run under async middleware or dependencies: as many at once as in FastAPI
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(40, thread_name_prefix="salama-def"))
         if os.environ.get("SALAMA_EAGER", "1") != "0":
             # a handler that finishes without waiting (cache hit, validation error) completes
             # inside create_task, without another trip through the loop

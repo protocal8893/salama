@@ -205,7 +205,10 @@ pub fn encode_streaming(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let sink = Py::new(py, StreamSink { tx: Mutex::new(Some(tx)), gone: gone.clone() })?;
     let status: u16 = out.getattr("status_code")?.extract()?;
     let media_type: String = out.getattr("media_type")?.extract()?;
-    let r = head(status, &out.getattr("headers")?, &media_type, channel_body(rx, Some(gone)))?;
+    let mut r = head(status, &out.getattr("headers")?, &media_type, channel_body(rx, Some(gone)))?;
+    for v in crate::cookies_of(out)? {
+        r.headers_mut().append(hyper::header::SET_COOKIE, v);
+    }
     out.call_method1("_salama_start", (sink,))?;
     Ok(r)
 }
@@ -417,6 +420,7 @@ pub fn encode_proxy(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             ));
         }
     }
+    extra_headers.extend(crate::cookies_of(out)?.into_iter().map(|v| (hyper::header::SET_COOKIE, v)));
     let total: Option<f64> = out.getattr("timeout")?.extract()?;
     let on_done = out.getattr("on_done")?;
     let spec = ProxySpec {
@@ -475,7 +479,11 @@ async fn proxy(spec: ProxySpec, respond: oneshot::Sender<Resp>) {
         r.headers_mut().insert(CONTENT_TYPE, v);
     }
     for (k, v) in &spec.extra_headers {
-        r.headers_mut().insert(k.clone(), v.clone());
+        if k == hyper::header::SET_COOKIE {
+            r.headers_mut().append(k.clone(), v.clone());
+        } else {
+            r.headers_mut().insert(k.clone(), v.clone());
+        }
     }
     if respond.send(r).is_err() {
         st.outcome = "client_gone";
