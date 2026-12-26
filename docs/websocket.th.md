@@ -24,7 +24,7 @@ async def echo(ws: WebSocket):
 
 handler ต้องเป็น `async def` และมีพารามิเตอร์ชนิด `WebSocket` พารามิเตอร์ path / query / header
 ใช้ได้เหมือน route อื่น และ Rust ตรวจให้ก่อน handler รัน (ถ้าผิดจะได้ HTTP 422 แทนการ upgrade)
-`Depends` ใช้ได้ ส่วน middleware ไม่รันกับ route WebSocket
+`Depends` ใช้ได้ ส่วน middleware แบบ `(request, call_next)` ไม่รันกับ route WebSocket มีแต่ ASGI middleware ที่รัน
 
 ## ออบเจกต์ WebSocket
 

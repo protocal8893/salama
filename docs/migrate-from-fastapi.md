@@ -67,14 +67,24 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `TestClient.websocket_connect()`, `WebSocketException` | same |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` with `status_code` and `headers` | same |
 | `@app.middleware("http")` with `(request, call_next)`, `BaseHTTPMiddleware` classes with `add_middleware` | same |
+| ASGI middleware (`async def __call__(self, scope, receive, send)`), also around WebSockets; `request.scope` | same, with the limits in section 3 |
 | `/docs` and `/openapi.json` | same |
 
 ## 3. What differs
 
 - **CORS:** `app.add_middleware(CORSMiddleware, allow_origins=[...])` works, and so does the shorter
   `app.add_cors(allow_origins=[...], allow_credentials=True)`. Both run in Rust and cost almost nothing.
-  `allow_origin_regex` is not supported. ASGI middleware (a class with `async def __call__(self, scope, receive,
-  send)`) cannot run in salama: write it as `@app.middleware("http")` or a `BaseHTTPMiddleware`.
+  `allow_origin_regex` is not supported.
+- **ASGI middleware:** `app.add_middleware(SomeASGIMiddleware, option=...)` works, for classes of your own and of
+  libraries (tried: Starlette's own, uvicorn's `ProxyHeadersMiddleware`, `SentryAsgiMiddleware`). salama has read,
+  routed and validated the request before it runs, so:
+  - what it puts in `scope["state"]`, `scope["user"]`, `scope["headers"]`... reaches `request`, but a `Header()`
+    parameter of the handler keeps what the client sent
+  - changing the path, the method or the body is an error (a 500 that says why), not ignored
+  - it does not see `mount_static`, `frontend()`, answers from `cache=` or messages sent with `publish()`, and gets no
+    `lifespan` messages
+  - with it, `def` middleware must be `async def`
+  - it costs Python time per request; for CORS, gzip, trusted hosts and HTTPS the classes in `salama.middleware` run in Rust
 - **Async SQLAlchemy:** `create_async_engine` at the top of a module works as it is. A connection works only on the
   event loop that opened it, and on free-threaded Python (3.14t) salama has one loop per CPU core, so for such an
   app it uses one loop and says so at startup. To use every core, give each loop its own connections:
@@ -226,8 +236,7 @@ violation). `SALAMA_PG_THREADS` sets the driver's threads (default: half the CPU
 
 ## 5. Not available yet
 
-HTTP/2, TLS (put a proxy such as nginx or Caddy in front),
-and ASGI middleware. Only a `Salama` app can be mounted, not an ASGI or WSGI app of another framework.
+HTTP/2 and TLS (put a proxy such as nginx or Caddy in front). Only a `Salama` app can be mounted, not an ASGI or WSGI app of another framework.
 
 ## 6. Workers or threads?
 

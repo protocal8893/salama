@@ -66,14 +66,23 @@ app = Salama(title="Shop")
 | `TestClient.websocket_connect()`, `WebSocketException` | เหมือนเดิม |
 | `Response`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse` พร้อม `status_code` และ `headers` | เหมือนเดิม |
 | `@app.middleware("http")` แบบ `(request, call_next)` และคลาส `BaseHTTPMiddleware` ผ่าน `add_middleware` | เหมือนเดิม |
+| ASGI middleware (`async def __call__(self, scope, receive, send)`) ครอบ WebSocket ด้วย และ `request.scope` | เหมือนเดิม มีข้อจำกัดในหัวข้อ 3 |
 | `/docs` และ `/openapi.json` | เหมือนเดิม |
 
 ## 3. สิ่งที่ต่าง
 
 - **CORS:** ใช้ `app.add_middleware(CORSMiddleware, allow_origins=[...])` ได้ หรือเขียนสั้น ๆ ว่า
   `app.add_cors(allow_origins=[...], allow_credentials=True)` ทั้งสองแบบทำงานใน Rust และแทบไม่มีต้นทุน
-  ยังไม่รองรับ `allow_origin_regex` ส่วน ASGI middleware (คลาสที่มี `async def __call__(self, scope, receive, send)`)
-  รันใน salama ไม่ได้ ให้เขียนเป็น `@app.middleware("http")` หรือ `BaseHTTPMiddleware`
+  ยังไม่รองรับ `allow_origin_regex`
+- **ASGI middleware:** ใช้ `app.add_middleware(SomeASGIMiddleware, option=...)` ได้ ทั้งคลาสที่เขียนเองและของไลบรารี
+  (ลองแล้ว: ของ Starlette, `ProxyHeadersMiddleware` ของ uvicorn และ `SentryAsgiMiddleware`) แต่ salama อ่าน เลือก route
+  และตรวจข้อมูลเสร็จก่อนที่ middleware จะรัน ดังนั้น
+  - สิ่งที่ใส่ใน `scope["state"]`, `scope["user"]`, `scope["headers"]` ฯลฯ จะเห็นใน `request` แต่พารามิเตอร์ `Header()`
+    ของ handler ยังเป็นค่าที่ client ส่งมา
+  - ถ้าแก้ path, method หรือ body จะได้ error 500 ที่บอกสาเหตุใน log ไม่ใช่ถูกข้ามไปเงียบ ๆ
+  - ไม่เห็น `mount_static`, `frontend()`, คำตอบจาก `cache=` และข้อความจาก `publish()` และไม่ได้รับข้อความ `lifespan`
+  - ถ้าใช้ร่วมกับ middleware แบบ `def` ต้องเปลี่ยนตัวนั้นเป็น `async def`
+  - มีต้นทุนเป็นเวลา Python ทุก request ส่วน CORS, gzip, trusted host และ HTTPS ให้ใช้คลาสใน `salama.middleware` ซึ่งรันใน Rust
 - **SQLAlchemy แบบ async:** `create_async_engine` ที่ประกาศไว้บนสุดของไฟล์ใช้ได้เลย แต่การเชื่อมต่อแต่ละเส้นใช้ได้เฉพาะ event loop
   ที่เปิดมันขึ้นมา และบน Python แบบ free-threaded (3.14t) salama มีหนึ่ง loop ต่อหนึ่ง core แอปแบบนี้ salama จึงใช้ loop เดียว
   และบอกไว้ตอนเริ่ม ถ้าอยากใช้ครบทุก core ให้แต่ละ loop มีการเชื่อมต่อของตัวเอง:
@@ -213,8 +222,7 @@ async def genres():
 
 ## 5. ยังไม่มี
 
-HTTP/2, TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า),
-และ ASGI middleware ส่วนการ mount ใช้ได้กับแอป `Salama` เท่านั้น ไม่ใช่แอป ASGI หรือ WSGI ของ framework อื่น
+HTTP/2 และ TLS (ให้ใช้ proxy เช่น nginx หรือ Caddy ข้างหน้า) ส่วนการ mount ใช้ได้กับแอป `Salama` เท่านั้น ไม่ใช่แอป ASGI หรือ WSGI ของ framework อื่น
 
 ## 6. ใช้ workers หรือ threads?
 

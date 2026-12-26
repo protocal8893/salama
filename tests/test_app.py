@@ -1634,6 +1634,208 @@ def compat_tests(check) -> None:
         check("compat: and unknown paths are still 404", c.get("/zz").json(), {"detail": "Not Found"})
 
 
+def asgi_tests(check) -> None:
+    """ASGI middleware: the app in tests/ported_asgi as on FastAPI, then what only salama has to get right."""
+    import threading
+    try:
+        from salama.testclient import TestClient
+    except ImportError:
+        print("SKIP asgi (needs httpx)")
+        return
+    from salama import BackgroundTasks, ProxyStream, Request, Salama, SalamaError, StreamingResponse, WebSocket
+
+    def known(expected: dict) -> None:
+        for name, answer in expected.items():
+            if answer[0] == 500:
+                answer[1] = {"detail": "Internal Server Error"}  # salama's are JSON
+            if name.endswith("DELETE /async "):  # a 405 does not say which route it was
+                answer[4] = sorted(x.replace("/async", "None") for x in answer[4])
+            if ": GET /private/x " in name and answer[0] == 401:  # the route is known before the middleware runs
+                answer[4] = sorted(x.replace("None", "/private/x") for x in answer[4])
+            if ": ws /private/ws {}" in name and answer[0][0] == "WebSocketDisconnect":
+                answer[1] = sorted(x.replace("None", "/private/ws") for x in answer[1])
+    _run_ported(check, "ported_asgi", ["httpx"], known)
+
+    log: list = []
+
+    class Pass:
+        def __init__(self, app, change=None):
+            self.app, self.change = app, change
+
+        async def __call__(self, scope, receive, send):
+            change = self.change
+            if change == "path":
+                scope = {**scope, "path": "/other"}
+            if change == "silent":
+                return
+
+            async def altered():
+                m = await receive()
+                return {**m, "body": b"[9]"} if change == "body" else m
+
+            async def out(m):
+                if m["type"] == "http.response.start":
+                    m = {**m, "headers": [*m["headers"], (b"x-pass", b"1")]}
+                if change == "rebuild" and m["type"] == "http.response.body":
+                    m = {"type": m["type"], "body": m["body"]}
+                await send(m)
+            scope.setdefault("state", {})["id"] = dict(scope["headers"]).get(b"x-id", b"").decode()
+            await self.app(scope, altered, out)
+
+    def build(change=None) -> Salama:
+        app = Salama()
+
+        @app.get("/id")
+        async def who(request: Request):
+            await asyncio.sleep(0.001)
+            return request.state.id
+
+        @app.get("/id-sync")
+        def who_sync(request: Request):
+            return request.state.id
+
+        @app.post("/list")
+        def as_list(data: list[int]):
+            return data
+
+        @app.get("/files/{rest:path}")
+        async def files(rest: str, n: int = 0):
+            return rest
+
+        @app.get("/task")
+        async def task(tasks: BackgroundTasks):
+            tasks.add_task(log.append, "task")
+            return 1
+
+        @app.get("/endless")
+        async def endless():
+            async def gen():
+                n = 0
+                try:
+                    while True:
+                        n += 1
+                        yield b"x" * 65536
+                        await asyncio.sleep(0)
+                finally:
+                    log.append(("closed", n))
+            return StreamingResponse(gen(), media_type="application/octet-stream")
+
+        @app.get("/wait")
+        async def wait():
+            async def gen():
+                yield "first"
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    log.append("wait closed")
+            return StreamingResponse(gen())
+
+        @app.get("/breaks")
+        async def breaks():
+            async def gen():
+                yield "some"
+                await asyncio.sleep(0.01)
+                raise ValueError("asgi test: a stream that breaks")
+            return StreamingResponse(gen())
+
+        @app.get("/relay")
+        async def relay(request: Request):
+            return ProxyStream(f"http://{request.headers['x-up']}/id-sync", method="GET", headers={"x-id": "up"})
+
+        @app.websocket("/ws")
+        async def ws(ws: WebSocket):
+            await ws.accept()
+            ws.subscribe("asgi-room")
+            async for text in ws.iter_text():
+                ws.publish("asgi-room", text + ws.state.id, include_self=True)
+        app.add_middleware(Pass, change)
+        return app
+
+    with TestClient(build(), raise_server_exceptions=False) as c:
+        host = f"127.0.0.1:{c._port()}"
+        wrong: list = []
+
+        def many(k: int) -> None:
+            for i in range(40):
+                x = f"{k}-{i}"
+                r = c.get("/id" if i % 2 else "/id-sync", headers={"x-id": x})
+                if r.text != x or r.headers.get("x-pass") != "1":
+                    wrong.append((x, r.status_code, r.text))
+        threads = [threading.Thread(target=many, args=(k,)) for k in range(8)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        check("asgi: requests at the same time keep their own scope", wrong, [])
+        check("asgi: a body the middleware watches", [c.post("/list", json=[1, 2]).json(), c.post("/list", json=["x"]).status_code], [[1, 2], 422])
+        check("asgi: docs, HEAD", [c.get("/docs").headers.get("x-pass"), c.head("/id").status_code], ["1", 200])
+        c.get("/task")
+        check("asgi: a background task runs once", _wait_for(lambda: log == ["task"]), True)
+        log.clear()
+        with c.stream("GET", "/endless") as r:
+            next(r.iter_raw())
+            time.sleep(0.5)
+        check("asgi: the client leaves an endless stream", _wait_for(lambda: bool(log)), True)
+        check("asgi: the stream waits for a slow client", log[0][0] == "closed" and log[0][1] < 1000, True)
+        log.clear()
+        with c.stream("GET", "/wait") as r:
+            next(r.iter_raw())
+        check("asgi: the client leaves while the generator waits", _wait_for(lambda: log == ["wait closed"]), True)
+        try:
+            c.get("/breaks")
+            cut = False
+        except Exception:
+            cut = True
+        check("asgi: a stream that breaks is cut", cut, True)
+        r = c.get("/relay", headers={"x-up": host})
+        check("asgi: ProxyStream", [r.text, r.headers.get("x-pass")], ["up", "1"])
+        with c.websocket_connect("/ws", headers={"x-id": "!"}) as ws:
+            ws.send_text("hi")
+            check("asgi: publish past the middleware", ws.receive_text(), "hi!")
+        with TestClient(build("rebuild"), raise_server_exceptions=False) as c2:
+            check("asgi: ProxyStream rebuilt is an error, not an empty answer", c2.get("/relay", headers={"x-up": host}).status_code, 500)
+    for change, ask in {"path": ("GET", "/id"), "silent": ("GET", "/id"), "body": ("POST", "/list")}.items():
+        with TestClient(build(change), raise_server_exceptions=False) as c:
+            check(f"asgi: middleware that changes: {change}", c.request(*ask, json=[1]).status_code, 500)
+
+    seen: list = []
+
+    class Route:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            await self.app(scope, receive, send)
+            seen.append(getattr(scope.get("route"), "path", None))
+    app = build()
+    app.add_middleware(Route)
+    with TestClient(app) as c:
+        codes = [c.get(u).status_code for u in ("/files/a/b", "/files/a/b?n=x", "/nope")]
+        time.sleep(0.1)
+    check("asgi: scope['route']", [codes, seen], [[200, 422, 404], ["/files/{rest:path}", "/files/{rest:path}", None]])
+
+    def error(call) -> str:
+        try:
+            call()
+        except (SalamaError, TypeError) as e:
+            return str(e)
+        return "no error"
+    check("asgi: not a middleware", "must be an ASGI middleware" in error(lambda: Salama().add_middleware(lambda app: None)), True)
+    app = build()
+
+    @app.middleware("http")
+    def plain(request, call_next):
+        return call_next(request)
+    check("asgi: with a plain def middleware", "middleware plain() is a plain `def`" in error(app._check_middleware), True)
+
+
+def _wait_for(done, seconds: float = 5.0) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if done():
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def mount_tests(check) -> None:
     """app.mount("/admin", another_app)"""
     try:
@@ -2970,7 +3172,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "loops": loops_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

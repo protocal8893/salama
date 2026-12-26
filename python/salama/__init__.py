@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import collections
+import contextvars
 import dataclasses
 import datetime
 import difflib
@@ -71,6 +72,7 @@ __all__ = ["img_tag", "image_url", "Salama", "ResponseCache", "Postgres", "Trans
            "Body", "Cookie", "Form", "File", "UploadFile", "FormData", "Security", "SecurityScopes", "BackgroundTasks", "RedirectResponse", "FileResponse", "RequestValidationError", "status"]
 
 _REQ = "__salama_request__"  # hidden plan parameter used by middleware
+_WS_VIA: contextvars.ContextVar = contextvars.ContextVar("salama_ws", default=None)  # (receive, send) of ASGI middleware
 
 
 def _charset(media_type: str | None) -> str | None:
@@ -654,6 +656,9 @@ class WebSocket:
     base_url = property(lambda self: self._req.base_url)
     client = property(lambda self: self._req.client)
     state = property(lambda self: self._req.state)
+    scope = property(lambda self: self._req.scope)  # the ASGI scope
+    user = property(lambda self: self._req.user)
+    auth = property(lambda self: self._req.auth)
     session = property(lambda self: self._req.session)  # to read: a WebSocket cannot set cookies
     cookies = property(lambda self: self._req.cookies)
 
@@ -2657,8 +2662,13 @@ class Salama(_RouteMethods):
                 handler = _wrap_input(handler, True, info["checks"])
 
             async def ws_handler(**kw):
+                via = _WS_VIA.get()
                 for n in ws_names:
-                    ws = kw[n] = WebSocket(kw[n])
+                    if via is None:
+                        ws = kw[n] = WebSocket(kw[n])
+                    else:
+                        from ._asgi import ViaWebSocket
+                        ws = kw[n] = ViaWebSocket(kw[n], *via)
                 try:
                     await handler(**kw)
                 except WebSocketDisconnect:  # the client left: a normal end, as in Starlette
@@ -2671,7 +2681,7 @@ class Salama(_RouteMethods):
 
             self._routes.append(("WEBSOCKET", path, ws_handler, plan, True, fn.__name__))
             self._names.append((name or fn.__name__, path, "websocket"))
-            self._meta[("WEBSOCKET", path)] = {"tags": [], "summary": None, "status_code": 101, "response": None,
+            self._meta[("WEBSOCKET", path)] = {"tags": [], "summary": None, "status_code": 101, "response": None, "endpoint": fn,
                                                "doc": inspect.getdoc(fn), "cache": 0.0, "vary": [], "ws": spec}
             return fn
 
@@ -2693,10 +2703,11 @@ class Salama(_RouteMethods):
                 self.route(method, path, **kw)(fn)
 
     # -- the FastAPI spelling of things that live in Rust here ----------------
-    def add_middleware(self, middleware_class: type, **options: Any) -> None:
+    def add_middleware(self, middleware_class: type, *args: Any, **options: Any) -> None:
         """CORSMiddleware, GZipMiddleware, TrustedHostMiddleware and HTTPSRedirectMiddleware (from
         salama.middleware) switch on the Rust versions; SessionMiddleware adds `request.session`; your own are
-        subclasses of BaseHTTPMiddleware. Other (ASGI) middleware cannot run in salama."""
+        subclasses of BaseHTTPMiddleware. Any other class is ASGI middleware (`async def __call__(self, scope,
+        receive, send)`), which also runs around WebSockets."""
         kind = getattr(middleware_class, "__salama_middleware__", None)
         if kind == "cors":
             options.setdefault("allow_methods", ("GET",))
@@ -2732,9 +2743,8 @@ class Salama(_RouteMethods):
         elif kind == "https":
             self._guard = (*self._guard[:2], True)
         else:
-            raise SalamaError(f"add_middleware({getattr(middleware_class, '__name__', middleware_class)}): salama is not an ASGI "
-                              f"server, so only CORSMiddleware, GZipMiddleware, SessionMiddleware, TrustedHostMiddleware, HTTPSRedirectMiddleware and subclasses of BaseHTTPMiddleware from "
-                              f"salama.middleware work here; write others as `@app.middleware(\"http\") async def f(request, call_next)`")
+            from ._asgi import adapt
+            self._middleware.append(adapt(middleware_class, args, options))
 
     def mount(self, path: str, app: Any, name: str | None = None) -> None:
         """`app.mount("/static", StaticFiles(directory="static"))`, or another Salama app:
@@ -2913,7 +2923,7 @@ class Salama(_RouteMethods):
         """The HTTP routes, as `salama.routing.APIRoute`. Setting `route.operation_id` changes the OpenAPI document."""
         from .routing import APIRoute
         return [APIRoute(m, p, self._meta[(m, p)]["endpoint"], self._meta[(m, p)], self._meta[(m, p)]["name"])
-                for m, p, *_ in self._routes if "endpoint" in self._meta.get((m, p), {})]
+                for m, p, *_ in self._routes if m != "WEBSOCKET" and "endpoint" in self._meta.get((m, p), {})]
 
     def mount_static(self, path: str = "/", directory: str = "static", index: str = "index.html") -> None:
         """Serve the files in `directory` at `path` from Rust (only where no route matches).
@@ -3019,12 +3029,18 @@ class Salama(_RouteMethods):
             req_name = _REQ
         mws = self._middleware  # the last one added is the outermost, as in FastAPI
         any_async_mw = any(inspect.iscoroutinefunction(m) for m in mws)
-        if is_async:
+        asgi = any(hasattr(m, "_salama_ws") for m in mws)
+        if is_async or asgi:
             for m in mws:
                 if not inspect.iscoroutinefunction(m):
+                    if not is_async:
+                        raise SalamaError(f"middleware {m.__name__}() is a plain `def`; together with ASGI middleware it must be "
+                                        f"`async def {m.__name__}(request, call_next)`")
                     raise SalamaError(f"middleware {m.__name__}() is a plain `def`, but route {name}() is `async def`; "
                                     f"write it as `async def {m.__name__}(request, call_next)` and "
                                     f"`await call_next(request)`")
+
+        found = self._scope_route(inner or self, method, path) if asgi else None
 
         def to_response(out: Any) -> Response:
             return out if isinstance(out, (Response, StreamingResponse, ProxyStream)) else Response(content=out)
@@ -3034,10 +3050,18 @@ class Salama(_RouteMethods):
                 request = values.pop(req_name) if hidden else values[req_name]
                 if inner is not None:
                     request._set_app(self)
+                if asgi:
+                    seen = found
+                    if (missed := request._missed) is not None:  # a 422: the route is known
+                        seen = self._scope_route(inner or self, "GET" if request.method == "HEAD" else request.method,
+                                                 re.sub(r"\{\*(\w+)\}", r"{\1:path}", missed))
+                    request.scope.update(seen, app=self)
 
                 async def endpoint(_req):
                     if inner is not None:
                         request._set_app(inner)
+                        if asgi:
+                            request.scope["app"] = inner
                     try:
                         # a `def` route may block: not on the event loop
                         out = handler(**values) if is_async else await asyncio.to_thread(handler, **values)
@@ -3074,8 +3098,56 @@ class Salama(_RouteMethods):
 
         return (method, path, wrapped_sync, plan, False, name)
 
+    @staticmethod
+    def _scope_route(owner: "Salama", method: str, path: str) -> dict:
+        """What Starlette's router adds to the scope: `route` and `endpoint`; nothing for a 404 or the docs."""
+        from .routing import APIRoute
+        meta = owner._meta.get((method, path))
+        if meta is None or "endpoint" not in meta:
+            return {}
+        return {"endpoint": meta["endpoint"], "route": APIRoute(method, path, meta["endpoint"], meta, meta.get("name") or meta["endpoint"].__name__)}
+
+    def _websocket_middleware(self, route: tuple, apps: tuple) -> tuple:
+        """The ASGI middleware of `apps` (nearest first) around a WebSocket route of this app."""
+        mws = [(app, m) for app in apps for m in app._middleware if hasattr(m, "_salama_ws")]
+        if not mws:
+            return route
+        from ._asgi import run_websocket
+        method, path, handler, plan, is_async, name = route
+        req_name = next((n for n, src, *_ in plan if src == "request"), None)
+        hidden = req_name is None
+        if hidden:
+            plan, req_name = plan + [(_REQ, "request", "any", False, None)], _REQ
+        found = self._scope_route(self, method, path)
+
+        async def wrapped(**values):
+            request = values.pop(req_name) if hidden else values[req_name]
+            request.scope.update(found)
+            try:
+                await run_websocket([m for _, m in mws], request, lambda: handler(**values))
+            finally:  # the handler may not have run
+                if _WS_WATCH and (w := _WS_WATCH.get(request.headers.get("sec-websocket-key", ""))) is not None:
+                    w.done.set()
+        return (method, path, wrapped, plan, True, name)
+
+    def _make_scope(self, request: Any) -> dict:
+        from ._asgi import make_scope
+        return make_scope(request)
+
+    def _scope_headers(self, scope: dict) -> Headers:
+        from ._asgi import scope_headers
+        return scope_headers(scope)
+
+    def _from_scope(self, request: Any, name: str) -> Any:
+        scope = request._scope
+        if scope is None or name not in scope:
+            raise AssertionError(f"AuthenticationMiddleware must be installed to access request.{name}")
+        return scope[name]
+
     def _session_of(self, request: Any) -> Any:
         """`request.session`: of the nearest app around the route that has a SessionMiddleware. Read when first used."""
+        if (scope := request._scope) is not None and "session" in scope:  # from an ASGI middleware
+            return scope["session"]
         for app in self._chain(request.app):
             if app._sessions is not None:
                 mine = request._sessions
@@ -3671,6 +3743,8 @@ class Salama(_RouteMethods):
                       f"({', '.join(cached[:3])}{'...' if len(cached) > 3 else ''}); do not rely on middleware "
                       f"for access control on cache= routes", file=sys.stderr)
         for app in (self, *outer):
+            if app is self:
+                routes = [self._websocket_middleware(r, (self, *outer)) if r[0] == "WEBSOCKET" else r for r in routes]
             if app._middleware:
                 routes = [r if r[0] == "WEBSOCKET" else app._with_middleware(r, self if outer else None) for r in routes]
             if app._sessions is not None:  # around the middleware: it can use request.session too, whatever the order

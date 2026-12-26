@@ -131,6 +131,7 @@ struct Param {
 }
 
 struct Route {
+    path: String,
     handler: Py<PyAny>,
     is_async: bool,
     params: Vec<Param>,
@@ -1013,6 +1014,7 @@ fn build_app(
             return Err(PyValueError::new_err("async handler registered but no event loops given"));
         }
         let route = Route {
+            path: path.clone(),
             is_async,
             needs_query: has(Source::Query),
             needs_query_multi: params.iter().any(|p| p.source == Source::Query && is_list(&p.kind)),
@@ -1071,6 +1073,8 @@ struct ReqData {
     root: String,
     /// why the fallback route got this request
     problem: Option<Problem>,
+    /// the path of the route whose input was wrong
+    missed: Option<String>,
 }
 
 enum Problem {
@@ -1089,10 +1093,16 @@ struct PyRequest {
     sessions: pyo3::sync::PyOnceLock<Py<PyDict>>,
     /// `request.app` while middleware of an outer app runs
     outer: std::sync::Mutex<Option<Py<PyAny>>>,
+    /// the ASGI scope, once somebody asked for it; ASGI middleware may change it
+    scope: std::sync::Mutex<Option<Py<PyAny>>>,
 }
 
 impl PyRequest {
     fn make_url(&self, py: Python<'_>, path: &str, query: &str) -> PyResult<Py<PyAny>> {
+        if let Some(s) = self.changed(py) {
+            let scheme: String = s.bind(py).get_item("scheme")?.extract()?;
+            return self.d.app.root_app.call_method1(py, "_url", (scheme, self.header("host"), path, query));
+        }
         let scheme = match (self.d.ws.is_some(), self.d.app.proxies.secure(self.d.peer, &self.d.headers)) {
             (false, false) => "http",
             (false, true) => "https",
@@ -1103,7 +1113,11 @@ impl PyRequest {
     }
 
     fn new(d: Arc<ReqData>) -> PyRequest {
-        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), sessions: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None) }
+        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), sessions: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None), scope: std::sync::Mutex::new(None) }
+    }
+
+    fn changed(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.scope.lock().unwrap().as_ref().map(|s| s.clone_ref(py))
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -1128,6 +1142,11 @@ impl PyRequest {
         if let Some(s) = self.sessions.get(py) {
             visit.call(s)?;
         }
+        if let Ok(g) = self.scope.try_lock() {
+            if let Some(s) = g.as_ref() {
+                visit.call(s)?;
+            }
+        }
         match self.state.get(py) {
             Some(s) => visit.call(s),
             None => Ok(()),
@@ -1142,6 +1161,44 @@ impl PyRequest {
     fn _set_app(&self, app: Option<Py<PyAny>>) {
         let old = std::mem::replace(&mut *self.outer.lock().unwrap(), app);
         drop(old); // after the lock
+    }
+    /// The ASGI scope, as in Starlette: a dict. Made when first asked for.
+    #[getter]
+    fn scope(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        if let Some(s) = slf.get().changed(py) {
+            return Ok(s);
+        }
+        let made = slf.get().d.app.root_app.call_method1(py, "_make_scope", (slf,))?;
+        slf.get()._set_scope(made.clone_ref(py));
+        Ok(made)
+    }
+    fn _set_scope(&self, scope: Py<PyAny>) {
+        let old = self.scope.lock().unwrap().replace(scope);
+        drop(old); // after the lock
+    }
+    /// For the fallback route after a 422: the path of the route.
+    #[getter]
+    fn _missed(&self) -> Option<&str> {
+        self.d.missed.as_deref()
+    }
+    /// the scope if there is one already
+    #[getter]
+    fn _scope(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.changed(py)
+    }
+    /// What an authentication middleware put in the scope.
+    #[getter]
+    fn user(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        slf.get().d.app.root_app.call_method1(slf.py(), "_from_scope", (slf, "user"))
+    }
+    #[getter]
+    fn auth(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        slf.get().d.app.root_app.call_method1(slf.py(), "_from_scope", (slf, "auth"))
+    }
+    /// [(name, value)] as bytes, for the scope
+    fn _raw_headers<'py>(&self, py: Python<'py>) -> Vec<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        self.d.headers.iter().map(|(k, v)| (PyBytes::new(py, k.as_bytes()), PyBytes::new(py, v.as_bytes()))).collect()
     }
     /// Where the app of the route is mounted: "/admin", or "".
     #[getter]
@@ -1166,6 +1223,10 @@ impl PyRequest {
     /// The address of the client: `.host`, `.port`.
     #[getter]
     fn client(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if let Some(s) = self.changed(py) {
+            let c = s.bind(py).get_item("client")?;
+            return if c.is_none() { Ok(py.None()) } else { self.d.app.py_app.call_method1(py, "_address", (c.get_item(0)?, c.get_item(1)?)) };
+        }
         let (host, port) = self.d.app.proxies.client(self.d.peer, &self.d.headers);
         self.d.app.py_app.call_method1(py, "_address", (host, port))
     }
@@ -1210,6 +1271,9 @@ impl PyRequest {
     /// A dict; upper and lower case do not matter in the names.
     #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        if let Some(s) = self.changed(py) {
+            return self.d.app.root_app.call_method1(py, "_scope_headers", (s,));
+        }
         let d = PyDict::new(py);
         for (k, v) in &self.d.headers {
             d.set_item(k, v)?;
@@ -1241,6 +1305,13 @@ impl PyRequest {
     #[getter]
     fn cookies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        if self.changed(py).is_some() {
+            let v = self.headers(py)?.bind(py).call_method1("get", ("cookie", ""))?.extract::<String>()?;
+            for (name, value) in cookie_pairs(&v) {
+                d.set_item(name, value)?;
+            }
+            return Ok(d);
+        }
         for (_, v) in self.d.headers.iter().filter(|(k, _)| k == "cookie") {
             for (name, value) in cookie_pairs(v) {
                 d.set_item(name, value)?;
@@ -2045,6 +2116,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     }
     let root = root_of(&req).to_owned();
     let mut problem = None;
+    let mut missed: Option<String> = None;
     let (route_ix, raw_params): (usize, Vec<(String, String)>) = match ws_match {
         Some(m) => m,
         None => {
@@ -2265,6 +2337,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     if !errs.is_empty() {
         let Some(ix) = app.fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
         problem = Some(Problem::Invalid(error_list(errs)));
+        missed = Some(route.path.clone());
         route = &app.routes[ix];
         values = vec![Val::Request];
     }
@@ -2283,6 +2356,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             peer,
             root,
             problem,
+            missed,
         }))
     } else {
         None
@@ -2847,6 +2921,31 @@ fn cookies_of(out: &Bound<'_, PyAny>) -> PyResult<Vec<HeaderValue>> {
 
 /// salama.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
 fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
+    let (r, bytes) = encode_parts(out)?;
+    if let Ok(tasks) = out.getattr("background") {
+        if !tasks.is_none() {
+            tasks.call_method0("_start")?;
+        }
+    }
+    Ok(r.map(|()| full(bytes)))
+}
+
+/// (status, [(name, value)], body) of a salama.Response as it would be sent, for ASGI middleware.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn response_parts<'py>(out: &Bound<'py, PyAny>) -> PyResult<(u16, Vec<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)>, Bound<'py, PyBytes>)> {
+    let py = out.py();
+    let (r, bytes) = encode_parts(out)?;
+    let mut headers: Vec<_> =
+        r.headers().iter().map(|(k, v)| (PyBytes::new(py, k.as_str().as_bytes()), PyBytes::new(py, v.as_bytes()))).collect();
+    let status = r.status().as_u16();
+    if !r.headers().contains_key("content-length") && status != 204 && status != 304 {
+        headers.push((PyBytes::new(py, b"content-length"), PyBytes::new(py, bytes.len().to_string().as_bytes())));
+    }
+    Ok((status, headers, PyBytes::new(py, &bytes)))
+}
+
+fn encode_parts(out: &Bound<'_, PyAny>) -> PyResult<(Response<()>, Vec<u8>)> {
     let status = StatusCode::from_u16(out.getattr("status_code")?.extract()?)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let body = out.getattr("body")?;
@@ -2868,7 +2967,9 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             (buf, "application/json")
         }
     };
-    let mut r = respond(status, default_type, bytes);
+    let mut r = Response::new(());
+    *r.status_mut() = status;
+    r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(default_type));
     let media_type = out.getattr("media_type")?;
     if !media_type.is_none() {
         let mt: String = media_type.extract()?;
@@ -2877,7 +2978,7 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             HeaderValue::from_str(&mt).map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
     }
-    if media_type.is_none() && hyper::body::Body::size_hint(r.body()).exact() == Some(0) {
+    if media_type.is_none() && bytes.is_empty() {
         r.headers_mut().remove(CONTENT_TYPE); // a redirect, a 204: there is nothing to describe
     }
     let headers = out.getattr("headers")?;
@@ -2890,15 +2991,10 @@ fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
             r.headers_mut().insert(name, value);
         }
     }
-    if let Ok(tasks) = out.getattr("background") {
-        if !tasks.is_none() {
-            tasks.call_method0("_start")?;
-        }
-    }
     for v in cookies_of(out)? {
         r.headers_mut().append(SET_COOKIE, v);
     }
-    Ok(r)
+    Ok((r, bytes))
 }
 
 /// Called by asyncio (task.add_done_callback) on the loop thread when an async
@@ -3109,6 +3205,7 @@ fn serve(
 #[pymodule(gil_used = false)]
 fn salama_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve, m)?)?;
+    m.add_function(wrap_pyfunction!(response_parts, m)?)?;
     m.add_function(wrap_pyfunction!(cache_configure, m)?)?;
     m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;
     m.add_function(wrap_pyfunction!(cache_stats, m)?)?;
