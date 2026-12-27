@@ -7,7 +7,7 @@ HTTP, routing, validation and JSON encoding run in Rust. You only write Python.
 
 ## 1. Install
 
-You need Python 3.14 (or 3.14t, the free-threaded build). No Rust toolchain is needed: wheels are
+You need Python 3.12, 3.13 or 3.14 (or 3.14t, the free-threaded build). No Rust toolchain is needed: wheels are
 prebuilt for Windows, Linux and macOS.
 
 ```bash
@@ -94,7 +94,7 @@ salama run main:app --host 0.0.0.0 --port 8000
 
 | Python | Default | Why |
 |---|---|---|
-| 3.14 (with the GIL) | one process per CPU | the GIL lets only one thread run Python per process |
+| 3.12 to 3.14 (with the GIL) | one process per CPU | the GIL lets only one thread run Python per process |
 | 3.14t (free-threaded) | one process, many threads | threads run Python in parallel; less memory |
 
 Set `--workers N` and `--threads N` yourself to override. With several processes each one has its own

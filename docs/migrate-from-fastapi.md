@@ -242,7 +242,7 @@ HTTP/2 and TLS (put a proxy such as nginx or Caddy in front). Only a `Salama` ap
 
 | Python | Use | Why |
 |---|---|---|
-| 3.14 with the GIL | `--workers` = number of CPUs (the default) | one process can run Python on one thread at a time. Each process has its own memory: a list or dict in your code is not shared, so keep data in a database |
+| 3.12 to 3.14, with the GIL | `--workers` = number of CPUs (the default) | one process can run Python on one thread at a time. Each process has its own memory: a list or dict in your code is not shared, so keep data in a database |
 | 3.14t free-threaded | 1 worker, many threads (the default) | threads run Python in parallel, one process needs less memory |
 
 In our measurements both setups reached similar speed; one process also needs less

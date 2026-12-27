@@ -4,7 +4,7 @@ Write your API the FastAPI way (decorators, type hints, Pydantic models); HTTP, 
 and JSON run in Rust. / เขียน API แบบ FastAPI ได้เหมือนเดิม ส่วน HTTP, routing, การตรวจข้อมูล และ JSON ทำใน Rust
 
 ```bash
-pip install salama pydantic        # Python 3.14 or 3.14t, no Rust needed
+pip install salama pydantic        # Python 3.12 to 3.14, or 3.14t; no Rust needed
 salama new myapi && cd myapi
 salama run main:app --reload       # then open http://127.0.0.1:8000/docs
 ```
@@ -47,7 +47,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 | `python/salama/__init__.py` | API ฝั่ง Python: `Salama`, `@app.get/post/put/delete`, `Query`, `Header`; แปลง type hints เป็น request plan และสร้าง OpenAPI 3.1 (`/openapi.json`) |
 | `python/salama/cli.py` | คำสั่ง `salama run` (`--reload`, `--workers`, `--threads`) และ `salama new` |
 | `docs/` | คู่มือเริ่มต้นและการย้ายจาก FastAPI (ไทย / อังกฤษ) |
-| `.github/workflows/release.yml` | CI: build wheel ทุกระบบ (3.14 + 3.14t), ทดสอบ wheel, ขึ้น PyPI เมื่อติด tag `v*` |
+| `.github/workflows/release.yml` | CI: build wheel ทุกระบบ (3.12, 3.13, 3.14, 3.14t), ทดสอบ wheel, ขึ้น PyPI เมื่อติด tag `v*` |
 | `examples/anime/seed/` | ข้อมูลทดสอบเว็บอนิเมะ: ดึงจาก AniList (`fetch_anilist.py`), ตรวจ trailer (`check_trailers.py`), สร้างผู้ใช้/รีวิว/คอมเมนต์จำลอง (`generate.py`) ใช้ทดสอบภายในเท่านั้น ดู `NOTICE.md` |
 | `bench/app_salama.py`, `bench/app_fastapi.py` | แอปเดียวกันสองเวอร์ชัน (endpoint, Pydantic model, asyncpg + `Depends` เหมือนกัน) |
 | `bench/run_bench.py` | สคริปต์ benchmark ด้วย `oha` |
@@ -178,7 +178,7 @@ server 2 คอร์, oha 1 คอร์, Postgres 1 คอร์, pool รว�
 
 ผู้ใช้ทั่วไปไม่ต้องทำส่วนนี้ (ใช้ `pip install salama`) ส่วนนี้สำหรับคนที่แก้โค้ดของ salama เอง
 
-ต้องมี: Rust (https://rustup.rs), Python 3.14 (หรือ 3.14t), `uv` หรือ `pip`
+ต้องมี: Rust (https://rustup.rs), Python 3.12 ขึ้นไป (หรือ 3.14t), `uv` หรือ `pip`
 
 ```powershell
 cd D:\projects\api-language\prototype
