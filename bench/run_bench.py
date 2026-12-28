@@ -10,8 +10,12 @@ On other systems pinning is skipped; results are then noisier.
 Servers compared:
   fastapi-uvicorn : FastAPI + uvicorn (uvloop, httptools), N worker processes
   fastapi-granian : FastAPI + Granian (Rust server), N worker processes
-  salama            : Salama, 1 process, N Rust threads
-  salama-workers    : Salama, N processes x 1 Rust thread (for Python with the GIL)
+  salama          : Salama, 1 process, N Rust threads
+  salama-workers  : Salama, N processes x 1 Rust thread (for Python with the GIL)
+  NAME:old        : the same, run with --old-python (another virtualenv, to compare two versions)
+
+--rounds 3 measures everything three times, one server after the other in every round, and keeps the
+median, so that a slow moment of the machine does not hit one server only.
 
 Set BENCH_MIDDLEWARE=cors|python to measure middleware cost (both frameworks).
 """
@@ -24,6 +28,7 @@ import os
 import platform
 import shutil
 import socket
+import statistics
 import subprocess
 import tempfile
 import sys
@@ -112,11 +117,20 @@ def run_oha(method: str, url: str, body: str | None, duration: int, conns: int, 
     }
 
 
+def median(runs: list[dict]) -> dict:
+    """The median of each number over the rounds, with the lowest and highest speed."""
+    out = {k: statistics.median(r[k] for r in runs) if isinstance(v, (int, float)) else v for k, v in runs[0].items()}
+    return {**out, "ok_ratio": min(r["ok_ratio"] for r in runs),
+            "rps_min": min(r["rps"] for r in runs), "rps_max": max(r["rps"] for r in runs)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--cores", type=int, default=2, help="CPU cores (and workers/threads) for the server")
     ap.add_argument("--duration", type=int, default=10)
+    ap.add_argument("--rounds", type=int, default=1, help="measure this many times and keep the median")
+    ap.add_argument("--old-python", default=None, help="Python for the servers named NAME:old")
     ap.add_argument("--conns", type=int, default=64)
     ap.add_argument("--servers", default="fastapi-uvicorn,fastapi-granian,salama")
     ap.add_argument("--scenarios", default="", help="comma-separated subset of scenario names")
@@ -124,6 +138,10 @@ def main() -> None:
     ap.add_argument("--out", default=str(HERE / "results.json"))
     args = ap.parse_args()
     args.python = str(Path(args.python).absolute())
+    if args.old_python:
+        args.old_python = str(Path(args.old_python).absolute())
+    elif ":old" in args.servers:
+        ap.error("a server named NAME:old needs --old-python")
 
     ncpu = os.cpu_count() or 1
     linux = platform.system() == "Linux"
@@ -135,9 +153,11 @@ def main() -> None:
     print(f"middleware={os.environ.get('BENCH_MIDDLEWARE', 'none')} python={py_ver} cores={args.cores} client_cpus={client_cpus} conns={args.conns} duration={args.duration}s pinned={bool(server_cpus)}")
 
     results = []
-    for i, name in enumerate(args.servers.split(",")):
+    servers = args.servers.split(",")
+    for i, name in enumerate(servers * args.rounds):
         port = 8100 + i
-        cmd, env = server_cmd(name, args.python, port, args.cores, py_ver)
+        kind, _, old = name.partition(":")
+        cmd, env = server_cmd(kind, args.old_python if old else args.python, port, args.cores, py_ver)
         # server output goes to a file: an unread pipe can fill up and block the server
         log = tempfile.TemporaryFile()
         proc = subprocess.Popen(pin(cmd, server_cpus), env=env, cwd=HERE, start_new_session=linux,
@@ -171,10 +191,15 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    if args.rounds > 1:
+        results = [median([r for r in results if (r["server"], r["scenario"]) == (name, scen)])
+                   for name in servers for scen, *_ in scenarios]
     Path(args.out).write_text(json.dumps({"python": py_ver, "cores": args.cores, "conns": args.conns,
-                                          "duration": args.duration, "results": results}, indent=2))
+                                          "duration": args.duration, "rounds": args.rounds,
+                                          "results": results}, indent=2))
 
     # Summary table relative to FastAPI + uvicorn
+
     print("\n| scenario | " + " | ".join(args.servers.split(",")) + " |")
     print("|---|" + "---|" * len(args.servers.split(",")))
     for scen, *_ in scenarios:

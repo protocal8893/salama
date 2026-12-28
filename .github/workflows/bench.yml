@@ -1,0 +1,76 @@
+# Compare the speed of the released salama with FastAPI, on a Linux machine of GitHub (4 CPUs).
+#
+# Runs when this file changes on main, or by hand (Actions > bench > Run workflow). The numbers are in the
+# summary of the run. Only compare numbers of one job: every job gets a machine of its own.
+name: bench
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bench.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SALAMA: "0.0.14"  # measured version
+  OLD: "0.0.1"      # first release, to see what later features cost
+
+jobs:
+  bench:
+    name: bench ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.14+gil", salama: salama-workers }          # one process per CPU: the default with the GIL
+          - { python: "3.14+freethreaded", salama: salama }        # one process, many threads
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Install
+        run: |
+          set -e
+          uv python install 3.14 3.14t
+          for v in new old; do uv venv -p "${{ matrix.python }}" ".venv-$v"; done
+          uv pip install -p .venv-new --only-binary :all: "salama==$SALAMA" fastapi uvicorn uvloop httptools granian pydantic asyncpg
+          uv pip install -p .venv-old --only-binary :all: "salama==$OLD" uvloop pydantic asyncpg
+          sudo curl -fsSL -o /usr/local/bin/oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
+          sudo chmod +x /usr/local/bin/oha
+          uv pip list -p .venv-new
+          oha --version; lscpu | grep -E "Model name|^CPU\(s\)|Thread"
+      - name: Start Postgres on CPU 3
+        run: |
+          set -e
+          sudo systemctl start postgresql
+          sudo -u postgres psql -q -v ON_ERROR_STOP=1 < bench/setup_db.sql
+          sudo taskset -acp 3 "$(sudo sh -c 'head -1 /var/lib/postgresql/*/main/postmaster.pid')" > /dev/null
+      # the server has CPUs 0 and 1, oha the others; with a database oha has CPU 2 and Postgres CPU 3
+      - name: Without a database
+        run: >
+          .venv-new/bin/python bench/run_bench.py --python .venv-new/bin/python --old-python .venv-old/bin/python
+          --rounds 3 --duration 6 --servers fastapi-uvicorn,fastapi-granian,${{ matrix.salama }},${{ matrix.salama }}:old
+          --scenarios plaintext,json,path+query,body-validation --out plain.json
+      - name: With Postgres
+        run: >
+          .venv-new/bin/python bench/run_bench.py --python .venv-new/bin/python --old-python .venv-old/bin/python
+          --rounds 3 --duration 6 --servers fastapi-uvicorn,fastapi-granian,${{ matrix.salama }},${{ matrix.salama }}:old
+          --scenarios db-single-row,db-20-rows --client-cpus 2 --out db.json
+      - name: With one Python middleware
+        env:
+          BENCH_MIDDLEWARE: python
+        run: >
+          .venv-new/bin/python bench/run_bench.py --python .venv-new/bin/python
+          --rounds 3 --duration 6 --servers fastapi-uvicorn,${{ matrix.salama }}
+          --scenarios json --out middleware.json
+      - name: Summary
+        if: always()
+        run: python3 bench/summary.py plain.json db.json middleware.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-${{ matrix.python }}
+          path: "*.json"
