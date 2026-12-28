@@ -92,14 +92,14 @@ Not available yet: HTTP/2 and TLS (put nginx or Caddy in front), and mounting an
 
 Requests per second, higher is better:
 
-| Test | FastAPI + uvicorn | salama 0.0.15 | Faster | Slowest 1%: FastAPI | Slowest 1%: salama |
+| Test | FastAPI + uvicorn | salama 0.0.16 | Faster | Slowest 1%: FastAPI | Slowest 1%: salama |
 |---|---:|---:|---:|---:|---:|
-| Postgres, one row | 10,242 | 15,509 | 1.5× | 9.2 ms | 7.7 ms |
-| Postgres, 20 rows | 8,230 | 10,652 | 1.3× | 12.5 ms | 13.5 ms |
-| JSON body with a Pydantic model | 21,995 | 149,767 | 6.8× | 5.6 ms | 0.8 ms |
-| Path and query parameters | 23,501 | 227,155 | 9.7× | 5.3 ms | 0.4 ms |
-| JSON | 31,489 | 265,204 | 8.4× | 3.9 ms | 0.3 ms |
-| JSON, with one Python middleware | 11,955 | 48,534 | 4.1× | 6.2 ms | 2.7 ms |
+| Postgres, one row | 7,498 | 13,753 | 1.8× | 10.8 ms | 8.3 ms |
+| Postgres, 20 rows | 6,487 | 9,694 | 1.5× | 13.4 ms | 12.7 ms |
+| JSON body with a Pydantic model | 11,948 | 90,373 | 7.6× | 10.2 ms | 0.9 ms |
+| Path and query parameters | 12,842 | 115,410 | 9.0× | 9.5 ms | 0.7 ms |
+| JSON | 17,108 | 139,278 | 8.1× | 6.9 ms | 0.6 ms |
+| JSON, with one Python middleware | 7,911 | 31,058 | 3.9× | 8.9 ms | 3.0 ms |
 
 Python 3.14 with the GIL, 2 CPUs and 2 worker processes for each server, 64 connections, asyncpg for Postgres, median of
 3 x 6 seconds, on a Linux machine of GitHub (28 December 2026). "Slowest 1%" is the time that 99% of the requests stay under.
@@ -108,14 +108,14 @@ How to read this:
 
 - **The Postgres rows are closest to a real app.** The more time your own code and queries take, the smaller the
   difference. With a slow query every framework is equally slow.
-- **The lead depends on the machine.** On a slower one, salama 0.0.14 was 1.8× as fast with one row and 1.5× with 20.
+- **The lead depends on the machine.** On a faster one, salama 0.0.15 was 1.5× as fast with one row and 1.3× with 20.
 - **The other rows show what the framework itself costs,** with handlers that do almost nothing.
-- **Python middleware costs a lot:** here about 80% of the requests per second in salama, and 60% in FastAPI.
+- **Python middleware costs a lot:** here about 80% of the requests per second in salama, and 55% in FastAPI.
 - These are our own measurements, so measure your own app too.
 
 The [script](https://github.com/protocal8893/salama/blob/main/.github/workflows/bench.yml) runs on GitHub, so you can repeat
 it in a fork. All results, also for 3.14t and Granian, are in
-[`bench/`](https://github.com/protocal8893/salama/blob/main/bench/results-github-0.0.15.md).
+[`bench/`](https://github.com/protocal8893/salama/blob/main/bench/results-github-0.0.16.md).
 
 ## Guides
 
