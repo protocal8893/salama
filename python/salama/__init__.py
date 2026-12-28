@@ -1800,13 +1800,19 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
     if force_json:
         response_class = None  # JSON is what happens anyway, except for a str
     dump = {"mode": "json", "by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}, **meta["fields"]}
+    # a plain JSON answer: pydantic writes the text itself (middleware sees it as RawJSON)
+    straight = status_code == 200 and response_class is None and response_param is None and not force_json
+    dump_json = {k: v for k, v in dump.items() if k != "mode"}
 
     def finish(out: Any, values: dict) -> Any:
         resp = values[response_param] if response_param is not None else None
         if not isinstance(out, (Response, StreamingResponse, ProxyStream)):
             if adapter is not None:
                 try:
-                    out = adapter.dump_python(adapter.validate_python(out, from_attributes=True), **dump)
+                    out = adapter.validate_python(out, from_attributes=True)
+                    if straight and not isinstance(out, (str, bytes)):  # those are not sent as JSON
+                        return RawJSON(adapter.dump_json(out, **dump_json))
+                    out = adapter.dump_python(out, **dump)
                 except ValueError as e:
                     raise RuntimeError(f"{name}() returned something that does not match its response_model "
                                        f"(or `->` annotation): {e}") from None

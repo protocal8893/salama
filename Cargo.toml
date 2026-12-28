@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bytes = "1.12.2"
+itoa = "1"
 flate2 = "1"
 sha1_smol = "1"
 base64 = "0.22"
@@ -37,6 +38,9 @@ fast_image_resize = "6.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+pyo3-build-config = "0.30"
 
 [lib]
 name = "salama_core"

@@ -125,6 +125,8 @@ struct Param {
     header_key: String,
     /// `Body(embed=True)`: a key of the body even when it is the only body parameter
     embed: bool,
+    /// a later body parameter reads the same key, so this one must leave the value there
+    shared: bool,
     source: Source,
     kind: Kind,
     required: bool,
@@ -134,6 +136,8 @@ struct Param {
 struct Route {
     /// how long a `def` handler takes: decides if it runs in place (see SyncMode::Auto)
     cost: stall::Cost,
+    /// argument names as a tuple of interned str, for a vectorcall
+    kwnames: Py<PyTuple>,
     path: String,
     handler: Py<PyAny>,
     is_async: bool,
@@ -987,11 +991,17 @@ fn build_app(
                 header_key: wire.to_ascii_lowercase().replace('-', "_"),
                 wire,
                 embed: pt.len() > 6 && pt.get_item(6)?.extract()?,
+                shared: false,
                 source,
                 kind: parse_kind(&pt.get_item(2)?)?,
                 required: pt.get_item(3)?.extract()?,
                 default: if default.is_none() { None } else { Some(default.unbind()) },
             });
+        }
+        for i in 0..params.len() {
+            let p = &params[i];
+            let shared = p.source == Source::Body && params[i + 1..].iter().any(|q| q.source == Source::Body && q.wire == p.wire);
+            params[i].shared = shared;
         }
         let has = |s: Source| params.iter().any(|p| p.source == s);
         let is_async: bool = t.get_item(4)?.extract()?;
@@ -1012,8 +1022,11 @@ fn build_app(
         if is_async && app.loops.is_empty() {
             return Err(PyValueError::new_err("async handler registered but no event loops given"));
         }
+        let names: Vec<_> = params.iter().map(|p: &Param| PyString::intern(py, &p.name)).collect();
+        let kwnames = PyTuple::new(py, names)?.unbind();
         let route = Route {
             cost: stall::Cost::new(),
+            kwnames,
             path: path.clone(),
             is_async,
             needs_query: has(Source::Query),
@@ -1821,7 +1834,7 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
         out.extend_from_slice(if b.is_true() { b"true" } else { b"false" });
     } else if let Ok(i) = obj.cast::<PyInt>() {
         match i.extract::<i64>() {
-            Ok(v) => out.extend_from_slice(itoa_fmt(v).as_bytes()),
+            Ok(v) => out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes()),
             Err(_) => out.extend_from_slice(i.str()?.to_str()?.as_bytes()),
         }
     } else if let Ok(f) = obj.cast::<PyFloat>() {
@@ -1834,26 +1847,9 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
     } else if let Ok(s) = obj.cast::<PyString>() {
         serde_json::to_writer(&mut *out, s.to_str()?).map_err(to_pyerr)?;
     } else if let Ok(d) = obj.cast::<PyDict>() {
-        out.push(b'{');
-        for (n, (k, v)) in d.iter().enumerate() {
-            if n > 0 {
-                out.push(b',');
-            }
-            let key = k.str()?;
-            serde_json::to_writer(&mut *out, key.to_str()?).map_err(to_pyerr)?;
-            out.push(b':');
-            write_json(&v, out, depth + 1)?;
-        }
-        out.push(b'}');
+        write_dict(d, out, depth)?;
     } else if let Ok(l) = obj.cast::<PyList>() {
-        out.push(b'[');
-        for (n, v) in l.iter().enumerate() {
-            if n > 0 {
-                out.push(b',');
-            }
-            write_json(&v, out, depth + 1)?;
-        }
-        out.push(b']');
+        write_list(l, out, depth)?;
     } else if let Ok(t) = obj.cast::<PyTuple>() {
         out.push(b'[');
         for (n, v) in t.iter().enumerate() {
@@ -1908,6 +1904,121 @@ fn write_json(obj: &Bound<'_, PyAny>, out: &mut Vec<u8>, depth: u32) -> PyResult
     Ok(())
 }
 
+/// Write a str, int, float, bool or None of exactly that type; false: it is something else.
+/// Runs no Python code and takes no lock, so a borrowed reference is enough.
+unsafe fn write_leaf(o: *mut pyo3::ffi::PyObject, out: &mut Vec<u8>) -> bool {
+    use pyo3::ffi;
+    unsafe {
+        let t = ffi::Py_TYPE(o);
+        if t == &raw mut ffi::PyUnicode_Type {
+            // Free-threaded: asking for the UTF-8 of a str that is not ASCII may wait for a lock, and
+            // so let go of the dict's. ASCII text follows its header; anything else goes the slow way.
+            #[cfg(Py_GIL_DISABLED)]
+            if ffi::PyUnicode_DATA(o).cast::<u8>().offset_from(o.cast::<u8>()) != size_of::<ffi::PyASCIIObject>() as isize {
+                return false;
+            }
+            let mut n = 0;
+            let p = ffi::PyUnicode_AsUTF8AndSize(o, &mut n);
+            if p.is_null() {
+                ffi::PyErr_Clear(); // a lone surrogate: the slow way reports it
+                return false;
+            }
+            let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(p.cast::<u8>(), n as usize));
+            serde_json::to_writer(&mut *out, s).is_ok()
+        } else if t == &raw mut ffi::PyLong_Type {
+            let mut over = 0;
+            let v = ffi::PyLong_AsLongLongAndOverflow(o, &mut over);
+            if over != 0 {
+                return false;
+            }
+            out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
+            true
+        } else if t == &raw mut ffi::PyFloat_Type {
+            let v = ffi::PyFloat_AS_DOUBLE(o);
+            if v.is_finite() { serde_json::to_writer(&mut *out, &v).is_ok() } else { out.extend_from_slice(b"null"); true }
+        } else if o == ffi::Py_None() {
+            out.extend_from_slice(b"null");
+            true
+        } else if o == ffi::Py_True() {
+            out.extend_from_slice(b"true");
+            true
+        } else if o == ffi::Py_False() {
+            out.extend_from_slice(b"false");
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// One lock for the whole dict instead of one (and two reference counts) per item: on
+/// free-threaded Python threads that send the same dict fought over those.
+fn write_dict(d: &Bound<'_, PyDict>, out: &mut Vec<u8>, depth: u32) -> PyResult<()> {
+    use pyo3::ffi;
+    let py = d.py();
+    out.push(b'{');
+    pyo3::sync::critical_section::with_critical_section(d, || -> PyResult<()> {
+        let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+        let len = d.len();
+        let mut first = true;
+        // SAFETY: the dict is locked. Leaves are written from borrowed references; anything that may
+        // run Python (and so release the lock) gets references of its own first.
+        unsafe {
+            while ffi::PyDict_Next(d.as_ptr(), &mut pos, &mut k, &mut v) != 0 {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                if ffi::Py_TYPE(k) == &raw mut ffi::PyUnicode_Type && write_leaf(k, out) {
+                    out.push(b':');
+                    if write_leaf(v, out) {
+                        continue;
+                    }
+                    let v = Bound::from_borrowed_ptr(py, v);
+                    write_json(&v, out, depth + 1)?;
+                } else {
+                    let (k, v) = (Bound::from_borrowed_ptr(py, k), Bound::from_borrowed_ptr(py, v));
+                    serde_json::to_writer(&mut *out, k.str()?.to_str()?).map_err(to_pyerr)?;
+                    out.push(b':');
+                    write_json(&v, out, depth + 1)?;
+                }
+                if d.len() != len {
+                    return Err(PyRuntimeError::new_err("dictionary changed size during iteration"));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    out.push(b'}');
+    Ok(())
+}
+
+fn write_list(l: &Bound<'_, PyList>, out: &mut Vec<u8>, depth: u32) -> PyResult<()> {
+    use pyo3::ffi;
+    let py = l.py();
+    out.push(b'[');
+    pyo3::sync::critical_section::with_critical_section(l, || -> PyResult<()> {
+        let mut i = 0;
+        // SAFETY: as in write_dict; the length is read again for every item
+        unsafe {
+            while i < ffi::PyList_GET_SIZE(l.as_ptr()) {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let v = ffi::PyList_GET_ITEM(l.as_ptr(), i);
+                if !write_leaf(v, out) {
+                    let v = Bound::from_borrowed_ptr(py, v);
+                    write_json(&v, out, depth + 1)?;
+                }
+                i += 1;
+            }
+        }
+        Ok(())
+    })?;
+    out.push(b']');
+    Ok(())
+}
+
 /// salama._encode(obj)
 fn py_encode<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     static F: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
@@ -1931,10 +2042,6 @@ fn needs_dump(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     let v: bool = obj.py().import("salama")?.getattr("_needs_dump")?.call1((&ty,))?.extract()?;
     SEEN.with(|m| m.borrow_mut().insert(key, (ty.into_any().unbind(), v)));
     Ok(v)
-}
-
-fn itoa_fmt(v: i64) -> String {
-    v.to_string()
 }
 
 fn to_pyerr(e: serde_json::Error) -> PyErr {
@@ -2214,7 +2321,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
         Bytes::new()
     };
     let mut bad_json = None;
-    let body: Option<Value> = if route.needs_body {
+    let mut body: Option<Value> = if route.needs_body {
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) => Some(v),
             Err(_) if bytes.is_empty() => None, // no body: each parameter is missing or has its default
@@ -2284,7 +2391,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             }
             Source::Body => {
                 // single body param = whole body (FastAPI default); several = embedded by name
-                let v = body.as_ref().and_then(|b| if embedded { b.get(&p.wire) } else { Some(b) });
+                let v = body.as_mut().and_then(|b| if embedded { b.get_mut(&p.wire) } else { Some(b) });
                 match v {
                     // `null` for a whole optional body is the same as no body
                     Some(Value::Null) if !embedded && !p.required => None,
@@ -2295,7 +2402,13 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
                         }
                         let before = errs.len();
                         validate_json(&p.kind, v, &mut loc, &mut errs);
-                        Some(if errs.len() == before { Ok(v.clone()) } else { Err(verr("", "")) })
+                        Some(if errs.len() > before {
+                            Err(verr("", ""))
+                        } else if p.shared {
+                            Ok(v.clone())
+                        } else {
+                            Ok(v.take())
+                        })
                     }
                     None => None,
                 }
@@ -2379,9 +2492,10 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     }
     let run = |values: &[_], req_data: Option<&Arc<ReqData>>| {
         Python::attach(|py| -> PyResult<Resp> {
-            let kwargs = build_kwargs(py, route, values, req_data)?;
+            let args = build_args(py, route, values, req_data)?;
             let timer = stall::Timer::start(); // after waiting for the GIL
-            let r = route.handler.bind(py).call((), Some(&kwargs)).and_then(|out| encode_result(&out));
+            let out = call_named(py, route, &args);
+            let r = out.and_then(|out| encode_result(&out));
             route.cost.record(timer);
             r
         })
@@ -2849,13 +2963,13 @@ async fn handle_top(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, I
     })
 }
 
-fn build_kwargs<'py>(
+fn build_args<'py>(
     py: Python<'py>,
     route: &Route,
     values: &[Val],
     req: Option<&Arc<ReqData>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let kwargs = PyDict::new(py);
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut args: Vec<Bound<'py, PyAny>> = Vec::with_capacity(route.params.len());
     let mut request: Option<Py<PyRequest>> = None;
     for (p, v) in route.params.iter().zip(values) {
         match v {
@@ -2864,29 +2978,46 @@ fn build_kwargs<'py>(
                     Some(r) => r.clone_ref(py),
                     None => request.insert(Py::new(py, PyRequest::new(req.unwrap().clone()))?).clone_ref(py),
                 };
-                kwargs.set_item(&p.name, r)?
+                args.push(r.into_bound(py).into_any())
             }
-            Val::Part(part) => kwargs.set_item(&p.name, form::to_py(py, &p.kind, part)?)?,
+            Val::Part(part) => args.push(form::to_py(py, &p.kind, part)?),
             Val::Parts(parts) => {
                 let l = PyList::empty(py);
                 for part in parts {
                     l.append(form::to_py(py, &p.kind, part)?)?;
                 }
-                kwargs.set_item(&p.name, l)?;
+                args.push(l.into_any());
             }
             Val::Form(f) => {
                 if let Kind::FormAll(class) = &p.kind {
-                    kwargs.set_item(&p.name, form::all_to_py(py, class.bind(py), f)?)?;
+                    args.push(form::all_to_py(py, class.bind(py), f)?);
                 }
             }
-            Val::Json(j) => kwargs.set_item(&p.name, typed_to_py(py, &p.kind, j)?)?,
+            Val::Json(j) => args.push(typed_to_py(py, &p.kind, j)?),
             Val::Missing => match &p.default {
-                Some(d) => kwargs.set_item(&p.name, d.bind(py))?,
-                None => kwargs.set_item(&p.name, py.None())?,
+                Some(d) => args.push(d.bind(py).clone()),
+                None => args.push(py.None().into_bound(py)),
             },
         }
     }
-    Ok(kwargs)
+    Ok(args)
+}
+
+/// handler(name=value, ...) without building a dict.
+fn call_named<'py>(py: Python<'py>, route: &Route, args: &[Bound<'py, PyAny>]) -> PyResult<Bound<'py, PyAny>> {
+    if args.len() != route.params.len() {
+        return Err(PyRuntimeError::new_err("wrong number of arguments"));
+    }
+    // SAFETY: Bound is a transparent PyObject*; as many values as names; both live during the call
+    unsafe {
+        let ptr = pyo3::ffi::PyObject_Vectorcall(
+            route.handler.as_ptr(),
+            args.as_ptr().cast::<*mut pyo3::ffi::PyObject>(),
+            0,
+            if args.is_empty() { std::ptr::null_mut() } else { route.kwnames.as_ptr() },
+        );
+        Bound::from_owned_ptr_or_err(py, ptr)
+    }
 }
 
 fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
@@ -3098,7 +3229,7 @@ impl LoopQueue {
         let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
         for Job { app, route_ix, values, req, tx } in jobs {
             let route = &app.routes[route_ix];
-            let coro = build_kwargs(py, route, &values, req.as_ref()).and_then(|kwargs| route.handler.bind(py).call((), Some(&kwargs)));
+            let coro = build_args(py, route, &values, req.as_ref()).and_then(|args| call_named(py, route, &args));
             let coro = match coro {
                 Ok(c) => c,
                 Err(e) => {

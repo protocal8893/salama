@@ -179,6 +179,16 @@ def raw(data: dict):
     return {"keys": sorted(data)}
 
 
+@app.post("/same-key")
+def same_key(a: dict = Body(alias="k"), b: dict = Body(alias="k"), n: int = Body(1)):
+    return [a, b, n]
+
+
+@app.post("/same-key-async")
+async def same_key_async(a: list[int] = Body(alias="k"), b: list[int] = Body(alias="k")):
+    return [a, b]
+
+
 @app.post("/embed")
 def embed(name: str = Body(embed=True), n: int = Body(1)):
     return {"name": name, "n": n}

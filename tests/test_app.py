@@ -1041,6 +1041,10 @@ def port_tests(check) -> None:
               [{"keys": ["a", "b"]}, [("dict_type", ["body"])]])
         check("port: Body(embed=True)", [c.post("/embed", json={"name": "z"}).json(), problems(c.post("/embed", json={}))],
               [{"name": "z", "n": 1}, [("missing", ["body", "name"])]])
+        check("port: two body parameters with the same alias",
+              [c.post("/same-key", json={"k": {"x": [1]}, "n": 2}).json(), c.post("/same-key-async", json={"k": [1, 2]}).json(),
+               problems(c.post("/same-key", json={"k": 1}))],
+              [[{"x": [1]}, {"x": [1]}, 2], [[1, 2], [1, 2]], [("dict_type", ["body", "k"])] * 2])
         check("port: optional body", [c.post("/optional").json(), c.post("/optional", json={"title": "t"}).json()],
               [{"got": False}, {"got": True}])
         u = "12345678-1234-5678-1234-567812345678"
