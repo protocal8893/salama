@@ -115,6 +115,8 @@ struct Model {
     /// Python callable that turns the validated dict into the user's type
     /// (dataclass(**d), BaseModel.model_construct(**d)); None = plain dict.
     factory: Option<Py<PyAny>>,
+    /// pydantic: `(bytes) -> instance`, strict; an error only means "let Rust look at it"
+    parse: Option<Py<PyAny>>,
 }
 
 struct Param {
@@ -146,6 +148,8 @@ struct Route {
     /// some query param is a list (`?tag=a&tag=b`): collect every value, not just the first
     needs_query_multi: bool,
     needs_body: bool,
+    /// the only body parameter, when pydantic can parse it alone
+    parse_body: Option<usize>,
     needs_form: bool,
     needs_headers: bool,
     needs_request: bool,
@@ -793,7 +797,8 @@ fn parse_kind(spec: &Bound<'_, PyAny>) -> PyResult<Kind> {
             }
             let factory = t.get_item(2)?;
             let factory = if factory.is_none() { None } else { Some(factory.unbind()) };
-            Ok(Kind::Model(Arc::new(Model { fields, factory })))
+            let parse = if t.len() > 3 && !t.get_item(3)?.is_none() { Some(t.get_item(3)?.unbind()) } else { None };
+            Ok(Kind::Model(Arc::new(Model { fields, factory, parse })))
         }
         "iso" => Ok(Kind::Iso(Arc::new(IsoKind {
             date_only: t.get_item(1)?.extract::<String>()? == "date",
@@ -1022,6 +1027,11 @@ fn build_app(
         if is_async && app.loops.is_empty() {
             return Err(PyValueError::new_err("async handler registered but no event loops given"));
         }
+        let bodies: Vec<usize> = (0..params.len()).filter(|i| params[*i].source == Source::Body).collect();
+        let parse_body = match bodies[..] {
+            [i] if !params[i].embed && matches!(&params[i].kind, Kind::Model(m) if m.parse.is_some()) => Some(i),
+            _ => None,
+        };
         let names: Vec<_> = params.iter().map(|p: &Param| PyString::intern(py, &p.name)).collect();
         let kwnames = PyTuple::new(py, names)?.unbind();
         let route = Route {
@@ -1032,6 +1042,7 @@ fn build_app(
             needs_query: has(Source::Query),
             needs_query_multi: params.iter().any(|p| p.source == Source::Query && is_list(&p.kind)),
             needs_body: has(Source::Body),
+            parse_body,
             needs_form: has(Source::Form),
             needs_headers: has(Source::Header) || has(Source::Cookie),
             needs_request: has(Source::Request),
@@ -1062,6 +1073,10 @@ fn build_app(
 
 /// A param value after validation, still in Rust.
 enum Val {
+    /// the request body, for pydantic to parse once the GIL is held (see `parse_raw`)
+    Raw(Bytes),
+    /// what pydantic made of it
+    Py(Py<PyAny>),
     Json(Value),
     /// form fields that are files (or go to pydantic as they are)
     Part(form::Part),
@@ -1072,6 +1087,7 @@ enum Val {
 }
 
 /// Everything about the request a `salama.Request` object can expose.
+#[derive(Clone)]
 struct ReqData {
     method: String,
     path: String,
@@ -1090,6 +1106,7 @@ struct ReqData {
     missed: Option<String>,
 }
 
+#[derive(Clone)]
 enum Problem {
     /// 404, or 405 with the methods that would work
     NoRoute(Option<String>),
@@ -2251,7 +2268,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     let mut route_ix = route_ix;
     let mut route = &app.routes[route_ix];
     // WebSocket: check the handshake now; the handler decides (accept) later
-    let ws_up = match &route.ws {
+    let mut ws_up = match &route.ws {
         Some(cfg) => match ws::check_request(&req, cfg, app.limits.max_connections) {
             Ok(key) => Some((key, hyper::upgrade::on(&mut req))),
             Err(r) => return Ok(r),
@@ -2320,23 +2337,10 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         Bytes::new()
     };
-    let mut bad_json = None;
-    let mut body: Option<Value> = if route.needs_body {
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) => Some(v),
-            Err(_) if bytes.is_empty() => None, // no body: each parameter is missing or has its default
-            Err(e) => {
-                bad_json = Some(ValidationError {
-                    loc: vec!["body".into(), Loc::Index(json_error_at(&bytes, &e))],
-                    err: verr("json_invalid", format!("JSON decode error: {e}")),
-                    input: None,
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // One pydantic model is the whole body: pydantic parses, checks and builds it in one go, where the
+    // handler is called. When it refuses, Rust finds out why (and writes the 422).
+    let raw_body = route.parse_body.is_some() && !bytes.is_empty() && plain_numbers(&bytes);
+    let (mut body, bad_json) = if route.needs_body && !raw_body { read_json(&bytes) } else { (None, None) };
 
     let form = if route.needs_form {
         match form::parse(&form_type, &bytes) {
@@ -2354,6 +2358,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     errs.extend(bad_json);
     let embedded = route.params.iter().filter(|p| p.source == Source::Body).count() > 1
         || route.params.iter().any(|p| p.embed);
+    let mut before_raw = 0; // errors found before the parameter of `raw_body`
     for p in &route.params {
         let raw: Option<Result<Value, VErr>> = match p.source {
             Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| coerce_str(&p.kind, v)),
@@ -2388,6 +2393,11 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
                     Some(Err(e)) => Some(Err(e)),
                     None => None,
                 }
+            }
+            Source::Body if raw_body => {
+                before_raw = errs.len();
+                values.push(Val::Raw(bytes.clone()));
+                continue;
             }
             Source::Body => {
                 // single body param = whole body (FastAPI default); several = embedded by name
@@ -2448,6 +2458,13 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             None => values.push(Val::Missing),
         }
     }
+    if let (Some(ix), true) = (route.parse_body.filter(|_| raw_body), !errs.is_empty()) {
+        // the 422 also tells what is wrong with the body
+        let (_, more) = check_body(&route.params[ix], &bytes);
+        let at = if more.first().is_some_and(|e| e.err.0 == "json_invalid") { 0 } else { before_raw };
+        errs.splice(at..at, more);
+    }
+    let raw_body = raw_body && errs.is_empty();
     if !errs.is_empty() {
         let Some(ix) = app.fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
         problem = Some(Problem::Invalid(error_list(errs)));
@@ -2457,8 +2474,8 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
         values = vec![Val::Request];
     }
 
-    let ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
-    let req_data = if route.needs_request {
+    let mut ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
+    let mut data = if route.needs_request || raw_body && app.fallback.is_some() {
         Some(Arc::new(ReqData {
             method,
             path: if root.is_empty() { path } else { root.clone() + &path },
@@ -2476,40 +2493,112 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         None
     };
-    let req_data = req_data.as_ref();
 
-    // Python only runs the handler and hands back its result.
-    if route.is_async {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
-        let ws_parts = ws_conn.map(|(_, pending)| pending).zip(ws_up);
-        let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
-        LoopQueue::push(&app.loops[i], Job { app: app.clone(), route_ix, values, req: req_data.cloned(), tx });
-        if let Some((pending, (key, on_upgrade))) = ws_parts {
-            return Ok(ws::handshake(pending, key, on_upgrade, rx).await);
+    // Python only runs the handler and hands back its result. A second round only if pydantic refused
+    // the body.
+    loop {
+        let req_data = data.as_ref().filter(|_| route.needs_request);
+        let refused = if route.is_async {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
+            let ws_parts = ws_conn.take().map(|(_, pending)| pending).zip(ws_up.take());
+            let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
+            let values = std::mem::take(&mut values);
+            LoopQueue::push(&app.loops[i], Job { app: app.clone(), route_ix, values, req: req_data.cloned(), tx });
+            if let Some((pending, (key, on_upgrade))) = ws_parts {
+                return Ok(ws::handshake(pending, key, on_upgrade, rx).await);
+            }
+            let r = rx.await.unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+            match r.extensions().get::<Arc<Refused>>().and_then(|r| r.0.lock().unwrap().take()) {
+                Some(values) => values,
+                None => return Ok(settle(r).await),
+            }
+        } else {
+            let run = |values: &mut Vec<Val>, req_data: Option<&Arc<ReqData>>| {
+                Python::attach(|py| -> PyResult<Option<Resp>> {
+                    if !parse_raw(py, route, values) {
+                        return Ok(None);
+                    }
+                    let args = build_args(py, route, values, req_data)?;
+                    let timer = stall::Timer::start(); // after waiting for the GIL
+                    let out = call_named(py, route, &args);
+                    let r = out.and_then(|out| encode_result(&out));
+                    route.cost.record(timer);
+                    r.map(Some)
+                })
+            };
+            let result = match *SYNC_MODE {
+                SyncMode::Inline => run(&mut values, req_data),
+                SyncMode::BlockInPlace => tokio::task::block_in_place(|| run(&mut values, req_data)),
+                SyncMode::Auto => app.watch.run(&route.cost, || run(&mut values, req_data)),
+            };
+            match result {
+                Ok(None) => std::mem::take(&mut values),
+                Ok(Some(r)) => return Ok(settle(r).await),
+                Err(e) => return Ok(Python::attach(|py| error_response(py, e))),
+            }
+        };
+        values = refused;
+        let Some(ix) = route.parse_body else { unreachable!("only a body can be refused") };
+        let Val::Raw(bytes) = &values[ix] else { unreachable!("only a body can be refused") };
+        let (value, errs) = check_body(&route.params[ix], bytes);
+        if errs.is_empty() {
+            values[ix] = value; // Rust is less strict in this case
+            continue;
         }
-        let r = rx.await.unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
-        return Ok(settle(r).await);
+        let Some(ix) = app.fallback else { return Ok(validation_response(errs)) };
+        let mut d = (**data.as_ref().unwrap()).clone();
+        d.problem = Some(Problem::Invalid(error_list(errs)));
+        d.missed = Some(route.path.clone());
+        data = Some(Arc::new(d));
+        route_ix = ix;
+        route = &app.routes[ix];
+        values = vec![Val::Request];
     }
-    let run = |values: &[_], req_data: Option<&Arc<ReqData>>| {
-        Python::attach(|py| -> PyResult<Resp> {
-            let args = build_args(py, route, values, req_data)?;
-            let timer = stall::Timer::start(); // after waiting for the GIL
-            let out = call_named(py, route, &args);
-            let r = out.and_then(|out| encode_result(&out));
-            route.cost.record(timer);
-            r
-        })
-    };
-    let result = match *SYNC_MODE {
-        SyncMode::Inline => run(&values, req_data),
-        SyncMode::BlockInPlace => tokio::task::block_in_place(|| run(&values, req_data)),
-        SyncMode::Auto => app.watch.run(&route.cost, || run(&values, req_data)),
-    };
-    Ok(match result {
-        Ok(r) => settle(r).await,
-        Err(e) => Python::attach(|py| error_response(py, e)),
-    })
 }
+
+/// The body as JSON, or what is wrong with it. Neither: there is no body.
+fn read_json(bytes: &[u8]) -> (Option<Value>, Option<ValidationError>) {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(v) => (Some(v), None),
+        Err(_) if bytes.is_empty() => (None, None), // each parameter is missing or has its default
+        Err(e) => {
+            let loc = vec!["body".into(), Loc::Index(json_error_at(bytes, &e))];
+            (None, Some(ValidationError { loc, err: verr("json_invalid", format!("JSON decode error: {e}")), input: None }))
+        }
+    }
+}
+
+/// What Rust makes of a body that is the single parameter `p` (Route::parse_body).
+fn check_body(p: &Param, bytes: &[u8]) -> (Val, Vec<ValidationError>) {
+    let (body, bad) = read_json(bytes);
+    let mut errs: Vec<ValidationError> = bad.into_iter().collect();
+    match body {
+        // `null` for an optional body is the same as no body
+        Some(Value::Null) if !p.required => (Val::Missing, errs),
+        Some(v) => {
+            validate_json(&p.kind, &v, &mut vec!["body".into()], &mut errs);
+            (Val::Json(v), errs)
+        }
+        None => (Val::Missing, errs),
+    }
+}
+
+/// Let pydantic parse the body, if that is still to be done. False: it refuses.
+fn parse_raw(py: Python<'_>, route: &Route, values: &mut [Val]) -> bool {
+    let Some(ix) = route.parse_body else { return true };
+    let (Some(Val::Raw(bytes)), Kind::Model(m)) = (values.get(ix), &route.params[ix].kind) else { return true };
+    let Some(parse) = &m.parse else { return false };
+    match parse.bind(py).call1((PyBytes::new(py, bytes),)) {
+        Ok(o) => {
+            values[ix] = Val::Py(o.unbind());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// In the extensions of a loop's answer: pydantic refused the body, here are the arguments back.
+struct Refused(std::sync::Mutex<Option<Vec<Val>>>);
 
 /// A ProxyStream's response is known once an upstream answered: wait for it.
 async fn settle(r: Resp) -> Resp {
@@ -2538,6 +2627,43 @@ static SYNC_MODE: std::sync::LazyLock<SyncMode> = std::sync::LazyLock::new(|| {
         _ => SyncMode::Auto,
     }
 });
+
+/// Does this JSON only have numbers that pydantic and Rust read alike? Not so for NaN and Infinity,
+/// exponents (1e400), -0 and integers past 64 bits: pydantic takes them, Rust answers 422 or makes
+/// a float of them. A wrong "no" is harmless: the body then goes the slower way.
+fn plain_numbers(text: &[u8]) -> bool {
+    let (mut i, mut digits) = (0, 0);
+    while i < text.len() {
+        let c = text[i];
+        i += 1;
+        if c.is_ascii_digit() {
+            digits += 1;
+            if digits > 18 {
+                return false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => loop {
+                // to the end of the string
+                match memchr::memchr2(b'"', b'\\', &text[i..]) {
+                    Some(n) if text[i + n] == b'"' => {
+                        i += n + 1;
+                        break;
+                    }
+                    Some(n) => i = (i + n + 2).min(text.len()),
+                    None => return false, // not JSON
+                }
+            },
+            b'N' | b'I' | b'E' => return false,
+            b'e' if digits > 0 => return false,
+            b'-' if text.get(i) == Some(&b'0') => return false,
+            _ => {}
+        }
+        digits = 0;
+    }
+    true
+}
 
 /// An exception from a handler: `HTTPException` becomes its response, anything else a logged 500.
 fn error_response(py: Python<'_>, e: PyErr) -> Resp {
@@ -2993,6 +3119,8 @@ fn build_args<'py>(
                     args.push(form::all_to_py(py, class.bind(py), f)?);
                 }
             }
+            Val::Raw(_) => return Err(PyRuntimeError::new_err("the body was not parsed")),
+            Val::Py(o) => args.push(o.bind(py).clone()),
             Val::Json(j) => args.push(typed_to_py(py, &p.kind, j)?),
             Val::Missing => match &p.default {
                 Some(d) => args.push(d.bind(py).clone()),
@@ -3227,8 +3355,14 @@ impl LoopQueue {
         // One batch per wake-up, so that the loop also gets to its sockets and timers when requests
         // never stop coming. The lock is not held while Python runs.
         let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
-        for Job { app, route_ix, values, req, tx } in jobs {
+        for Job { app, route_ix, mut values, req, tx } in jobs {
             let route = &app.routes[route_ix];
+            if !parse_raw(py, route, &mut values) {
+                let mut r = Resp::default();
+                r.extensions_mut().insert(Arc::new(Refused(std::sync::Mutex::new(Some(values)))));
+                let _ = tx.send(r);
+                continue;
+            }
             let coro = build_args(py, route, &values, req.as_ref()).and_then(|args| call_named(py, route, &args));
             let coro = match coro {
                 Ok(c) => c,

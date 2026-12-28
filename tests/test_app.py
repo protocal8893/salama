@@ -871,6 +871,72 @@ def lifespan_tests(check) -> None:
         check(f"lifespan/shutdown hooks run on stop (workers={workers})", (code, names, procs), (0, want, workers))
 
 
+NUMBERS_APP = """
+import sys
+from typing import Any
+from pydantic import BaseModel
+from salama import Salama
+class M(BaseModel):
+    i: int = 1
+    f: float = 1.0
+    s: str = ""
+    a: Any = None
+app = Salama()
+@app.post("/m")
+def m(m: M): return {"r": [m.i, m.f, m.s, m.a]}
+@app.post("/a")
+async def a(m: M): return {"r": [m.i, m.f, m.s, m.a]}
+@app.post("/q")
+def q(n: int, m: M, k: int = 0): return {"r": [n, m.i]}
+@app.post("/aq")
+async def aq(n: int, m: M, k: int = 0): return {"r": [n, m.i]}
+if len(sys.argv) > 2:
+    from salama import JSONResponse, Request, RequestValidationError
+    @app.exception_handler(RequestValidationError)
+    async def wrong(request: Request, e: RequestValidationError):
+        return JSONResponse({"r": [request.url.path, [x["loc"] for x in e.errors()]]})
+app.run("127.0.0.1", int(sys.argv[1]))
+"""
+
+
+def numbers_tests(check) -> None:
+    """Numbers that pydantic takes and salama refuses, also when pydantic parses the body."""
+    port = 8318
+
+    def post(text: str, path: str = "/m", errors: bool = False):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=text.encode(), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read())["r"]
+        except urllib.error.HTTPError as e:
+            return [x["loc"] for x in json.loads(e.read())["detail"]] if errors else e.code
+    # the event loop parses the body of an async route
+    proc = start_cmd([sys.executable, "-c", NUMBERS_APP, str(port), "handler"], port)
+    try:
+        for path in ("/m", "/a"):
+            check(f"numbers: {path}: a body that pydantic refuses reaches the exception handler", post('{"i": "x"}', path), [path, [["body", "i"]]])
+            check(f"numbers: {path}: and a good one the route", post('{"i": 3}', path), [3, 1.0, "", None])
+    finally:
+        proc.kill()
+        proc.wait()
+    proc = start_cmd([sys.executable, "-c", NUMBERS_APP, str(port)], port)
+    try:
+        for path in ("/q", "/aq"):
+            check(f"numbers: {path}: all errors in one answer, in order", [post(b, path + q, errors=True) for b, q in (
+                ('{"i": "x"}', "?n=y&k=z"), ('{"i": 1}', "?n=y"), ('{"i": "x"}', "?n=1"), ("{", "?n=y"), ('{"i": 4}', "?n=1"))],
+                [[["query", "n"], ["body", "i"], ["query", "k"]], [["query", "n"]], [["body", "i"]], [["body", 1], ["query", "n"]], [1, 4]])
+        for bad in ('{"f": NaN}', '{"f": Infinity}', '{"f": -Infinity}', '{"f": 1e400}', '{"a": NaN}', '{"a": [1, NaN]}',
+                    '{"i": 99999999999999999999999}', '{"i": -0}', '{"s": "x\\\\", "f": NaN}'):
+            check(f"numbers: {bad} is refused", [post(bad), post(bad, "/a")], [422, 422])
+        for text, want in (('{"i": 5, "f": 2}', [5, 2.0, "", None]), ('{"f": 1e3}', [1, 1000.0, "", None]),
+                           ('{"s": "NaN \\" Infinity 1e400 12345678901234567890"}', [1, 1.0, 'NaN " Infinity 1e400 12345678901234567890', None]),
+                           ('{"i": 9223372036854775807}', [2**63 - 1, 1.0, "", None]), ('{"f": -0.5}', [1, -0.5, "", None])):
+            check(f"numbers: {text}", [post(text), post(text, "/a")], [want, want])
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 STALL_APP = """
 import random, sys, time
 from salama import Salama
@@ -3252,7 +3318,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stall": stall_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stall": stall_tests, "numbers": numbers_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

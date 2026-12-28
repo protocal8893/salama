@@ -1488,7 +1488,14 @@ def _kind(tp: Any, _inside: tuple = ()) -> Any:
             factory = tp.model_construct  # already validated in Rust: skip pydantic validation
         else:
             factory = tp
-        return ("model", fields, factory)
+        parser = None
+        validator = getattr(tp, "__pydantic_validator__", None)
+        if validator is not None:
+            validate = validator.validate_json
+
+            def parser(raw: bytes) -> Any:
+                return validate(raw, strict=True)
+        return ("model", fields, factory, parser)
     raise _NeedsPydantic(f"unsupported: {_type_name(tp)}")
 
 
