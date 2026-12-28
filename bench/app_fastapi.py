@@ -2,6 +2,7 @@
 
 Handlers are `async def`, FastAPI's fastest path (sync `def` goes through a threadpool).
 """
+import asyncio
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -13,23 +14,23 @@ from pydantic import BaseModel
 
 DSN = os.environ.get("BENCH_DSN", "postgresql://bench:bench@127.0.0.1:5432/bench")
 POOL_SIZE = int(os.environ.get("BENCH_POOL_SIZE", "16"))
-_pool = None
+_pools: dict = {}  # one per event loop: Granian runs several in one process on free-threaded Python
 
 
 @asynccontextmanager
 async def lifespan(app):
-    global _pool
+    here = asyncio.get_running_loop()
     try:
-        _pool = await asyncpg.create_pool(DSN, min_size=POOL_SIZE, max_size=POOL_SIZE)
+        _pools[here] = await asyncpg.create_pool(DSN, min_size=POOL_SIZE, max_size=POOL_SIZE)
     except OSError as e:  # no Postgres: serve the non-DB routes anyway
         print(f"warning: no database at {DSN} ({e}); /db routes will fail", file=sys.stderr)
     yield
-    if _pool is not None:
-        await _pool.close()
+    if here in _pools:
+        await _pools.pop(here).close()
 
 
-def get_pool():
-    return _pool
+async def get_pool():
+    return _pools[asyncio.get_running_loop()]
 
 
 class Item(BaseModel):

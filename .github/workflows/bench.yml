@@ -76,39 +76,3 @@ jobs:
         with:
           name: bench-${{ matrix.python }}
           path: "*.json"
-
-  # salama stopped in the Postgres test on 3.14t (0.0.14, 28 December 2026). With uvloop, without it, and on one loop.
-  uvloop:
-    name: uvloop on 3.14t
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v7
-      - name: Install (.venv-new has uvloop, .venv-old does not)
-        run: |
-          set -e
-          uv python install 3.14t
-          for v in new old; do
-            uv venv -p 3.14+freethreaded ".venv-$v"
-            uv pip install -p ".venv-$v" --only-binary :all: "salama==$SALAMA" pydantic asyncpg
-          done
-          uv pip install -p .venv-new --only-binary :all: uvloop
-          sudo curl -fsSL -o /usr/local/bin/oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
-          sudo chmod +x /usr/local/bin/oha
-          sudo systemctl start postgresql
-          sudo -u postgres psql -q -v ON_ERROR_STOP=1 < bench/setup_db.sql
-      - name: Two loops
-        run: >
-          .venv-new/bin/python bench/run_bench.py --python .venv-new/bin/python --old-python .venv-old/bin/python
-          --rounds 3 --duration 5 --servers salama,salama:old --scenarios db-single-row,db-20-rows --out loops-2.json
-      - name: One loop
-        if: always()
-        env:
-          SALAMA_LOOPS: "1"
-        run: >
-          .venv-new/bin/python bench/run_bench.py --python .venv-new/bin/python --old-python .venv-old/bin/python
-          --rounds 3 --duration 5 --servers salama,salama:old --scenarios db-single-row,db-20-rows --out loops-1.json
-      - name: Summary (salama = uvloop, salama:old = asyncio)
-        if: always()
-        run: python3 bench/summary.py loops-2.json loops-1.json
