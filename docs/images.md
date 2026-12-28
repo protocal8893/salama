@@ -92,4 +92,4 @@ Home page, 1024 px wide window, 39 images:
 | After, WebP | 490 KB (−93%) |
 | After, AVIF | 380 KB (−95%) |
 
-See the README for timings.
+See the [Thai README](../README.th.md) for timings.
