@@ -80,7 +80,7 @@ def pin(cmd: list[str], cpus: str | None) -> list[str]:
 
 
 def server_cmd(name: str, py: str, port: int, workers: int, py_ver: str = "") -> tuple[list[str], dict]:
-    env = dict(os.environ, PYTHONPATH=str(HERE))
+    env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONFAULTHANDLER="1")  # a crash prints where it was
     if name == "fastapi-uvicorn":
         return [py, "-m", "uvicorn", "app_fastapi:app", "--port", str(port), "--workers", str(workers),
                 "--log-level", "warning", "--no-access-log", "--http", "httptools",
@@ -115,6 +115,13 @@ def run_oha(method: str, url: str, body: str | None, duration: int, conns: int, 
         "p99_ms": data["latencyPercentiles"]["p99"] * 1000,
         "ok_ratio": ok / total,
     }
+
+
+def report(name: str, text: str) -> None:
+    """Show what a server that failed had printed (on GitHub also as an error of the run)."""
+    print(f"--- {name} failed ---\n{text}", file=sys.stderr, flush=True)
+    if "GITHUB_ACTIONS" in os.environ:
+        print(f"::error title={name}::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
 
 
 def median(runs: list[dict]) -> dict:
@@ -152,7 +159,7 @@ def main() -> None:
                             capture_output=True, text=True).stdout.strip()
     print(f"middleware={os.environ.get('BENCH_MIDDLEWARE', 'none')} python={py_ver} cores={args.cores} client_cpus={client_cpus} conns={args.conns} duration={args.duration}s pinned={bool(server_cpus)}")
 
-    results = []
+    results, failed = [], []
     servers = args.servers.split(",")
     for i, name in enumerate(servers * args.rounds):
         port = 8100 + i
@@ -163,22 +170,24 @@ def main() -> None:
         proc = subprocess.Popen(pin(cmd, server_cpus), env=env, cwd=HERE, start_new_session=linux,
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
-            try:
-                wait_port(port)
-                wait_http(port)
-            except RuntimeError:
-                log.seek(0)
-                print(f"--- {name} output ---\n{log.read().decode(errors='replace')[-3000:]}", file=sys.stderr)
-                raise
+            wait_port(port)
+            wait_http(port)
             time.sleep(1.0)
             for scen, method, path, body in scenarios:
                 url = f"http://127.0.0.1:{port}{path}"
                 run_oha(method, url, body, 2, args.conns, client_cpus)  # warm-up
                 r = run_oha(method, url, body, args.duration, args.conns, client_cpus)
+                if proc.poll() is not None:
+                    raise RuntimeError(f"the server stopped during {scen}")
                 r.update(server=name, scenario=scen)
                 results.append(r)
                 print(f"  {name:16} {scen:16} {r['rps']:>10,.0f} req/s  p50 {r['p50_ms']:6.2f} ms  "
-                      f"p99 {r['p99_ms']:6.2f} ms  ok {r['ok_ratio']:.0%}")
+                      f"p99 {r['p99_ms']:6.2f} ms  ok {r['ok_ratio']:.0%}", flush=True)
+        except Exception as e:  # report it and measure the other servers
+            time.sleep(1.0)
+            log.seek(0)
+            report(name, f"{type(e).__name__}: {e}; exit code {proc.poll()}\n" + log.read().decode(errors="replace")[-12000:])
+            failed.append(name)
         finally:
             if platform.system() == "Windows":
                 # terminate() is TerminateProcess there: it skips the master's cleanup and
@@ -192,8 +201,9 @@ def main() -> None:
                 proc.kill()
 
     if args.rounds > 1:
-        results = [median([r for r in results if (r["server"], r["scenario"]) == (name, scen)])
-                   for name in servers for scen, *_ in scenarios]
+        runs = [[r for r in results if (r["server"], r["scenario"]) == (name, scen)]
+                for name in servers for scen, *_ in scenarios]
+        results = [median(r) for r in runs if r]
     Path(args.out).write_text(json.dumps({"python": py_ver, "cores": args.cores, "conns": args.conns,
                                           "duration": args.duration, "rounds": args.rounds,
                                           "results": results}, indent=2))
@@ -210,6 +220,8 @@ def main() -> None:
             v = row.get(s)
             cells.append(f"{v:,.0f}" + (f" ({v / base:.1f}x)" if base else "") if v else "-")
         print(f"| {scen} | " + " | ".join(cells) + " |")
+    if failed:
+        sys.exit(f"failed: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
