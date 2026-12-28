@@ -1474,6 +1474,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "libc",
  "matchit",
  "memchr",
  "percent-encoding",

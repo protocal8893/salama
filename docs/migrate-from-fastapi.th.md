@@ -119,11 +119,12 @@ app = Salama(title="Shop")
   มี `@app.on_loop_startup`, `@app.on_loop_shutdown` (ต่อ loop) และ `@app.on_shutdown` (ครั้งเดียวต่อ process) ด้วย
   ทั้งหมดทำงานเมื่อกด Ctrl+C หรือได้รับ SIGTERM และทำในทุก worker
   พอร์ตจะเปิดหลังโค้ดตอนเริ่มทำงานเสร็จในทุก worker จึงไม่มี request ที่ต้องรอ
-- **handler แบบ `def` รันบนเธรดของ Rust** ไม่ได้รันใน thread pool ระหว่างที่ handler แบบ `def` ทำงาน
-  server จะย้าย connection อื่นของเธรดนั้นไปเธรดอื่น (tokio `block_in_place`) handler ที่ช้า (`time.sleep`,
-  client ที่บล็อก) จึงไม่ทำให้คำขออื่นรอ วัดแล้ว: มี 8 คำขอหลับอยู่ใน handler แบบ `def` route เร็วยังตอบได้
-  18,000–26,000 req/s (ถ้าไม่มีกลไกนี้เหลือประมาณ 100) ตั้ง `SALAMA_SYNC_MODE=inline` เพื่อรันบนเธรดตรง ๆ
-  (เร็วขึ้นไม่กี่ % สำหรับ handler เล็ก ๆ แต่ handler ช้าตัวเดียวจะบล็อกเธรดนั้น) งาน I/O ยังควรใช้ `async def`
+- **handler แบบ `def` รันบนเธรดของ Rust** ไม่ได้รันใน thread pool handler ที่เร็ว (เฉลี่ยไม่ถึง 500 µs หรือ 40 µs บน Windows
+  และแทบไม่ได้รออะไร) รันบนเธรดที่อ่านคำขอโดยตรง ส่วน handler อื่น server จะย้าย connection ของเธรดนั้น
+  ไปเธรดอื่นก่อน (tokio `block_in_place`) handler ที่ช้า (`time.sleep`, client ที่บล็อก) จึงไม่ทำให้คำขออื่นรอ
+  salama จับเวลาแต่ละ route แล้วเลือกให้เอง ถ้า handler ที่ปกติเร็วเกิดบล็อกขึ้นมา ตัวเฝ้าดูจะรู้ภายในไม่กี่มิลลิวินาที
+  แล้วให้เธรดสำรองรับ connection อื่นต่อ `SALAMA_SYNC_MODE=block` คือย้ายทุกครั้ง `inline` คือไม่ย้ายเลย
+  (handler ช้าตัวเดียวจะค้างทั้งเธรด) งาน I/O ยังควรใช้ `async def`
 - **Rust ตรวจเท่าที่ตรวจได้ ที่เหลือให้ pydantic ตรวจ** ชนิดของ field และ `ge/gt/le/lt/min_length/max_length`
   ตรวจใน Rust แล้วเติมค่าลง model โดยไม่รัน pydantic ถ้า model มีมากกว่านั้น (`@field_validator`, `pattern=`,
   alias, `model_config` หรือชนิดอย่าง `UUID`) pydantic จะตรวจทั้งก้อนใน Python แทน ได้ผลเหมือน FastAPI แต่ช้าลงเล็กน้อย

@@ -35,6 +35,9 @@ ravif = { version = "0.13", default-features = false }
 webp = { version = "0.3", default-features = false }
 fast_image_resize = "6.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lib]
 name = "salama_core"
 crate-type = ["cdylib"]

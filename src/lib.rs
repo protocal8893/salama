@@ -9,6 +9,7 @@ mod client;
 mod form;
 mod images;
 mod pg;
+mod stall;
 mod stream;
 mod tls;
 mod ws;
@@ -131,6 +132,8 @@ struct Param {
 }
 
 struct Route {
+    /// how long a `def` handler takes: decides if it runs in place (see SyncMode::Auto)
+    cost: stall::Cost,
     path: String,
     handler: Py<PyAny>,
     is_async: bool,
@@ -151,6 +154,7 @@ struct Route {
 }
 
 struct App {
+    watch: Arc<stall::Watch>,
     routers: HashMap<Method, matchit::Router<usize>>,
     routes: Vec<Route>,
     /// one per asyncio event loop: where requests for `async def` handlers wait for that loop
@@ -857,6 +861,7 @@ type GuardSpec = (Option<Vec<String>>, bool, bool);
 type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32, Vec<String>);
 
 fn build_app(
+    watch: &Arc<stall::Watch>,
     routes: &Bound<'_, PyList>,
     loops: Vec<Py<LoopQueue>>,
     cors: Option<CorsSpec>,
@@ -876,6 +881,7 @@ fn build_app(
         // (prefix, after, routes, app, cors, statics, gzip, limits, user_routes, mounts, guard)
         let t = m.cast::<PyTuple>()?;
         let sub = build_app(
+            watch,
             t.get_item(2)?.cast::<PyList>()?,
             loops.iter().map(|l| l.clone_ref(py)).collect(),
             t.get_item(4)?.extract()?,
@@ -929,6 +935,7 @@ fn build_app(
         }
     };
     let mut app = App {
+        watch: watch.clone(),
         routers: HashMap::new(),
         routes: Vec::new(),
         loops,
@@ -1006,6 +1013,7 @@ fn build_app(
             return Err(PyValueError::new_err("async handler registered but no event loops given"));
         }
         let route = Route {
+            cost: stall::Cost::new(),
             path: path.clone(),
             is_async,
             needs_query: has(Source::Query),
@@ -2372,13 +2380,16 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     let run = |values: &[_], req_data: Option<&Arc<ReqData>>| {
         Python::attach(|py| -> PyResult<Resp> {
             let kwargs = build_kwargs(py, route, values, req_data)?;
-            let out = route.handler.bind(py).call((), Some(&kwargs))?;
-            encode_result(&out)
+            let timer = stall::Timer::start(); // after waiting for the GIL
+            let r = route.handler.bind(py).call((), Some(&kwargs)).and_then(|out| encode_result(&out));
+            route.cost.record(timer);
+            r
         })
     };
     let result = match *SYNC_MODE {
         SyncMode::Inline => run(&values, req_data),
         SyncMode::BlockInPlace => tokio::task::block_in_place(|| run(&values, req_data)),
+        SyncMode::Auto => app.watch.run(&route.cost, || run(&values, req_data)),
     };
     Ok(match result {
         Ok(r) => settle(r).await,
@@ -2402,12 +2413,15 @@ enum SyncMode {
     Inline,
     /// tell tokio first, so the worker's other connections move to another thread meanwhile
     BlockInPlace,
+    /// in place while the handler is fast, else BlockInPlace (see stall.rs)
+    Auto,
 }
 
 static SYNC_MODE: std::sync::LazyLock<SyncMode> = std::sync::LazyLock::new(|| {
     match std::env::var("SALAMA_SYNC_MODE").as_deref() {
         Ok("inline") => SyncMode::Inline,
-        _ => SyncMode::BlockInPlace,
+        Ok("block") => SyncMode::BlockInPlace,
+        _ => SyncMode::Auto,
     }
 });
 
@@ -3234,8 +3248,9 @@ fn serve(
 ) -> PyResult<()> {
     let root_app = py_app.clone_ref(py);
     let mounts = mounts.unwrap_or_else(|| PyList::empty(py));
+    let watch = stall::Watch::new();
     let app = Arc::new(build_app(
-        routes, loops, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts, guard,
+        &watch, routes, loops, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts, guard,
     )?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
@@ -3263,10 +3278,14 @@ fn serve(
         pyo3::ffi::PyGILState_Ensure();
         pyo3::ffi::PyEval_SaveThread();
     });
-    if threads > 0 {
-        rt.worker_threads(threads);
-    }
+    let threads = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    // one more in auto mode: the spare one, asleep until a handler is stuck
+    let auto = *SYNC_MODE == SyncMode::Auto;
+    rt.worker_threads(threads + auto as usize);
     let rt = rt.build().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    if auto {
+        watch.start(rt.handle().clone()).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    }
 
     // Release the GIL while serving; wake up periodically so Ctrl+C reaches Python.
     // The runtime is also shut down here, without the GIL: its threads may be waiting to run
@@ -3293,6 +3312,7 @@ fn serve(
                 }
             }
         });
+        watch.stop();
         rt.shutdown_timeout(Duration::from_secs(5));
         result
     })

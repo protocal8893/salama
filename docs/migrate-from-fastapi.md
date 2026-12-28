@@ -124,12 +124,14 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   after `yield` closes it). Also `@app.on_loop_startup`, `@app.on_loop_shutdown` (per loop) and
   `@app.on_shutdown` (once per process). They run on Ctrl+C and SIGTERM, in every worker.
   The port opens once the startup code has finished in every worker, so no request waits for it.
-- **Sync handlers run on Rust threads**, not in a thread pool. While a `def` handler runs, the
-  server moves that thread's other connections to another thread (tokio `block_in_place`), so a
-  slow handler (`time.sleep`, a blocking client) does not hold up other requests. Measured: with
-  8 requests sleeping in `def` handlers, a fast route still answers 18,000–26,000 req/s (about
-  100 without this). `SALAMA_SYNC_MODE=inline` runs them on the thread directly (a few % faster for
-  tiny handlers, but one slow handler stalls its thread). `async def` is still better for I/O.
+- **Sync handlers run on Rust threads**, not in a thread pool. A `def` handler that is fast (under
+  500 µs on average, 40 µs on Windows, and hardly waiting) runs directly on the thread that read the request. For any
+  other, the server first moves that thread's connections to another thread (tokio `block_in_place`),
+  so a slow handler (`time.sleep`, a blocking client) does not hold up other requests. salama measures
+  each route and chooses by itself. When a handler that is usually fast blocks all the same, a
+  watchdog notices within a few milliseconds and a spare thread takes over the other connections.
+  `SALAMA_SYNC_MODE=block` always moves them, `inline` never does (one slow handler then stalls its
+  thread). `async def` is still better for I/O.
 - **Rust checks what it can, pydantic the rest.** Field types and `ge/gt/le/lt/min_length/max_length`
   are checked in Rust, which then fills the model without running pydantic. When a model has anything
   more (`@field_validator`, `pattern=`, aliases, `model_config`, a type such as `UUID`), pydantic

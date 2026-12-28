@@ -871,6 +871,82 @@ def lifespan_tests(check) -> None:
         check(f"lifespan/shutdown hooks run on stop (workers={workers})", (code, names, procs), (0, want, workers))
 
 
+STALL_APP = """
+import random, sys, time
+from salama import Salama
+app = Salama()
+@app.get("/fast")
+def fast(): return {"ok": 1}
+@app.get("/some")
+def some(s: float = 0):
+    if s: time.sleep(s)
+    return {"ok": 1}
+@app.get("/now_and_then")
+def now_and_then():
+    if random.random() < 0.01: time.sleep(0.0025)
+    return {"ok": 1}
+app.run("127.0.0.1", int(sys.argv[1]), threads=1)
+"""
+
+
+def stall_tests(check) -> None:
+    """A `def` route that is fast runs in place; when it blocks all the same, the others must not wait for it."""
+    import http.client
+    import threading
+    port = 8317
+    proc = start_cmd([sys.executable, "-c", STALL_APP, str(port)], port)
+    try:
+        def get(conn, path: str) -> float:
+            t = time.perf_counter()
+            conn.request("GET", path)
+            conn.getresponse().read()
+            return time.perf_counter() - t
+        def connect(): return http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        for blocked in (1, 1, 4):
+            conn, other = connect(), connect()
+            for _ in range(1000):  # now it counts as fast
+                get(conn, "/some")
+            get(other, "/fast")
+            slow = [threading.Thread(target=lambda: get(connect(), "/some?s=1")) for _ in range(blocked)]
+            for t in slow:
+                t.start()
+            end, worst, n = time.perf_counter() + 0.8, 0.0, 0
+            while time.perf_counter() < end:
+                worst, n = max(worst, get(other, "/fast")), n + 1
+            new = get(connect(), "/fast")  # a new connection too
+            for t in slow:
+                t.join()
+            check(f"stall: {blocked} blocked, others answered (worst {worst * 1000:.0f} ms, new connection "
+                  f"{new * 1000:.0f} ms)", worst < 0.3 and new < 0.3 and n > 20, True)
+        # handlers that get stuck again and again on a busy machine: the spare thread must come and go
+        busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(2 * (os.cpu_count() or 1))]
+        end, done, errors = time.perf_counter() + 5, [], []
+
+        def client() -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                while time.perf_counter() < end:
+                    get(conn, "/now_and_then")
+                    done.append(1)
+            except OSError as e:
+                errors.append(repr(e))
+        try:
+            clients = [threading.Thread(target=client) for _ in range(16)]
+            for t in clients:
+                t.start()
+            for t in clients:
+                t.join()
+        finally:
+            for b in busy:
+                b.kill()
+                b.wait()
+        get(connect(), "/fast")
+        check(f"stall: again and again under load ({len(done)} requests)", errors, [])
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def slow_start_tests(check) -> None:
     """The port opens only once the startup hooks have finished, in every worker."""
     import shutil
@@ -3172,7 +3248,7 @@ def main() -> None:
 
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stall": stall_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:
