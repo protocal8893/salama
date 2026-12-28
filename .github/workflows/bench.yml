@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  OLD: "0.0.14"  # the release to compare with (":old" in the tables)
+  OLD: "0.0.15"  # the release to compare with (":old" in the tables)
 
 jobs:
   bench:
