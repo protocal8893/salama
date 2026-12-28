@@ -56,6 +56,7 @@ with TestClient(app, raise_server_exceptions=False) as c:
     t("rows without a model", "GET", "/api/rows")
     t("lazy relationship", "GET", "/api/lazy/1", "x-lazy")
     t("background", "GET", "/api/background")
+    time.sleep(0.3)  # its task runs after the answer: the next one could overtake it
     t("background stream", "GET", "/api/background-stream")
     t("limits", "GET", "/api/limits/c?n=0&tag=a&tag=b")
     time.sleep(0.2)
