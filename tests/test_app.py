@@ -954,6 +954,18 @@ def now_and_then():
 app.run("127.0.0.1", int(sys.argv[1]), threads=1)
 """
 
+# prints when the machine kept it from running for 20 ms or more, for 1.5 s
+PAUSES = """
+import time
+last = time.time()
+end = last + 1.5
+while last < end:
+    time.sleep(0.002)
+    now = time.time()
+    if now - last > 0.022: print(last + 0.002, now)
+    last = now
+"""
+
 
 def stall_tests(check) -> None:
     """A `def` route that is fast runs in place; when it blocks all the same, the others must not wait for it."""
@@ -976,14 +988,25 @@ def stall_tests(check) -> None:
             slow = [threading.Thread(target=lambda: get(connect(), "/some?s=1")) for _ in range(blocked)]
             for t in slow:
                 t.start()
-            end, worst, n = time.perf_counter() + 0.8, 0.0, 0
-            while time.perf_counter() < end:
-                worst, n = max(worst, get(other, "/fast")), n + 1
-            new = get(connect(), "/fast")  # a new connection too
+            # A shared test machine sometimes stops everything for a while. A process that only sleeps
+            # sees that too; only such a pause, at the time of the slow answer, is taken off.
+            pauses = subprocess.Popen([sys.executable, "-c", PAUSES], stdout=subprocess.PIPE, text=True)
+            end, times = time.time() + 0.8, []
+            while time.time() < end:
+                began = time.time()
+                times.append((get(other, "/fast"), began))
+            began = time.time()
+            new = (get(connect(), "/fast"), began)  # a new connection too
             for t in slow:
                 t.join()
-            check(f"stall: {blocked} blocked, others answered (worst {worst * 1000:.0f} ms, new connection "
-                  f"{new * 1000:.0f} ms)", worst < 0.3 and new < 0.3 and n > 20, True)
+            seen = [[float(x) for x in line.split()] for line in pauses.communicate()[0].splitlines()]
+
+            def own(took: float, began: float) -> float:
+                return took - sum(max(0.0, min(b, began + took) - max(a, began)) for a, b in seen)
+            worst = max(times)
+            check(f"stall: {blocked} blocked, others answered (worst {worst[0] * 1000:.0f} ms, {own(*worst) * 1000:.0f} "
+                  f"without the machine's pauses; new connection {new[0] * 1000:.0f} ms)",
+                  max(own(*t) for t in times) < 0.3 and own(*new) < 0.3 and len(times) > 20, True)
         # handlers that get stuck again and again on a busy machine: the spare thread must come and go
         busy = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(2 * (os.cpu_count() or 1))]
         end, done, errors = time.perf_counter() + 5, [], []
