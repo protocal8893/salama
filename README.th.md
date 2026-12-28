@@ -98,14 +98,18 @@ app.run("127.0.0.1", 8000)
 >
 > | การทดสอบ | FastAPI + uvicorn | salama 0.0.14 | เร็วกว่า |
 > |---|---:|---:|---:|
-> | JSON body + Pydantic model | 10,865 | 38,837 | 3.0 ถึง 3.6 เท่า |
-> | path + query param | 11,397 | 58,428 | 4.3 ถึง 5.1 เท่า |
-> | JSON | 15,090 | 72,037 | 3.9 ถึง 4.8 เท่า |
-> | JSON + middleware เขียนด้วย Python | 6,134 | 27,599 | 3.9 ถึง 4.5 เท่า |
+> | Postgres 1 แถว | 7,586 | 13,363 | 1.8 เท่า |
+> | Postgres 20 แถว | 6,555 | 9,947 | 1.5 เท่า |
+> | JSON body + Pydantic model | 11,916 | 39,638 | 3.0 ถึง 3.6 เท่า |
+> | path + query param | 12,935 | 53,838 | 4.2 ถึง 5.1 เท่า |
+> | JSON | 17,104 | 62,273 | 3.6 ถึง 4.8 เท่า |
+> | JSON + middleware เขียนด้วย Python | 7,916 | 30,792 | 3.9 ถึง 4.5 เท่า |
 >
-> ช่วงในช่องสุดท้ายมาจากการวัดสองครั้งบนคนละเครื่อง ผลทั้งหมดอยู่ใน [bench/results-github-2026-12-28.md](https://github.com/protocal8893/salama/blob/main/bench/results-github-2026-12-28.md)
+> ช่วงในช่องสุดท้ายมาจากการวัดสามครั้งบนคนละเครื่อง ผลทั้งหมดอยู่ใน [bench/results-github-2026-12-28.md](https://github.com/protocal8893/salama/blob/main/bench/results-github-2026-12-28.md)
 >
-> **ตัวเลขแบบมีฐานข้อมูลด้านล่างไม่ยุติธรรมกับ FastAPI:** `get_pool` ในแอปทดสอบเป็น `def` ซึ่ง FastAPI ส่งไปรันในเธรดอื่นทุกคำขอ แก้แล้วและกำลังวัดใหม่
+> คำขอที่ช้าที่สุด 1% ของ salama ช้ากว่าของ FastAPI เมื่อ server ทำงานเต็มที่: Postgres 1 แถว 13.4 ms เทียบกับ 10.1 ms และ JSON 17.7 ms เทียบกับ 7.2 ms
+>
+> **ตัวเลขแบบมีฐานข้อมูลในตารางเก่าด้านล่างไม่ยุติธรรมกับ FastAPI:** `get_pool` ในแอปทดสอบเป็น `def` ซึ่ง FastAPI ส่งไปรันในเธรดอื่นทุกคำขอ ตารางใหม่แก้เรื่องนี้แล้ว
 
 เครื่องที่ใช้วัด: Linux container 4 vCPU. server ได้ 2 คอร์ (FastAPI: 2 worker processes, Salama: 1 process 2 threads),
 ตัวยิงโหลด `oha` ได้อีก 2 คอร์, 64 connections, ยิง 10 วินาทีต่อการทดสอบ. FastAPI ใช้ `async def` ซึ่งเป็นทางที่เร็วที่สุดของมัน
