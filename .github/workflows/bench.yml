@@ -1,4 +1,4 @@
-# Compare the speed of the released salama with FastAPI, on a Linux machine of GitHub (4 CPUs).
+# Compare the speed of the salama in this commit with the last release and with FastAPI, on a Linux machine of GitHub (4 CPUs).
 #
 # Runs when this file changes on main, or by hand (Actions > bench > Run workflow). The numbers are in the
 # summary of the run. Only compare numbers of one job: every job gets a machine of its own.
@@ -14,8 +14,7 @@ permissions:
   contents: read
 
 env:
-  SALAMA: "0.0.14"  # measured version
-  OLD: "0.0.1"      # first release, to see what later features cost
+  OLD: "0.0.14"  # the release to compare with (":old" in the tables)
 
 jobs:
   bench:
@@ -36,7 +35,8 @@ jobs:
           set -e
           uv python install 3.14 3.14t
           for v in new old; do uv venv -p "${{ matrix.python }}" ".venv-$v"; done
-          uv pip install -p .venv-new --only-binary :all: "salama==$SALAMA" fastapi uvicorn uvloop httptools granian pydantic asyncpg
+          uv build --wheel -p "${{ matrix.python }}" -o dist
+          uv pip install -p .venv-new --only-binary :all: dist/*.whl fastapi uvicorn uvloop httptools granian pydantic asyncpg
           uv pip install -p .venv-old --only-binary :all: "salama==$OLD" uvloop pydantic asyncpg
           sudo curl -fsSL -o /usr/local/bin/oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
           sudo chmod +x /usr/local/bin/oha

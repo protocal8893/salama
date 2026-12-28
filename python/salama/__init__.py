@@ -1279,52 +1279,19 @@ def _keep(task):
     return task
 
 
-class _Inbox:
-    """Hands coroutines from Rust threads to one event loop.
-
-    Waking a loop from another thread costs a system call (a write to its self-pipe), so the
-    loop is woken only when its inbox goes from empty to non-empty: under load one wake-up
-    starts many requests."""
-
-    __slots__ = ("loop", "items", "scheduled")
-
-    def __init__(self, loop: asyncio.AbstractEventLoop):
-        self.loop = loop
-        self.items: collections.deque = collections.deque()
-        self.scheduled = False
-
-    def drain(self) -> None:
-        self.scheduled = False  # before taking items: a later put() schedules another drain
-        items = self.items
-        create = self.loop.create_task
-        add = _RUNNING.add
-        while items:
-            coro, responder = items.popleft()
-            task = create(coro)
-            if not task.done():  # finished eagerly: nothing to keep
-                add(task)
-                task.add_done_callback(_RUNNING.discard)
-            task.add_done_callback(responder)
-
-
-_INBOXES: dict = {}
-_STOPPING = threading.Event()  # set once shutdown starts: a second Ctrl+C must not cut the hooks short
-
-
-def _submit(loop: asyncio.AbstractEventLoop, coro, responder) -> None:
-    """Called from Rust: run `coro` on `loop`, then call `responder(task)`."""
-    inbox = _INBOXES.get(loop)
-    if inbox is None:  # SALAMA_BATCH=0: one wake-up per request
-        loop.call_soon_threadsafe(lambda: _keep(loop.create_task(coro)).add_done_callback(responder))
+def _start_task(loop: asyncio.AbstractEventLoop, coro, responder) -> None:
+    """Called by Rust on the loop's own thread: run `coro`, then call `responder(task)`."""
+    task = loop.create_task(coro)
+    if task.done():  # finished eagerly: answer now, without another turn of the loop
+        responder(task)
         return
-    inbox.items.append((coro, responder))
-    if not inbox.scheduled:
-        inbox.scheduled = True
-        try:
-            loop.call_soon_threadsafe(inbox.drain)
-        except RuntimeError:  # loop closed (shutdown): later requests must not wait on this flag
-            inbox.scheduled = False
-            raise
+    _RUNNING.add(task)
+    task.add_done_callback(_RUNNING.discard)
+    task.add_done_callback(responder)
+
+
+_QUEUES: dict = {}  # event loop -> its salama_core.LoopQueue: requests that Rust hands to it
+_STOPPING = threading.Event()  # set once shutdown starts: a second Ctrl+C must not cut the hooks short
 
 
 def _finish_dep(gen, exc: BaseException | None) -> BaseException | None:
@@ -3802,7 +3769,7 @@ class Salama(_RouteMethods):
                 print(f"Salama serving {len(self._routes)} routes on http://{host}:{port} "
                       f"(threads={threads or 'auto'}, event loops={nloops})  docs: http://{host}:{port}/docs")
             self._server = host if port == 80 else f"{host}:{port}"
-            salama_core.serve(self, routes, host, port, threads, event_loops, _submit, self._cors, sock.detach(),
+            salama_core.serve(self, routes, host, port, threads, [_QUEUES[x] for x in event_loops], self._cors, sock.detach(),
                             self._statics, self._gzip, self._limits, self._trusted_proxies, stop, count, mounts, self._guard)
         finally:
             _STOPPING.set()
@@ -3818,7 +3785,7 @@ class Salama(_RouteMethods):
                 loop.call_soon_threadsafe(loop.stop)
                 if loop in _LOOPS:
                     _LOOPS.remove(loop)
-                _INBOXES.pop(loop, None)
+                _QUEUES.pop(loop, None)
             for fn in self._shutdown:
                 try:
                     self._run_hook(fn, [])
@@ -3891,6 +3858,8 @@ class Salama(_RouteMethods):
         finally:
             self._lifespan_states.pop(here, None)
             self.state._loop_closed(here)
+            if (fd := _QUEUES[here].fileno()) is not None:
+                here.remove_reader(fd)
 
     def _start_loop(self, i: int) -> asyncio.AbstractEventLoop:
         try:
@@ -3905,8 +3874,11 @@ class Salama(_RouteMethods):
             # a handler that finishes without waiting (cache hit, validation error) completes
             # inside create_task, without another trip through the loop
             loop.set_task_factory(asyncio.eager_task_factory)
-        if os.environ.get("SALAMA_BATCH", "1") != "0":
-            _INBOXES[loop] = _Inbox(loop)
+        # Rust threads put parsed requests in this queue; the loop itself does the Python part, so that the two
+        # do not wait for each other's GIL. A loop that can watch a file descriptor is woken without the GIL.
+        queue = _QUEUES[loop] = salama_core.LoopQueue(loop, functools.partial(_start_task, loop))
+        if (fd := queue.fileno()) is not None:
+            contextvars.Context().run(loop.add_reader, fd, queue.drain)  # requests start with an empty context
         _LOOPS.append(loop)
         ready = threading.Event()
         error: list[BaseException] = []

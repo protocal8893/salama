@@ -153,10 +153,8 @@ struct Route {
 struct App {
     routers: HashMap<Method, matchit::Router<usize>>,
     routes: Vec<Route>,
-    /// asyncio event loops (one per Python loop thread) and the Python helper
-    /// that schedules a coroutine on one of them.
-    loops: Vec<Py<PyAny>>,
-    submit: Option<Py<PyAny>>,
+    /// one per asyncio event loop: where requests for `async def` handlers wait for that loop
+    loops: Vec<Py<LoopQueue>>,
     next_loop: std::sync::atomic::AtomicUsize,
     cors: Option<Cors>,
     guard: Option<Guard>,
@@ -860,8 +858,7 @@ type CorsSpec = (Vec<String>, Vec<String>, Vec<String>, bool, u32, Vec<String>);
 
 fn build_app(
     routes: &Bound<'_, PyList>,
-    loops: Vec<Py<PyAny>>,
-    submit: Option<Py<PyAny>>,
+    loops: Vec<Py<LoopQueue>>,
     cors: Option<CorsSpec>,
     statics: Vec<StaticSpec>,
     gzip: Option<GzipSpec>,
@@ -881,7 +878,6 @@ fn build_app(
         let sub = build_app(
             t.get_item(2)?.cast::<PyList>()?,
             loops.iter().map(|l| l.clone_ref(py)).collect(),
-            submit.as_ref().map(|s| s.clone_ref(py)),
             t.get_item(4)?.extract()?,
             t.get_item(5)?.extract()?,
             t.get_item(6)?.extract()?,
@@ -896,9 +892,6 @@ fn build_app(
         inner.push(AppMount { prefix: t.get_item(0)?.extract()?, after: t.get_item(1)?.extract()?, app: Arc::new(sub) });
     }
     inner.sort_by_key(|m| std::cmp::Reverse(m.prefix.len()));
-    if !loops.is_empty() && submit.is_none() {
-        return Err(PyValueError::new_err("event loops given without a submit function"));
-    }
     if let Some((origins, _, _, true, ..)) = &cors {
         if origins.iter().any(|o| o == "*") {
             return Err(PyValueError::new_err(
@@ -939,7 +932,6 @@ fn build_app(
         routers: HashMap::new(),
         routes: Vec::new(),
         loops,
-        submit,
         next_loop: std::sync::atomic::AtomicUsize::new(0),
         cors,
         statics: statics
@@ -2141,6 +2133,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             }
         }
     };
+    let mut route_ix = route_ix;
     let mut route = &app.routes[route_ix];
     // WebSocket: check the handshake now; the handler decides (accept) later
     let ws_up = match &route.ws {
@@ -2338,6 +2331,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
         let Some(ix) = app.fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
         problem = Some(Problem::Invalid(error_list(errs)));
         missed = Some(route.path.clone());
+        route_ix = ix;
         route = &app.routes[ix];
         values = vec![Val::Request];
     }
@@ -2367,17 +2361,8 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     if route.is_async {
         let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
         let ws_parts = ws_conn.map(|(_, pending)| pending).zip(ws_up);
-        let submitted = Python::attach(|py| -> PyResult<()> {
-            let kwargs = build_kwargs(py, route, &values, req_data)?;
-            let coro = route.handler.bind(py).call((), Some(&kwargs))?;
-            let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
-            let responder = Py::new(py, Responder { tx: std::sync::Mutex::new(Some(tx)) })?;
-            app.submit.as_ref().unwrap().bind(py).call1((app.loops[i].bind(py), coro, responder))?;
-            Ok(())
-        });
-        if let Err(e) = submitted {
-            return Ok(Python::attach(|py| error_response(py, e)));
-        }
+        let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
+        LoopQueue::push(&app.loops[i], Job { app: app.clone(), route_ix, values, req: req_data.cloned(), tx });
         if let Some((pending, (key, on_upgrade))) = ws_parts {
             return Ok(ws::handshake(pending, key, on_upgrade, rx).await);
         }
@@ -3004,6 +2989,118 @@ struct Responder {
     tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Resp>>>,
 }
 
+/// A validated request for an `async def` handler.
+struct Job {
+    app: Arc<App>,
+    route_ix: usize,
+    values: Vec<Val>,
+    req: Option<Arc<ReqData>>,
+    tx: tokio::sync::oneshot::Sender<Resp>,
+}
+
+/// Hands requests from the Rust threads to one event loop, which does all of the Python part: the
+/// arguments, the call and the task. If the Rust threads did that, each request would wait for the
+/// GIL that the loop holds (up to its switch interval, 5 ms), or fight with the loop for a CPU.
+///
+/// The loop is woken only when the queue goes from empty to non-empty: under load, one wake-up (a
+/// system call) starts many requests.
+#[pyclass(frozen)]
+struct LoopQueue {
+    jobs: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    scheduled: std::sync::atomic::AtomicBool,
+    #[cfg_attr(unix, allow(dead_code))] // Unix wakes the loop through `pipe`
+    event_loop: Py<PyAny>,
+    /// start(coroutine, responder)
+    start: Py<PyAny>,
+    /// Unix: the loop watches the second one, so waking it needs no GIL.
+    #[cfg(unix)]
+    pipe: (std::os::unix::net::UnixStream, std::os::unix::net::UnixStream),
+}
+
+impl LoopQueue {
+    fn push(slf: &Py<Self>, job: Job) {
+        let q = slf.get();
+        q.jobs.lock().unwrap().push_back(job);
+        if !q.scheduled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                let _ = (&q.pipe.0).write(&[1]); // full: the loop has not read earlier bytes, so it wakes anyway
+            }
+            #[cfg(not(unix))]
+            Python::attach(|py| {
+                let woken = slf.bind(py).getattr("drain").and_then(|f| q.event_loop.bind(py).call_method1("call_soon_threadsafe", (f,)));
+                if woken.is_err() {
+                    // the loop is closed: dropping the jobs answers them with a 500
+                    q.scheduled.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let jobs = std::mem::take(&mut *q.jobs.lock().unwrap());
+                    drop(jobs);
+                }
+            });
+        }
+    }
+}
+
+#[pymethods]
+impl LoopQueue {
+    #[new]
+    fn new(event_loop: Py<PyAny>, start: Py<PyAny>) -> PyResult<Self> {
+        #[cfg(unix)]
+        let pipe = {
+            let pipe = std::os::unix::net::UnixStream::pair()?;
+            pipe.0.set_nonblocking(true)?;
+            pipe.1.set_nonblocking(true)?;
+            pipe
+        };
+        Ok(LoopQueue {
+            jobs: Default::default(),
+            scheduled: false.into(),
+            event_loop,
+            start,
+            #[cfg(unix)]
+            pipe,
+        })
+    }
+
+    /// What the loop must watch to be woken; None where event loops cannot (Windows).
+    fn fileno(&self) -> Option<i32> {
+        #[cfg(unix)]
+        return Some(std::os::fd::AsRawFd::as_raw_fd(&self.pipe.1));
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Runs on the loop's thread: start every waiting request.
+    fn drain(&self, py: Python<'_>) {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let _ = (&self.pipe.1).read(&mut [0; 64]);
+        }
+        // before taking jobs: a later push() wakes the loop again
+        self.scheduled.store(false, std::sync::atomic::Ordering::SeqCst);
+        // One batch per wake-up, so that the loop also gets to its sockets and timers when requests
+        // never stop coming. The lock is not held while Python runs.
+        let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
+        for Job { app, route_ix, values, req, tx } in jobs {
+            let route = &app.routes[route_ix];
+            let coro = build_kwargs(py, route, &values, req.as_ref()).and_then(|kwargs| route.handler.bind(py).call((), Some(&kwargs)));
+            let coro = match coro {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(error_response(py, e));
+                    continue;
+                }
+            };
+            let started = Py::new(py, Responder { tx: std::sync::Mutex::new(Some(tx)) })
+                .and_then(|responder| self.start.bind(py).call1((coro, responder)));
+            if let Err(e) = started {
+                e.write_unraisable(py, None); // the responder is gone, so the client gets a 500
+            }
+        }
+    }
+}
+
 #[pymethods]
 impl Responder {
     fn __call__(&self, py: Python<'_>, task: &Bound<'_, PyAny>) {
@@ -3112,9 +3209,9 @@ impl StopHandle {
     }
 }
 
-/// serve(app, routes, host, port, threads, loops, submit, cors, fd, statics, gzip, limits)
+/// serve(app, routes, host, port, threads, loops, cors, fd, statics, gzip, limits)
 #[pyfunction]
-#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), submit = None, cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None, user_routes = usize::MAX, mounts = None, guard = (None, true, false)))]
+#[pyo3(signature = (py_app, routes, host = "127.0.0.1".to_string(), port = 8000, threads = 0, loops = Vec::new(), cors = None, fd = None, statics = Vec::new(), gzip = None, limits = (16 * 1024 * 1024, 30.0, 60.0, 10_000), trusted_proxies = Vec::new(), stop = None, user_routes = usize::MAX, mounts = None, guard = (None, true, false)))]
 #[allow(clippy::too_many_arguments)]
 fn serve(
     py: Python<'_>,
@@ -3123,8 +3220,7 @@ fn serve(
     host: String,
     port: u16,
     threads: usize,
-    loops: Vec<Py<PyAny>>,
-    submit: Option<Py<PyAny>>,
+    loops: Vec<Py<LoopQueue>>,
     cors: Option<CorsSpec>,
     fd: Option<i64>,
     statics: Vec<StaticSpec>,
@@ -3139,7 +3235,7 @@ fn serve(
     let root_app = py_app.clone_ref(py);
     let mounts = mounts.unwrap_or_else(|| PyList::empty(py));
     let app = Arc::new(build_app(
-        routes, loops, submit, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts, guard,
+        routes, loops, cors, statics, gzip, limits, py_app, root_app, trusted_proxies, user_routes, &mounts, guard,
     )?);
     let stop = stop.map(|h| h.get().0.clone());
     let tick = Duration::from_millis(if stop.is_some() { 10 } else { 100 });
@@ -3225,5 +3321,6 @@ fn salama_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pg::PgPool>()?;
     m.add_class::<PyRequest>()?;
     m.add_class::<StopHandle>()?;
+    m.add_class::<LoopQueue>()?;
     Ok(())
 }
