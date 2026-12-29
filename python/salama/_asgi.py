@@ -12,7 +12,7 @@ import urllib.parse
 from typing import Any, Callable
 
 from . import ProxyStream, Response, SalamaError, StreamingResponse, WebSocket, _WS_VIA, _chunk_bytes, _keep, salama_core
-from .datastructures import Headers
+from .datastructures import Headers, State
 
 _END = object()
 
@@ -43,6 +43,58 @@ def make_scope(request: Any) -> dict:
     else:
         scope["method"] = request.method
     return scope
+
+
+_nobody: Any = None  # the app of a Request(scope) whose scope has none
+
+
+def scope_parts(scope: dict) -> tuple:
+    """What Request(scope) needs: only `type` and `headers` have to be in the scope."""
+    global _nobody
+    from . import Salama
+    if scope["type"] not in ("http", "websocket"):
+        raise ValueError(f"Request(scope): the type of the scope is {scope['type']!r}, not 'http'")
+    app = scope.get("app")
+    if not isinstance(app, Salama):
+        if _nobody is None:
+            _nobody = Salama(docs_url=None)
+        app = _nobody
+    path = scope.get("raw_path") or urllib.parse.quote(scope.get("path", ""), safe="/~!$&'()*+,;=:@").encode()
+    headers = [(bytes(k).decode("latin-1").lower(), bytes(v).decode("latin-1")) for k, v in scope.get("headers", ())]
+    return (app, app, scope.get("method", "GET"), bytes(path).decode("latin-1"), scope.get("query_string", b"").decode("latin-1"),
+            headers, [(k, str(v)) for k, v in scope.get("path_params", {}).items()], scope.get("root_path", ""))
+
+
+def scope_state(scope: dict) -> State:
+    state = State()
+    object.__setattr__(state, "_state", scope.setdefault("state", {}))
+    return state
+
+
+def server_of(scope: dict) -> str | None:
+    """`host:port` of the scope, for a request without a Host header."""
+    host, port = scope.get("server") or (None, None)
+    if host is None:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if scope.get("scheme", "http") in ("https", "wss") else 80
+    return host if port in (None, default) else f"{host}:{port}"
+
+
+async def respond(out: Any, send: Callable) -> None:
+    """`await response(scope, receive, send)`: any response, from code that has only the ASGI functions."""
+    if isinstance(out, ProxyStream):
+        raise RuntimeError("the answer of app.proxy() can only be sent by salama itself")
+    if isinstance(out, StreamingResponse):
+        await send({"type": "http.response.start", "status": out.status_code, "headers": _stream_headers(out)})
+        await _stream(out, send)
+    else:
+        status, raw, body = salama_core.response_parts(out)
+        await send({"type": "http.response.start", "status": status, "headers": raw})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+    if (tasks := getattr(out, "background", None)) is not None:
+        await tasks()
 
 
 def scope_headers(scope: dict) -> Headers:
@@ -201,16 +253,20 @@ class _Call:
             await send({"type": "http.response.start", "status": 200, "headers": raw + _cookies(out)})
             await send({"type": "http.response.body", "body": b"", "more_body": False, "salama.response": out})
         elif isinstance(out, StreamingResponse):
-            raw = [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in out.headers.items()]
-            if "content-type" not in out.headers and out.media_type:
-                raw.append((b"content-type", out.media_type.encode("latin-1")))
-            await send({"type": "http.response.start", "status": out.status_code, "headers": raw + _cookies(out)})
+            await send({"type": "http.response.start", "status": out.status_code, "headers": _stream_headers(out)})
             await _stream(out, send)
         else:
             self.background = out.background
             status, raw, body = salama_core.response_parts(out)
             await send({"type": "http.response.start", "status": status, "headers": raw})
             await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+def _stream_headers(out: Any) -> list:
+    raw = [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in out.headers.items()]
+    if "content-type" not in out.headers and out.media_type:
+        raw.append((b"content-type", salama_core.with_charset(out.media_type).encode("latin-1")))
+    return raw + _cookies(out)
 
 
 def _cookies(out: Any) -> list:

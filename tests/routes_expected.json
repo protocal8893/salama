@@ -1,0 +1,1589 @@
+{
+ "guard sync: good": [
+  200,
+  "application/json",
+  [
+   "ann",
+   "tea"
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard sync: no login, bad body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard sync: no login, no body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard sync: no login, good body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard sync: bad body": [
+  422,
+  "application/json",
+  [
+   [
+    "string_too_short",
+    [
+     "body",
+     "name"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard sync: no body": [
+  422,
+  "application/json",
+  [
+   [
+    "missing",
+    [
+     "body"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: good": [
+  200,
+  "application/json",
+  [
+   "ann",
+   "tea"
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: no login, bad body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: no login, no body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: no login, good body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: bad body": [
+  422,
+  "application/json",
+  [
+   [
+    "string_too_short",
+    [
+     "body",
+     "name"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard async: no body": [
+  422,
+  "application/json",
+  [
+   [
+    "missing",
+    [
+     "body"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard session: good": [
+  200,
+  "application/json",
+  "tea",
+  {},
+  [
+   "open",
+   "login",
+   "close"
+  ]
+ ],
+ "guard session: no login, bad body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "open",
+   "login",
+   "failed 401",
+   "close"
+  ]
+ ],
+ "guard session: no login, no body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "open",
+   "login",
+   "failed 401",
+   "close"
+  ]
+ ],
+ "guard session: no login, good body": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "open",
+   "login",
+   "failed 401",
+   "close"
+  ]
+ ],
+ "guard session: bad body": [
+  422,
+  "application/json",
+  [
+   [
+    "string_too_short",
+    [
+     "body",
+     "name"
+    ]
+   ]
+  ],
+  {},
+  [
+   "open",
+   "login",
+   "close"
+  ]
+ ],
+ "guard session: no body": [
+  422,
+  "application/json",
+  [
+   [
+    "missing",
+    [
+     "body"
+    ]
+   ]
+  ],
+  {},
+  [
+   "open",
+   "login",
+   "close"
+  ]
+ ],
+ "guard route: good": [
+  200,
+  "application/json",
+  [
+   5,
+   [
+    1,
+    2
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard route: no login, bad path": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard route: bad path and query": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "path",
+     "item_id"
+    ]
+   ],
+   [
+    "int_parsing",
+    [
+     "query",
+     "q",
+     1
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard page: good": [
+  200,
+  "application/json",
+  [
+   7,
+   "ann",
+   "db"
+  ],
+  {},
+  [
+   "page",
+   "login",
+   "open",
+   "close"
+  ]
+ ],
+ "guard page: bad query of another dependency, no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard page: bad query of another dependency": [
+  422,
+  "application/json",
+  [
+   [
+    "less_than_equal",
+    [
+     "query",
+     "limit"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login",
+   "open",
+   "close"
+  ]
+ ],
+ "guard nested: bad": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "n"
+    ]
+   ]
+  ],
+  {},
+  [
+   "page",
+   "login",
+   "outer"
+  ]
+ ],
+ "guard nested: bad inside": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "limit"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard nested: no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "page",
+   "login"
+  ]
+ ],
+ "guard pattern: no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard pattern: bad": [
+  422,
+  "application/json",
+  [
+   [
+    "string_pattern_mismatch",
+    [
+     "body",
+     "code"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard pattern: good": [
+  200,
+  "application/json",
+  "abc",
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard pattern in the query: no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard pattern in the query: bad": [
+  422,
+  "application/json",
+  [
+   [
+    "string_pattern_mismatch",
+    [
+     "query",
+     "code"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard background: no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "guard background: bad": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "n"
+    ]
+   ]
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "names: two defaults": [
+  200,
+  "application/json",
+  [
+   100,
+   [
+    5,
+    "GET",
+    null
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: sent": [
+  200,
+  "application/json",
+  [
+   7,
+   [
+    7,
+    "GET",
+    null
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: bad for both": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "limit"
+    ]
+   ],
+   [
+    "int_parsing",
+    [
+     "query",
+     "limit"
+    ]
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: two types": [
+  200,
+  "application/json",
+  [
+   "7",
+   7
+  ],
+  {},
+  [
+   "page"
+  ]
+ ],
+ "names: two types, no value": [
+  200,
+  "application/json",
+  [
+   "x",
+   10
+  ],
+  {},
+  [
+   "page"
+  ]
+ ],
+ "names: two types, wrong for one": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "limit"
+    ]
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: request is a body here": [
+  200,
+  "application/json",
+  [
+   "tea",
+   [
+    5,
+    "POST",
+    "milk"
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: path of two types": [
+  200,
+  "application/json",
+  [
+   "7",
+   7
+  ],
+  {},
+  []
+ ],
+ "names: path, wrong for one": [
+  422,
+  "application/json",
+  [
+   [
+    "greater_than_equal",
+    [
+     "path",
+     "item_id"
+    ]
+   ]
+  ],
+  {},
+  []
+ ],
+ "names: tasks and response": [
+  200,
+  "application/json",
+  "ok",
+  {
+   "x-dep": "1",
+   "x-route": "1"
+  },
+  [
+   "from the dependency",
+   "from the route"
+  ]
+ ],
+ "route_class: dict": [
+  200,
+  "application/json",
+  {
+   "n": 4,
+   "b": 2
+  },
+  {
+   "x-length": "2",
+   "x-model": "none"
+  },
+  [
+   "before GET /outside/v1/stamped/dict"
+  ]
+ ],
+ "route_class: bad input": [
+  418,
+  "application/json",
+  {
+   "wrong": [
+    [
+     "query",
+     "n"
+    ]
+   ]
+  },
+  {},
+  [
+   "before GET /outside/v1/stamped/dict"
+  ]
+ ],
+ "route_class: response_model, status, cookie": [
+  201,
+  "application/json",
+  {
+   "name": "tea",
+   "price": 2.0
+  },
+  {
+   "x-length": "2",
+   "x-model": "item",
+   "set-cookie": "a=b; path=/; samesite=lax"
+  },
+  [
+   "before GET /outside/v1/stamped/model"
+  ]
+ ],
+ "route_class: dependency": [
+  200,
+  "application/json",
+  {
+   "name": "tea",
+   "price": 1.5
+  },
+  {
+   "x-length": "2",
+   "x-model": "item"
+  },
+  [
+   "before POST /outside/v1/stamped/item",
+   "login"
+  ]
+ ],
+ "route_class: no login, bad body": [
+  401,
+  "application/json",
+  {
+   "detail": "seen: who are you?"
+  },
+  {},
+  [
+   "before POST /outside/v1/stamped/item",
+   "login"
+  ]
+ ],
+ "route_class: bad body": [
+  418,
+  "application/json",
+  {
+   "wrong": [
+    [
+     "body",
+     "name"
+    ]
+   ]
+  },
+  {},
+  [
+   "before POST /outside/v1/stamped/item",
+   "login"
+  ]
+ ],
+ "route_class: error": [
+  409,
+  "application/json",
+  {
+   "detail": "seen: taken"
+  },
+  {},
+  [
+   "before GET /outside/v1/stamped/error"
+  ]
+ ],
+ "route_class: left alone": [
+  200,
+  "application/json",
+  [
+   1
+  ],
+  {},
+  []
+ ],
+ "route_class: stream": [
+  200,
+  "text/plain",
+  "ab",
+  {
+   "x-model": "none"
+  },
+  [
+   "before GET /outside/v1/stamped/stream"
+  ]
+ ],
+ "views: list": [
+  200,
+  "application/json",
+  [
+   "ann",
+   "EUR",
+   2
+  ],
+  {},
+  [
+   "login"
+  ]
+ ],
+ "views: no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "views: add": [
+  201,
+  "application/json",
+  {
+   "name": "tea-7",
+   "price": 1.5
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "views: added later": [
+  404,
+  "application/json",
+  {
+   "detail": "Not Found"
+  },
+  {},
+  []
+ ],
+ "routes: removed": [
+  404,
+  "application/json",
+  {
+   "detail": "Not Found"
+  },
+  {},
+  []
+ ],
+ "routes: kept": [
+  200,
+  "application/json",
+  "kept",
+  {},
+  []
+ ],
+ "routes: add_api_route": [
+  202,
+  "application/json",
+  "kept",
+  {},
+  []
+ ],
+ "yield: lines": [
+  200,
+  "application/jsonl",
+  "{\"i\": 0}\n{\"i\": 1}\n",
+  {},
+  []
+ ],
+ "yield: nothing": [
+  200,
+  "application/jsonl",
+  "",
+  {},
+  []
+ ],
+ "yield: items, dependency open": [
+  200,
+  "application/jsonl",
+  "{\"name\":\"tea\",\"price\":3.0}\n{\"name\":\"milk\",\"price\":1.5}\n",
+  {},
+  [
+   "open",
+   "first",
+   "last",
+   "close"
+  ]
+ ],
+ "yield: events": [
+  200,
+  "text/event-stream",
+  "event: start\ndata: {\"a\": 1}\nid: 1\nretry: 10\n\ndata: \"text\"\n\n: note\ndata: two\ndata: lines\n\ndata: {\"name\":\"tea\",\"price\":1.5}\n\n: end\n\n",
+  {
+   "cache-control": "no-cache",
+   "x-accel-buffering": "no"
+  },
+  [
+   "login"
+  ]
+ ],
+ "yield: events, no login": [
+  401,
+  "application/json",
+  {
+   "detail": "who are you?"
+  },
+  {},
+  [
+   "login"
+  ]
+ ],
+ "yield: events of a model, sync": [
+  200,
+  "text/event-stream",
+  "data: {\"name\":\"tea\",\"price\":2.0}\n\ndata: {\"name\":\"milk\",\"price\":1.5}\n\n",
+  {
+   "cache-control": "no-cache",
+   "x-accel-buffering": "no"
+  },
+  []
+ ],
+ "yield: events, bad body": [
+  422,
+  "application/json",
+  [
+   [
+    "string_too_short",
+    [
+     "body",
+     "name"
+    ]
+   ]
+  ],
+  {},
+  []
+ ],
+ "yield: headers, status, tasks": [
+  203,
+  "application/jsonl",
+  "1\n",
+  {},
+  [
+   "streamed",
+   "after the stream"
+  ]
+ ],
+ "yield: raw": [
+  200,
+  "",
+  "ab",
+  {},
+  []
+ ],
+ "yield: bad input": [
+  422,
+  "application/json",
+  [
+   [
+    "int_parsing",
+    [
+     "query",
+     "n"
+    ]
+   ]
+  ],
+  {},
+  []
+ ],
+ "openapi": {
+  "get /log": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /guard/sync": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /guard/async": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "put /guard/route/{item_id}": [
+   [
+    [
+     "item_id",
+     "path"
+    ],
+    [
+     "q",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /guard/page": [
+   [
+    [
+     "limit",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /guard/session": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /guard/nested": [
+   [
+    [
+     "limit",
+     "query"
+    ],
+    [
+     "n",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /guard/pattern": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /guard/pattern": [
+   [
+    [
+     "code",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /guard/background": [
+   [
+    [
+     "n",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /names": [
+   [
+    [
+     "limit",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /names/types": [
+   [
+    [
+     "limit",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /names/request": [
+   [
+    [
+     "limit",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /names/path/{item_id}": [
+   [
+    [
+     "item_id",
+     "path"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /names/tasks": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /outside/v1/stamped/dict": [
+   [
+    [
+     "n",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /outside/v1/stamped/model": [
+   [],
+   null,
+   {
+    "201": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /outside/v1/stamped/item": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /outside/v1/stamped/error": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /outside/v1/stamped/plain": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /outside/v1/stamped/stream": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /v2/shop": [
+   [
+    [
+     "currency",
+     "query"
+    ],
+    [
+     "limit",
+     "query"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   [
+    "shop",
+    "shop"
+   ],
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /v2/shop/{item_id}": [
+   [
+    [
+     "currency",
+     "query"
+    ],
+    [
+     "item_id",
+     "path"
+    ],
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   [
+    "shop",
+    "shop"
+   ],
+   {
+    "201": {
+     "application/json": [
+      "schema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /v2/later/on": [
+   [],
+   [
+    "shop"
+   ],
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /kept": [
+   [],
+   null,
+   {
+    "200": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "put /added": [
+   [],
+   null,
+   {
+    "202": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /added": [
+   [],
+   null,
+   {
+    "202": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /yield/lines": [
+   [
+    [
+     "n",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/jsonl": [
+      "itemSchema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /yield/items": [
+   [],
+   null,
+   {
+    "200": {
+     "application/jsonl": [
+      "itemSchema"
+     ]
+    }
+   }
+  ],
+  "get /yield/events": [
+   [
+    [
+     "x-token",
+     "header"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "text/event-stream": [
+      "itemSchema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "post /yield/events": [
+   [],
+   null,
+   {
+    "200": {
+     "text/event-stream": [
+      "itemSchema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ],
+  "get /yield/headers": [
+   [],
+   null,
+   {
+    "203": {
+     "application/jsonl": [
+      "itemSchema"
+     ]
+    }
+   }
+  ],
+  "get /yield/raw": [
+   [],
+   null,
+   {
+    "200": {}
+   }
+  ],
+  "get /yield/error": [
+   [
+    [
+     "n",
+     "query"
+    ]
+   ],
+   null,
+   {
+    "200": {
+     "application/jsonl": [
+      "itemSchema"
+     ]
+    },
+    "422": {
+     "application/json": [
+      "schema"
+     ]
+    }
+   }
+  ]
+ },
+ "contexts": {
+  "GET /log": false,
+  "POST /guard/sync": true,
+  "POST /guard/async": false,
+  "PUT /guard/route/{item_id}": true,
+  "GET /guard/page": true,
+  "POST /guard/session": true,
+  "GET /guard/nested": true,
+  "POST /guard/pattern": true,
+  "GET /guard/pattern": false,
+  "GET /guard/background": true,
+  "GET /names": false,
+  "GET /names/types": false,
+  "POST /names/request": false,
+  "GET /names/path/{item_id}": false,
+  "GET /names/tasks": false,
+  "GET /outside/v1/stamped/dict": false,
+  "GET /outside/v1/stamped/model": false,
+  "POST /outside/v1/stamped/item": true,
+  "GET /outside/v1/stamped/error": false,
+  "GET /outside/v1/stamped/plain": false,
+  "GET /outside/v1/stamped/stream": false,
+  "GET /v2/shop": true,
+  "POST /v2/shop/{item_id}": true,
+  "GET /v2/later/on": false,
+  "GET /kept": false,
+  "POST /added": false,
+  "PUT /added": false,
+  "GET /yield/lines": false,
+  "GET /yield/items": false,
+  "GET /yield/events": true,
+  "POST /yield/events": false,
+  "GET /yield/headers": false,
+  "GET /yield/raw": false,
+  "GET /yield/error": false
+ }
+}

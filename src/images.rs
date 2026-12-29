@@ -341,10 +341,22 @@ pub async fn handle(m: Arc<ImageMount>, req: Request<Incoming>) -> Resp {
         None => {
             let cell = m.inflight.lock().unwrap().entry(key.clone()).or_default().clone();
             let r = cell
-                .get_or_init(|| produce(m.clone(), rel.clone(), remote, width, want, key.clone(), false))
+                .get_or_init(|| async {
+                    // another request may have finished this variant after the look above
+                    let made = m.memory.read().unwrap().get(&key).cloned();
+                    match made {
+                        Some(v) => Ok(v),
+                        None => produce(m.clone(), rel.clone(), remote, width, want, key.clone(), false).await,
+                    }
+                })
                 .await
                 .clone();
-            m.inflight.lock().unwrap().remove(&key);
+            // only our own cell: a later request may have started a new one
+            let mut inflight = m.inflight.lock().unwrap();
+            if inflight.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                inflight.remove(&key);
+            }
+            drop(inflight);
             r
         }
     };

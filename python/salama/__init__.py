@@ -46,7 +46,7 @@ import time
 import re
 import traceback
 import json as _json
-import types
+import types as _types  # salama.types is another module
 import typing
 import warnings
 from urllib.parse import quote as _quote
@@ -75,12 +75,6 @@ _REQ = "__salama_request__"  # hidden plan parameter used by middleware
 _WS_VIA: contextvars.ContextVar = contextvars.ContextVar("salama_ws", default=None)  # (receive, send) of ASGI middleware
 
 
-def _charset(media_type: str | None) -> str | None:
-    if media_type and media_type.startswith("text/") and "charset" not in media_type and media_type != "text/event-stream":
-        return media_type + "; charset=utf-8"
-    return media_type
-
-
 class Response:
     """Return this from a handler (or middleware) to control status and headers.
 
@@ -99,13 +93,35 @@ class Response:
         self.content = content
         self.status_code = status_code
         self.headers = Headers(headers)
-        self.media_type = _charset(media_type)
-        self.body = body
+        self.media_type = media_type  # Rust adds the charset of a text
+        self._body = body
         self._cookies: list[str] = []
+
+    @property
+    def body(self) -> bytes:
+        """What is sent. Set it to send something else."""
+        b = self._body
+        if b is None:  # Rust encodes the content when the response is sent; this is for code that looks before that
+            return salama_core.response_parts(self)[2]
+        return b.encode() if isinstance(b, str) else b
+
+    @property
+    def raw_headers(self) -> tuple[tuple[bytes, bytes], ...]:
+        """The headers as they are sent, cookies too. Change them with `headers` and `set_cookie`."""
+        return tuple(salama_core.response_parts(self)[1])
+
+    @body.setter
+    def body(self, value: bytes | str | None) -> None:
+        self._body = value
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        """Send it as an ASGI app, for middleware that answers by itself: `await JSONResponse(...)(scope, receive, send)`."""
+        from ._asgi import respond
+        await respond(self, send)
 
     def set_cookie(self, key: str, value: str = "", max_age: int | None = None, expires: Any = None, path: str | None = "/",
                    domain: str | None = None, secure: bool = False, httponly: bool = False,
-                   samesite: str | None = "lax") -> None:
+                   samesite: str | None = "lax", partitioned: bool = False) -> None:
         """Add a Set-Cookie header (same arguments as in FastAPI)."""
         import email.utils
         import http.cookies
@@ -133,12 +149,13 @@ class Response:
             if samesite.lower() not in ("lax", "strict", "none"):
                 raise ValueError("samesite must be 'lax', 'strict' or 'none'")
             m["samesite"] = samesite
-        self._cookies.append(c.output(header="").strip())
+        # http.cookies knows Partitioned since Python 3.14
+        self._cookies.append(c.output(header="").strip() + ("; Partitioned" if partitioned else ""))
 
     def delete_cookie(self, key: str, path: str = "/", domain: str | None = None, secure: bool = False,
-                      httponly: bool = False, samesite: str | None = "lax") -> None:
+                      httponly: bool = False, samesite: str | None = "lax", partitioned: bool = False) -> None:
         self.set_cookie(key, "", max_age=0, expires=0, path=path, domain=domain, secure=secure, httponly=httponly,
-                        samesite=samesite)
+                        samesite=samesite, partitioned=partitioned)
 
     def __repr__(self) -> str:
         return f"<Response {self.status_code}>"
@@ -148,8 +165,8 @@ class JSONResponse(Response):
     def __init__(self, content: Any = None, status_code: int = 200, headers: dict | None = None,
                  media_type: str | None = None, body: bytes | str | None = None, background: Any = None):
         if isinstance(content, str) and body is None:  # a JSON string, not plain text
-            body, media_type = _json.dumps(content, ensure_ascii=False).encode(), media_type or "application/json"
-        super().__init__(content, status_code, headers, media_type, body, background)
+            body = _json.dumps(content, ensure_ascii=False).encode()
+        super().__init__(content, status_code, headers, media_type or "application/json", body, background)
 
 
 class PlainTextResponse(Response):
@@ -174,19 +191,26 @@ class RedirectResponse(Response):
 
 class FileResponse(Response):
     """A file as the response. It is read into memory: for a folder of files, or big ones, use
-    `app.mount_static`, which streams them from Rust. `filename` makes browsers download it."""
+    `app.mount_static`, which streams them from Rust. `filename` makes browsers download it, or only names it with
+    `content_disposition_type="inline"`."""
 
     def __init__(self, path: Any, status_code: int = 200, headers: dict | None = None, media_type: str | None = None,
-                 filename: str | None = None, background: Any = None):
+                 filename: str | None = None, background: Any = None, content_disposition_type: str = "attachment"):
         import urllib.parse
 
         media_type = media_type or mimetypes.guess_type(str(filename or path))[0] or "application/octet-stream"
-        if media_type.startswith("text/") and "charset" not in media_type:
-            media_type += "; charset=utf-8"
         super().__init__(body=_FsPath(path).read_bytes(), status_code=status_code, headers=headers, media_type=media_type,
                          background=background)
+        self.path = path
+        self.filename = filename
         if filename is not None:
-            self.headers.setdefault("content-disposition", f"attachment; filename*=utf-8''{urllib.parse.quote(filename)}")
+            quoted = urllib.parse.quote(filename)
+            name = f'filename="{filename}"' if quoted == filename else f"filename*=utf-8''{quoted}"
+            self.headers.setdefault("content-disposition", f"{content_disposition_type}; {name}")
+
+    @property
+    def body(self) -> bytes:  # as in Starlette, where code tells files from other responses this way
+        raise AttributeError("a FileResponse has no body; read its path")
 
 
 class BackgroundTasks:
@@ -346,10 +370,15 @@ class StreamingResponse:
         self.content = content
         self.status_code = status_code
         self.headers = Headers(headers)
-        self.media_type = _charset(media_type)
+        self.media_type = media_type  # Rust adds the charset of a text
         self.buffer = buffer
         self.timeout = timeout
         self._cookies: list[str] = []
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        """Send it as an ASGI app, as Response does."""
+        from ._asgi import respond
+        await respond(self, send)
 
     set_cookie, delete_cookie = Response.set_cookie, Response.delete_cookie
 
@@ -1092,6 +1121,7 @@ def _worker_main(app: "Salama", sock: socket.socket | None, host: str, port: int
 _SCALARS = {int: "int", float: "float", str: "str", bool: "bool"}
 _HOST_HEADER = re.compile(r"(?:[A-Za-z0-9._~%!$&'()*+,;=-]+|\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?")
 _LIFESPANS: dict = {}  # event loop -> entered lifespan context
+_LOOP_THREADS: dict = {}  # event loop -> its thread, which closes it
 _PATH_PARAM = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*)(?::path)?}")
 _REST_PARAM = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*):path}")  # `{name:path}`: the rest of the path, with its slashes
 
@@ -1356,12 +1386,12 @@ async def _afinish_deps(cleanup: list, exc: BaseException | None) -> None:
 class _Dep:
     """A resolved dependency: function, its own sub-dependencies and plan params."""
 
-    def __init__(self, fn: Callable, args: list[str], deps: dict[str, "_Dep"], use_cache: bool = True):
+    def __init__(self, fn: Callable, args: dict[str, str], deps: dict[str, "_Dep"], use_cache: bool = True):
         self.use_cache = use_cache
         if not (inspect.isroutine(fn) or inspect.isclass(fn) or isinstance(fn, functools.partial)):
             fn = fn.__call__  # an object that can be called: look at its method
         self.fn = self.key = fn  # key: which calls share one result in a request
-        self.args = args  # names of plain (request) params it takes
+        self.args = args  # its plain (request) params: {name: name in the plan}
         self.deps = deps  # param name -> sub-dependency
         self.is_gen = inspect.isgeneratorfunction(fn)
         self.is_agen = inspect.isasyncgenfunction(fn)
@@ -1373,7 +1403,7 @@ def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
     if typing.get_origin(tp) is typing.Annotated:
         tp = typing.get_args(tp)[0]
     origin = typing.get_origin(tp)
-    if origin in (typing.Union, types.UnionType):
+    if origin in (typing.Union, _types.UnionType):
         args = [a for a in typing.get_args(tp) if a is not type(None)]
         if len(args) == 1 and len(typing.get_args(tp)) == 2:
             return args[0], True
@@ -1803,6 +1833,40 @@ def _openapi_schema(kind: Any) -> dict:
     }
 
 
+def _path_by_name(names: list, name: str, path_params: dict) -> tuple:
+    """(the URLPath of the route `name`, or None; the parameters of the routes with that name that did not fit)."""
+    wanted = []
+    for route, path, protocol in names:
+        if route != name:
+            continue
+        params = _PATH_PARAM.findall(path)
+        if set(params) != path_params.keys():
+            wanted.append(f"({', '.join(params)})")
+            continue
+        rest = set(_REST_PARAM.findall(path))
+
+        def fill(m: re.Match) -> str:
+            value = str(path_params[m[1]])
+            if m[1] in rest:
+                return _quote(value.lstrip("/"), safe="/~!$&'()*+,;=:@")
+            if not value:
+                raise ValueError(f"url for {name!r}: {m[1]} is empty, and no route matches an empty part")
+            return _quote(value, safe="~!$&'()*+,;=:@")
+        return URLPath(_PATH_PARAM.sub(fill, path), protocol), wanted
+    return None, wanted
+
+
+def _embedded(bodies: list) -> bool:
+    """Is each body parameter a key of the JSON body? As in FastAPI, by their names in the functions, not the aliases
+    (a second `item`, of a dependency, is `item:2` in the plan)."""
+    return len({p[0].split(":")[0] for p in bodies}) > 1 or any(p[6] for p in bodies)
+
+
+def _static_files() -> type:
+    from .staticfiles import StaticFiles
+    return StaticFiles
+
+
 def _join_path(*parts: str) -> str:
     out = "".join(p.rstrip("/") if i < len(parts) - 1 else p for i, p in enumerate(parts) if p)
     return out if out.startswith("/") else "/" + out
@@ -1832,7 +1896,7 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
             if adapter is not None:
                 try:
                     out = adapter.validate_python(out, from_attributes=True)
-                    if straight and not isinstance(out, (str, bytes)):  # those are not sent as JSON
+                    if straight:
                         return RawJSON(adapter.dump_json(out, **dump_json))
                     out = adapter.dump_python(out, **dump)
                 except ValueError as e:
@@ -1841,7 +1905,7 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
             code = (resp.status_code if resp is not None else None) or status_code
             if response_class is not None:
                 out = response_class(out, status_code=code)
-            elif force_json and isinstance(out, str):
+            elif isinstance(out, str) and (force_json or adapter is not None):  # with a response_model it is JSON
                 out = JSONResponse(out, status_code=code)
             elif code != 200 or resp is not None:
                 out = Response(out, status_code=code)
@@ -1879,34 +1943,183 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
     return wrapped, is_async
 
 
-def _wrap_input(handler: Callable, is_async: bool, checks: list) -> Callable:
-    """Run pydantic on the parameters Rust could not check. checks: (name, adapter or None,
-    location for errors, default, default_factory)."""
-    def convert(values: dict) -> None:
-        errors: list = []
-        for name, adapter, loc, default, factory in checks:
-            v = values[name]
-            if v is _MISSING:
-                values[name] = factory() if factory is not None else default
-            elif adapter is not None:
-                try:
-                    values[name] = adapter.validate_python(v)
-                except ValueError as e:
-                    if not hasattr(e, "errors"):
-                        raise
-                    errors += _pydantic_errors(e, loc)
-        if errors:
-            raise RequestValidationError(errors)
+class _Invalid:
+    """In place of an argument that did not pass its checks."""
 
+    def __repr__(self) -> str:
+        return "<invalid>"
+
+
+_INVALID = _Invalid()
+
+
+def _convert(values: dict, checks: list) -> list:
+    """Run pydantic on the parameters Rust could not check; the errors. checks: (name, adapter or None,
+    location for errors, default, default_factory)."""
+    errors: list = []
+    for name, adapter, loc, default, factory in checks:
+        v = values[name]
+        if v is _INVALID:
+            continue
+        if v is _MISSING:
+            values[name] = factory() if factory is not None else default
+        elif adapter is not None:
+            try:
+                values[name] = adapter.validate_python(v)
+            except ValueError as e:
+                if not hasattr(e, "errors"):
+                    raise
+                errors += _pydantic_errors(e, loc)
+                values[name] = _INVALID
+    return errors
+
+
+def _same_param(a: tuple, b: tuple) -> bool:
+    """Are two parameters of one name, as (type, default), declared in the same way?"""
+    def same(x: Any, y: Any) -> bool:
+        if x is y:
+            return True
+        if type(x) is not type(y):
+            return False
+        if isinstance(x, _Marker):
+            return all(same(v, vars(y).get(k)) for k, v in vars(x).items())
+        if typing.get_origin(x) is typing.Annotated:
+            return x.__origin__ == y.__origin__ and len(x.__metadata__) == len(y.__metadata__) and all(
+                map(same, x.__metadata__, y.__metadata__))
+        try:
+            return bool(x == y)
+        except Exception:  # noqa: BLE001  a default that cannot be compared
+            return False
+    return same(a[0], b[0]) and same(a[1], b[1])
+
+
+def _guard(deps: dict, info: dict) -> tuple[Callable, bool]:
+    """(run(values), is it async): the dependencies of a route whose input is wrong. As in FastAPI they still run,
+    except those that need what is wrong, so without a login the answer is 401 and not what is wrong."""
+    def any_async(ds: dict) -> bool:
+        return any(d.is_async or any_async(d.deps) for d in ds.values())
+
+    def inject(values: dict) -> None:
+        if info["response"] is not None:
+            values[info["response"]] = Response(status_code=None)
+        if info["tasks"] is not None:
+            values[info["tasks"]] = BackgroundTasks()
+
+    def arguments(d: _Dep, values: dict, subs: dict) -> dict | None:
+        kw = {**{n: values[k] for n, k in d.args.items()}, **subs}
+        return None if any(v is _INVALID for v in kw.values()) else kw
+
+    if any_async(deps):
+        async def aresolve(d: _Dep, values: dict, cache: dict, cleanup: list) -> Any:
+            if d.use_cache and d.key in cache:
+                return cache[d.key]
+            kw = arguments(d, values, {n: await aresolve(sub, values, cache, cleanup) for n, sub in d.deps.items()})
+            if kw is None:
+                out = _INVALID
+            elif d.is_agen:
+                gen = d.fn(**kw)
+                out = await gen.__anext__()
+                cleanup.append(gen)
+            elif d.is_gen:
+                gen = d.fn(**kw)
+                out = next(gen)
+                cleanup.append(gen)
+            else:
+                out = d.fn(**kw)
+                if d.is_async:
+                    out = await out
+            cache[d.key] = out
+            return out
+
+        async def arun(values: dict, converted: bool = False) -> None:
+            inject(values)
+            cache: dict = {}
+            cleanup: list = []
+            exc = None
+            try:
+                if not converted:
+                    _convert(values, info["checks"])
+                for d in deps.values():
+                    await aresolve(d, values, cache, cleanup)
+            except BaseException as e:
+                exc = e
+                raise
+            finally:
+                await _afinish_deps(cleanup, exc)
+        return arun, True
+
+    def resolve(d: _Dep, values: dict, cache: dict, cleanup: list) -> Any:
+        if d.use_cache and d.key in cache:
+            return cache[d.key]
+        kw = arguments(d, values, {n: resolve(sub, values, cache, cleanup) for n, sub in d.deps.items()})
+        if kw is None:
+            out = _INVALID
+        elif d.is_gen:
+            gen = d.fn(**kw)
+            out = next(gen)
+            cleanup.append(gen)
+        else:
+            out = d.fn(**kw)
+        cache[d.key] = out
+        return out
+
+    def run(values: dict, converted: bool = False) -> None:
+        inject(values)
+        cache: dict = {}
+        cleanup: list = []
+        exc = None
+        try:
+            if not converted:
+                _convert(values, info["checks"])
+            for d in deps.values():
+                resolve(d, values, cache, cleanup)
+        except BaseException as e:
+            exc = e
+            raise
+        finally:
+            _finish_deps(cleanup, exc)
+    return run, False
+
+
+def _wrap_input(handler: Callable, is_async: bool, checks: list, guard: tuple | None = None) -> Callable:
+    """Check what Rust could not (see _convert) before the handler; with errors, only the dependencies run."""
     if is_async:
         async def checked(**values):
-            convert(values)
+            if errors := _convert(values, checks):
+                if guard is not None:
+                    out = guard[0](values, True)
+                    if guard[1]:
+                        await out
+                raise RequestValidationError(errors)
             return await handler(**values)
     else:
         def checked(**values):
-            convert(values)
+            if errors := _convert(values, checks):
+                if guard is not None:
+                    guard[0](values, True)
+                raise RequestValidationError(errors)
             return handler(**values)
     return checked
+
+
+def _with_request(plan: list) -> tuple[list, str, bool]:
+    """(plan, the name of its request parameter, was it added: then the handler must not get it)"""
+    name = next((n for n, src, *_ in plan if src == "request"), None)
+    if name is not None:
+        return plan, name, False
+    return plan + [(_REQ, "request", "any", False, None)], _REQ, True
+
+
+def _customized(custom: Callable, run_custom: Callable, handler: Callable, is_async: bool, plan: list) -> tuple:
+    """(handler, True, plan) of a route whose route_class has its own get_route_handler()."""
+    plan, req_name, hidden = _with_request(plan)
+
+    async def wrapped(**values):
+        request = values.pop(req_name) if hidden else values[req_name]
+        if is_async:
+            return await run_custom(custom, request, lambda: handler(**values))
+        return await run_custom(custom, request, lambda: asyncio.to_thread(handler, **values))
+    return wrapped, True, plan
 
 
 class RawJSON:
@@ -2299,6 +2512,12 @@ class _RouteMethods:
             return fn
         return decorator
 
+    def add_api_route(self, path: str, endpoint: Callable, *, methods: list[str] | None = None, **kw) -> None:
+        self.api_route(path, methods=methods or ["GET"], **kw)(endpoint)
+
+    def add_api_websocket_route(self, path: str, endpoint: Callable, name: str | None = None, **kw) -> None:
+        self.websocket(path, name=name, **kw)(endpoint)
+
 
 def _merge_route(kw: dict, tags: list, dependencies: list, responses: dict | None = None) -> dict:
     """Options of a router (or include_router) put in front of those of its route."""
@@ -2349,7 +2568,7 @@ class APIRouter(_RouteMethods):
     def __init__(self, prefix: str = "", tags: list[str] | None = None, dependencies: list[Depends] | None = None,
                  responses: dict | None = None, *, default_response_class: type | None = None,
                  deprecated: bool | None = None, include_in_schema: bool = True,
-                 generate_unique_id_function: Callable | None = None):
+                 generate_unique_id_function: Callable | None = None, route_class: type | None = None):
         if prefix and not prefix.startswith("/"):
             raise SalamaError(f"APIRouter(prefix={prefix!r}): the prefix must start with '/'")
         self.prefix = prefix.rstrip("/")
@@ -2358,11 +2577,24 @@ class APIRouter(_RouteMethods):
         self.responses = dict(responses or {})
         self._options = {"response_class": default_response_class, "deprecated": deprecated,
                          "include_in_schema": include_in_schema, "generate_unique_id_function": generate_unique_id_function}
-        self._entries: list[tuple[str, str, Callable, dict]] = []
+        #: a subclass of salama.routing.APIRoute with its own get_route_handler(), for the routes added from now on
+        self.route_class = route_class
+        #: salama.routing.APIRoute and APIWebSocketRoute objects; changes count until the router is included
+        self.routes: list = []
+
+    def _add(self, method: str, path: str, fn: Any, kw: dict) -> None:
+        from .routing import _Frontend, APIRoute, APIWebSocketRoute
+        if method == "FRONTEND":
+            self.routes.append(_Frontend(path, fn))
+        elif method == "WEBSOCKET":
+            self.routes.append(APIWebSocketRoute(path, fn, **kw))
+        else:
+            self.routes.append((kw.get("route_class") or APIRoute)(path, fn, methods=[method], **kw))
 
     def route(self, method: str, path: str, **kw) -> Callable[[Callable], Callable]:
         def decorator(fn: Callable) -> Callable:
-            self._entries.append((method.upper(), path, fn, kw))
+            options = kw if self.route_class is None else {"route_class": self.route_class, **kw}
+            self._add(method.upper(), self.prefix + path, fn, dict(options))
             return fn
 
         return decorator
@@ -2371,42 +2603,55 @@ class APIRouter(_RouteMethods):
                        dependencies: list[Depends] | None = None, responses: dict | None = None, *,
                        default_response_class: type | None = None, deprecated: bool | None = None,
                        include_in_schema: bool = True, generate_unique_id_function: Callable | None = None) -> None:
-        self._entries += router._collect(prefix, tags, dependencies, responses, {
-            "response_class": default_response_class, "deprecated": deprecated, "include_in_schema": include_in_schema,
-            "generate_unique_id_function": generate_unique_id_function})
+        if router is self:
+            raise SalamaError("include_router(): the router would be included in itself")
+        for entry in router._collect(prefix, tags, dependencies, responses, {
+                "response_class": default_response_class, "deprecated": deprecated, "include_in_schema": include_in_schema,
+                "generate_unique_id_function": generate_unique_id_function}):
+            method, path, fn, kw = entry
+            self._add(method, self.prefix + path, fn, kw)
+
+    def url_path_for(self, name: str, /, **path_params: Any) -> URLPath:
+        """The path of one of this router's routes, as Salama.url_path_for: with the prefix of the router, but
+        without the one it is included with."""
+        from .routing import WebSocketRoute
+        names = [(r.name, r.path, "websocket" if isinstance(r, WebSocketRoute) else "http") for r in self.routes]
+        found, wanted = _path_by_name(names, name, path_params)
+        if found is None:
+            raise NoMatchFound(f"{name!r} takes the path parameters {' or '.join(dict.fromkeys(wanted))}, "
+                               f"not ({', '.join(path_params)})" if wanted else f"no route of this router is named {name!r}")
+        return found
 
     def frontend(self, path: str, *, directory: Any, fallback: str | None = "auto", check_dir: Any = "auto") -> None:
         """Like Salama.frontend, under the prefix of this router."""
         spec = _frontend_spec(path, directory, fallback, check_dir, self.dependencies)
-        self._entries.append(("FRONTEND", spec[0], spec, {}))
-
-    @property
-    def routes(self) -> list:
-        """The routes so far, as `salama.routing.APIRoute`."""
-        from .routing import APIRoute
-        return [APIRoute(m, _join_path(self.prefix, p), fn, kw, kw.get("name") or fn.__name__)
-                for m, p, fn, kw in self._entries if m not in ("WEBSOCKET", "FRONTEND")]
+        self._add("FRONTEND", self.prefix + spec[0], spec, {})
 
     def _collect(self, prefix: str, tags, dependencies, responses, options: dict | None = None) -> list[tuple]:
         """This router's routes as whoever includes it sees them."""
+        from .routing import APIRoute, APIWebSocketRoute
         out = []
         deps = list(dependencies or []) + self.dependencies
-        for method, path, fn, kw in self._entries:
-            if method == "FRONTEND":
-                if deps:
-                    _frontend_spec(path, fn[1], "auto", False, deps)
-            elif method == "WEBSOCKET":
-                kw = {**kw, "dependencies": deps + list(kw.get("dependencies") or [])}
-            else:
-                kw = _merge_route(kw, list(tags or []) + self.tags, deps, {**(responses or {}), **self.responses})
+        for r in self.routes:
+            path = _join_path(prefix, r.path)
+            if isinstance(r, APIRoute):
+                kw = _merge_route(r._meta, list(tags or []) + self.tags, deps, {**(responses or {}), **self.responses})
                 kw = _merge_options(kw, self._options, options or {})
-            out.append((method, _join_path(prefix, self.prefix, path), fn, kw))
+                out += [(m, path, r.endpoint, kw) for m in sorted(r.methods)]
+            elif isinstance(r, APIWebSocketRoute):
+                out.append(("WEBSOCKET", path, r.endpoint, {**r._meta, "dependencies": deps + list(r._meta.get("dependencies") or [])}))
+            elif hasattr(r, "spec"):
+                if deps:
+                    _frontend_spec(r.path, r.spec[1], "auto", False, deps)
+                out.append(("FRONTEND", path, r.spec, {}))
+            else:
+                raise SalamaError(f"router.routes has {r!r}, which is not a route of salama.routing")
         return out
 
     def websocket(self, path: str, **kw):
         """Like Salama.websocket."""
         def decorator(fn: Callable) -> Callable:
-            self._entries.append(("WEBSOCKET", path, fn, kw))
+            self._add("WEBSOCKET", self.prefix + path, fn, dict(kw))
             return fn
         return decorator
 
@@ -2470,7 +2715,7 @@ class Salama(_RouteMethods):
         self._guard: tuple = (None, True, False)  # checked first, in Rust: allowed hosts, www redirect, https only
         self._cors: tuple | None = None
         self._meta: dict[tuple[str, str], dict] = {}
-        self._statics: list[tuple[str, str, str, str | None]] = []  # the last one: see frontend()
+        self._statics: list[tuple[str, str, str, str | None, bool]] = []  # the last one: see frontend()
         self._unique_id = generate_unique_id_function
         self._mounts: list[tuple[str, Salama, str | None, int]] = []  # (prefix, app, name, routes before it)
         self._images: list[tuple] = []
@@ -2493,6 +2738,7 @@ class Salama(_RouteMethods):
         self._swagger = dict(swagger_ui_parameters or {})
         self._responses, self._response_class = dict(responses or {}), default_response_class
         self._rebuild: dict[tuple[str, str], Callable] = {}  # route -> makes it again (dependency_overrides)
+        self.route_class: type | None = None  # as APIRouter(route_class=...), for the routes of the app itself
 
     def __reduce__(self):
         # Worker processes re-import the app module and look the app up by name.
@@ -2512,11 +2758,13 @@ class Salama(_RouteMethods):
               response_model_exclude_unset: bool = False, response_model_exclude_defaults: bool = False,
               response_model_include: Any = None, response_model_exclude: Any = None,
               response_model_by_alias: bool = True,
-              generate_unique_id_function: Callable | None = None) -> Callable[[Callable], Callable]:
+              generate_unique_id_function: Callable | None = None, route_class: type | None = None) -> Callable[[Callable], Callable]:
         """Register a handler. `response_model` filters and serializes the result (and documents it);
         without it a `-> Model` return annotation is used, as in FastAPI (`response_model=None`
         turns that off). `status_code` is the success status (e.g. 201), `tags` group routes in
         /docs, `dependencies=[Depends(f)]` run first and their results are not used.
+        A handler that yields sends each item as a line of JSON, or as an event with
+        `response_class=EventSourceResponse`.
 
         `cache=SECONDS` (GET only) keeps 200 responses in memory, keyed by path + query (+ the
         request headers named in `vary`), and answers repeats from Rust without running Python.
@@ -2530,7 +2778,15 @@ class Salama(_RouteMethods):
         if vary_list and cache is None:
             raise SalamaError(f"{method.upper()} {path}: vary= needs cache=SECONDS")
 
+        own_class = route_class or self.route_class
+        options = {} if own_class is None else {k: v for k, v in dict(
+            response_model=response_model, status_code=status_code, tags=tags, summary=summary, dependencies=dependencies,
+            description=description, responses=responses, deprecated=deprecated, include_in_schema=include_in_schema,
+            operation_id=operation_id, name=name, response_class=response_class).items() if v is not None}
+
         def decorator(fn: Callable) -> Callable:
+            from . import _streams
+            from .routing import custom_handler, run_custom
             shape = _PATH_PARAM.sub("{}", path)
             for m, p, *_, other in self._routes:
                 if m == method.upper() and _PATH_PARAM.sub("{}", p) == shape:
@@ -2538,6 +2794,11 @@ class Salama(_RouteMethods):
                                     f"remove one of them or give it a different path")
             hints_return = None
             model = response_model
+            stream = _streams.kind_of(response_class or self._response_class) if _streams.yields(fn) else None
+            if stream is not None:
+                if cache is not None:
+                    raise SalamaError(f"{fn.__name__}(): cache= cannot be used with a handler that yields")
+                model = None
             if model is _MISSING:
                 model = None
                 hints_return = _hints(fn).get("return")
@@ -2566,19 +2827,27 @@ class Salama(_RouteMethods):
                     raise SalamaError(f"{fn.__name__}(): response_model={_type_name(model)} is not supported "
                                     f"({str(e).splitlines()[0]}). Use {_SUPPORTED_TYPES}") from None
             meta["response"] = adapter
+            meta["stream"] = (stream, _streams.item_adapter(fn, stream)) if stream is not None else None
+            meta["custom"] = custom = custom_handler(own_class, path, fn, method.upper(), options)
             meta["returns"] = hints_return if adapter is None else None  # `-> bool`: only documented
             all_deps = [*self._dependencies, *(dependencies or [])]
+            meta["dependencies"], meta["response_model"] = all_deps, model
 
             def build() -> tuple:
                 plan, deps, info = self._plan_route(path, fn, all_deps)
                 handler, is_async = fn, inspect.iscoroutinefunction(fn)
-                if adapter is not None or meta["status_code"] != 200 or meta["response_class"] is not None or info["response"] or info["tasks"]:
-                    handler, is_async = _wrap_output(fn, lambda finish: self._with_dependencies(fn, deps, finish=finish), adapter,
+                if stream is not None:
+                    handler, is_async = self._stream_handler(fn, deps, info["names"], meta, info["response"], info["tasks"]), True
+                elif adapter is not None or meta["status_code"] != 200 or meta["response_class"] is not None or info["response"] or info["tasks"]:
+                    handler, is_async = _wrap_output(fn, lambda finish: self._with_dependencies(fn, deps, info["names"], finish=finish), adapter,
                                                      meta, fn.__name__, info["response"], info["tasks"])
                 elif deps:
-                    handler, is_async = self._with_dependencies(fn, deps)
+                    handler, is_async = self._with_dependencies(fn, deps, info["names"])
+                meta["guard"] = guard = _guard(deps, info) if deps else None
                 if info["checks"]:
-                    handler = _wrap_input(handler, is_async, info["checks"])
+                    handler = _wrap_input(handler, is_async, info["checks"], guard)
+                if custom is not None:
+                    handler, is_async, plan = _customized(custom, run_custom, handler, is_async, plan)
                 meta["params"] = info["params"]
                 meta["security"] = info["security"]
                 meta["models"] = info["models"]
@@ -2602,7 +2871,7 @@ class Salama(_RouteMethods):
                         raise SalamaError(f"{fn.__name__}(): cache= with header parameter '{n}': add "
                                         f"vary=[{n.replace('_', '-')!r}] so each value gets its own cached answer "
                                         f"(Authorization and Cookie requests are never cached)")
-            got = {n for n, src, *_ in plan if src == "path"}
+            got = {p[5] for p in plan if p[1] == "path"} | {p[0] for p in plan if p[1] == "path"}
             for missing in sorted(set(_PATH_PARAM.findall(path)) - got):
                 raise SalamaError(f"{fn.__name__}(): the path {path!r} has {{{missing}}} but the function has no "
                                 f"parameter '{missing}'; add `{missing}: str` (or int) to {fn.__name__}()")
@@ -2652,7 +2921,7 @@ class Salama(_RouteMethods):
                 raise SalamaError(f"{fn.__name__}(): a websocket handler cannot take Response or BackgroundTasks")
             handler = fn
             if deps:
-                handler, _ = self._with_dependencies(fn, deps, True)
+                handler, _ = self._with_dependencies(fn, deps, info["names"], True)
             if info["checks"]:
                 handler = _wrap_input(handler, True, info["checks"])
 
@@ -2758,34 +3027,45 @@ class Salama(_RouteMethods):
             self._mounts.append((prefix, app, name, len(self._routes)))
             return
         folder = getattr(app, "_salama_folder", None)
+        if folder is not None and type(app).get_response is not _static_files().get_response:
+            self._mount_python_files(path, app, name)
+            return
         if folder is None:
             raise SalamaError(f"mount({path!r}): only another Salama app or StaticFiles (from salama.staticfiles) can be "
                               f"mounted; an ASGI or WSGI app of another framework cannot run in salama")
         self.mount_static(path, folder)
+        self._statics[-1] = (*self._statics[-1][:4], bool(app.html))
         if name:
             self._names.append((name, "/" + path.strip("/") + ("/" if path.strip("/") else "") + "{path:path}", "http"))
+
+    def _mount_python_files(self, path: str, files: Any, name: str | None) -> None:
+        """A subclass of StaticFiles with its own get_response()."""
+        import urllib.parse
+
+        prefix = "/" + path.strip("/") if path.strip("/") else ""
+
+        async def serve(request: Request) -> Any:
+            rest = request.path[len(request.root_path) + len(prefix):]
+            parts = urllib.parse.unquote(rest).split("/")
+            return await files.get_response(os.path.normpath(os.path.join(*parts)), request.scope)
+
+        @self.get(prefix + "/{path:path}", name=name, include_in_schema=False, response_model=None)
+        async def static_file(path: str, request: Request):
+            return await serve(request)
+
+        taken = {(m, p) for m, p, *_ in self._routes}
+        for root in dict.fromkeys((prefix or "/", prefix + "/")):
+            if ("GET", root) not in taken:
+                @self.get(root, include_in_schema=False, response_model=None)
+                async def static_root(request: Request):
+                    return await serve(request)
 
     def url_path_for(self, name: str, /, **path_params: Any) -> URLPath:
         """The path of a route by its name (`name=`, else the function's): `app.url_path_for("item", item_id=5)`.
         Values are percent-encoded. `mount(..., name="static")`: `url_path_for("static", path="app.css")`."""
-        wanted = []
-        for route, path, protocol in self._names:
-            if route != name:
-                continue
-            params = _PATH_PARAM.findall(path)
-            if set(params) != path_params.keys():
-                wanted.append(f"({', '.join(params)})")
-                continue
-            rest = set(_REST_PARAM.findall(path))
-
-            def fill(m: re.Match) -> str:
-                value = str(path_params[m[1]])
-                if m[1] in rest:
-                    return _quote(value.lstrip("/"), safe="/~!$&'()*+,;=:@")
-                if not value:
-                    raise ValueError(f"url for {name!r}: {m[1]} is empty, and no route matches an empty part")
-                return _quote(value, safe="~!$&'()*+,;=:@")
-            return URLPath(_PATH_PARAM.sub(fill, path), protocol)
+        found, wanted = _path_by_name(self._names, name, path_params)
+        if found is not None:
+            return found
         for prefix, app, mount, _ in self._mounts:
             if mount is not None and name == mount and path_params.keys() == {"path"}:
                 return URLPath(f"{prefix}/{_quote(str(path_params['path']).lstrip('/'), safe='/~!$&()*+,;=:@' + chr(39))}", "http")
@@ -2877,25 +3157,49 @@ class Salama(_RouteMethods):
 
     def _fallback(self, middleware: list) -> tuple | None:
         """The route that answers unknown paths, wrong methods and invalid input when the app has something to
-        say about them: middleware, or an exception handler for these errors. Otherwise Rust answers alone."""
+        say about them: middleware, or an exception handler for these errors. Otherwise Rust answers alone, except
+        for invalid input of a route with dependencies (which may refuse it first) or a route_class."""
+        from .routing import run_custom
         mine = (404, 405, HTTPException, RequestValidationError, Exception)
-        if not middleware and not any(e in self._exception_handlers for e in mine):
+        everything = bool(middleware) or any(e in self._exception_handlers for e in mine)
+        special = [m for m in self._meta.values() if m.get("guard") or m.get("custom")]
+        if not everything and not special:
             return None
 
-        def answer(request: Any) -> None:
+        def problem_of(request: Any) -> tuple:
+            """(guard, custom, errors) of a 422"""
             problem = request._problem()
             if problem is None:
                 raise HTTPException(404)
             if isinstance(problem, str):
                 raise HTTPException(405, headers={"Allow": problem})
+            path = re.sub(r"\{\*(\w+)\}", r"{\1:path}", request._missed)
+            meta = self._meta.get((request.method, path)) or self._meta.get(("GET", path)) or {}
+            return meta.get("guard"), meta.get("custom"), problem
+
+        def answer(request: Any) -> None:
+            guard, _, problem = problem_of(request)
+            if guard is not None:
+                guard[0](request._values())
             raise RequestValidationError(problem)
 
-        async def answer_async(request: Any) -> None:
-            answer(request)
+        async def answer_async(request: Any) -> Any:
+            guard, custom, problem = problem_of(request)
+
+            async def refuse() -> None:
+                if guard is not None:
+                    if guard[1]:
+                        await guard[0](request._values())
+                    else:  # a `def` dependency may block
+                        await asyncio.to_thread(guard[0], request._values())
+                raise RequestValidationError(problem)
+            return await (refuse() if custom is None else run_custom(custom, request, refuse))
 
         code = [*middleware, *self._exception_handlers.values()]
-        is_async = (any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in middleware))
-        return ("FALLBACK", "/", answer_async if is_async else answer, [("request", "request", "any", False, None)], is_async, "fallback")
+        is_async = (any(m.get("custom") or m["guard"][1] for m in special)
+                    or any(inspect.iscoroutinefunction(f) for f in code) and all(inspect.iscoroutinefunction(m) for m in middleware))
+        return ("FALLBACK" if everything else "GUARD", "/", answer_async if is_async else answer,
+                [("request", "request", "any", False, None)], is_async, "fallback")
 
     def frontend(self, path: str, *, directory: Any, fallback: str | None = "auto", check_dir: Any = "auto") -> None:
         """Serve a built frontend (React, Vue...) from Rust, where nothing else matches, as FastAPI's app.frontend().
@@ -2911,13 +3215,13 @@ class Salama(_RouteMethods):
             _frontend_spec(spec[0], spec[1], "auto", False, self._dependencies)
         if any(s[0] == spec[0] and s[3] is not None for s in self._statics):
             raise SalamaError(f"frontend({spec[0]!r}): another frontend is already there")
-        self._statics.append(spec)
+        self._statics.append((*spec, False))
 
     @property
     def routes(self) -> list:
         """The HTTP routes, as `salama.routing.APIRoute`. Setting `route.operation_id` changes the OpenAPI document."""
         from .routing import APIRoute
-        return [APIRoute(m, p, self._meta[(m, p)]["endpoint"], self._meta[(m, p)], self._meta[(m, p)]["name"])
+        return [APIRoute._of(m, p, self._meta[(m, p)]["endpoint"], self._meta[(m, p)], self._meta[(m, p)]["name"])
                 for m, p, *_ in self._routes if m != "WEBSOCKET" and "endpoint" in self._meta.get((m, p), {})]
 
     def mount_static(self, path: str = "/", directory: str = "static", index: str = "index.html") -> None:
@@ -2934,7 +3238,7 @@ class Salama(_RouteMethods):
             raise SalamaError(f"mount_static({path!r}, {directory!r}): folder {folder} does not exist; "
                             f"create it or fix the path")
         prefix = "/" + path.strip("/")
-        self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index, None))
+        self._statics.append((prefix if prefix == "/" else prefix, str(folder.resolve()), index, None, False))
 
     def images(self, path: str = "/img", directory: str | None = None, sources: list[str] = (),
                cache_dir: str | None = ".salama-image-cache", memory_mb: int = 64,
@@ -3100,7 +3404,7 @@ class Salama(_RouteMethods):
         meta = owner._meta.get((method, path))
         if meta is None or "endpoint" not in meta:
             return {}
-        return {"endpoint": meta["endpoint"], "route": APIRoute(method, path, meta["endpoint"], meta, meta.get("name") or meta["endpoint"].__name__)}
+        return {"endpoint": meta["endpoint"], "route": APIRoute._of(method, path, meta["endpoint"], meta, meta.get("name") or meta["endpoint"].__name__)}
 
     def _websocket_middleware(self, route: tuple, apps: tuple) -> tuple:
         """The ASGI middleware of `apps` (nearest first) around a WebSocket route of this app."""
@@ -3221,21 +3525,21 @@ class Salama(_RouteMethods):
 
     def _plan_route(self, path: str, fn: Callable, extra: list[Depends]) -> tuple:
         """(plan, dependencies, info) of a route; `extra`: its `dependencies=`, which run first."""
-        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "injected": {}, "security": [], "models": []}
+        info: dict = {"checks": [], "response": None, "tasks": None, "params": {}, "names": {}, "security": [], "models": []}
         plan: list = []
-        seen: set = set()
+        seen: dict = {}
         deps: dict[str, _Dep] = {}
         for i, d in enumerate(extra):
             if not isinstance(d, Depends) or d.dependency is None:
                 raise SalamaError(f"{fn.__name__}(): dependencies= takes a list of Depends(function), got {d!r}")
             deps[f"__dep{i}"] = self._dep(path, d, None, plan, seen, info)
-        _, own = self._plan(path, fn, plan, seen, info)
+        own, info["names"] = self._plan(path, fn, plan, seen, info)
         bodies = [p for p in plan if p[1] == "body"]
         forms = [p for p in plan if p[1] == "form"]
         if bodies and forms:
             raise SalamaError(f"{fn.__name__}(): '{bodies[0][0]}' comes from a JSON body and '{forms[0][0]}' from a "
                               f"form, but a request has only one body; add Form() to '{bodies[0][0]}' too")
-        embedded = len(bodies) > 1 or any(p[6] for p in bodies)
+        embedded = _embedded(bodies)
         checks = []
         for name, src, adapter, wire, default, factory in info["checks"]:
             if src == "form":
@@ -3246,7 +3550,7 @@ class Salama(_RouteMethods):
         info["checks"] = checks
         return plan, {**deps, **own}, info
 
-    def _dep(self, path: str, dep: Depends, tp: Any, plan: list, seen: set, info: dict,
+    def _dep(self, path: str, dep: Depends, tp: Any, plan: list, seen: dict, info: dict,
              scopes: tuple[str, ...] = ()) -> _Dep:
         fn = dep.dependency
         if fn is None:  # Depends(): the parameter's type
@@ -3258,24 +3562,26 @@ class Salama(_RouteMethods):
             info["security"].append((fn, scopes))
             if type(fn).__call__ is _SecurityBase.__call__:
                 fn = fn._check
-        _, sub = self._plan(path, fn, plan, seen, info, scopes)
-        args = [n for n in inspect.signature(fn).parameters if n not in sub]
-        out = _Dep(fn, args, sub, dep.use_cache)
+        sub, names = self._plan(path, fn, plan, seen, info, scopes)
+        out = _Dep(fn, names, sub, dep.use_cache)
         if own or any(isinstance(d.key, tuple) for d in sub.values()):  # another result for other scopes
             out.key = (out.fn, *sorted(scopes))
         return out
 
-    def _plan(self, path: str, fn: Callable, plan: list, seen: set, info: dict, scopes: tuple[str, ...] = ()):
+    def _plan(self, path: str, fn: Callable, plan: list, seen: dict, info: dict, scopes: tuple[str, ...] = ()):
         """Build the request plan: (name, source, kind, required, default, name in the request,
         embed) per parameter.
 
-        Parameters of dependencies are merged into the same plan (shared by name,
-        as in FastAPI). Returns (plan, {param name: _Dep}).
+        Parameters of dependencies are merged into the same plan. Functions that declare a parameter in the same
+        way share it; one with another type or default is apart, as in FastAPI: "limit" and "limit:2".
+        `seen`: {name: [(declaration, name in the plan)]}.
+        Returns ({param name: _Dep}, {name of any other param: name in the plan}).
         """
         path_names = set(_PATH_PARAM.findall(path))
         fn_name = getattr(fn, "__name__", type(fn).__name__)
         hints = _hints(fn)
         deps: dict[str, _Dep] = {}
+        names: dict[str, str] = {}
         for name, p in inspect.signature(fn).parameters.items():
             if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise SalamaError(f"{fn_name}(): *{name} cannot be filled from a request; name each parameter "
@@ -3289,22 +3595,23 @@ class Salama(_RouteMethods):
                 deps[name] = self._dep(path, dep, tp, plan, seen, info, scopes)
                 continue
             if _unwrap_optional(tp)[0] is SecurityScopes:
-                deps[name] = _Dep(functools.partial(SecurityScopes, scopes), [], {}, False)
+                deps[name] = _Dep(functools.partial(SecurityScopes, scopes), {}, {}, False)
                 deps[name].key = (SecurityScopes, *scopes)
                 continue
-            if name in seen:
-                continue
-            seen.add(name)
             inner, optional = _unwrap_optional(tp)
-            if inner is Request or inner is WebSocket:
-                plan.append((name, "request", "any", False, None))
-                continue
-            if inner is Response or inner is BackgroundTasks:
+            if inner is Response or inner is BackgroundTasks:  # one for the whole request
                 key = "response" if inner is Response else "tasks"
-                if info[key] not in (None, name):
-                    raise SalamaError(f"{fn_name}(): the {inner.__name__} parameter is called '{name}' here and "
-                                      f"'{info[key]}' in the route or another dependency; use one name")
-                info[key] = name
+                info[key] = names[name] = info[key] or name
+                continue
+            known = seen.setdefault(name, [])
+            key = next((k for d, k in known if _same_param(d, (tp, default))), None)
+            if key is not None:
+                names[name] = key
+                continue
+            key = names[name] = name if not known else f"{name}:{len(known) + 1}"
+            known.append(((tp, default), key))
+            if inner is Request or inner is WebSocket:
+                plan.append((key, "request", "any", False, None))
                 continue
             marker = next((m for m in meta if isinstance(m, _Marker)), None)
             extra: list = []
@@ -3316,9 +3623,11 @@ class Salama(_RouteMethods):
             if source in ("query", "header", "cookie") and _is_model(inner):
                 read = _ParamModel(source, inner)
                 info["models"].append(read)
-                deps[name] = _Dep(read, [_REQ], {}, False)
+                deps[name] = _Dep(read, {_REQ: _REQ}, {}, False)
+                del names[name]
+                known.pop()
                 if _REQ not in seen:
-                    seen.add(_REQ)
+                    seen[_REQ] = [((Request, inspect.Parameter.empty), _REQ)]
                     plan.append((_REQ, "request", "any", False, None))
                 continue
             if source is None:
@@ -3351,20 +3660,19 @@ class Salama(_RouteMethods):
                                 f"which Salama does not support ({e}). Use {_SUPPORTED_TYPES}") from None
             adapter = kind[1] if kind[0] == "pydantic" else None
             if adapter is not None or factory is not None:
-                info["checks"].append((name, source, adapter, wire, default, factory))
+                info["checks"].append((key, source, adapter, wire, default, factory))
                 default = _MISSING
-            info["params"][name] = (tp, marker)
-            plan.append((name, source, kind, required, default if has_default or default is _MISSING else None, wire,
+            info["params"][key] = (tp, marker)
+            plan.append((key, source, kind, required, default if has_default or default is _MISSING else None, wire,
                          bool(getattr(marker, "embed", False))))
-        return plan, deps
+        return deps, names
 
     @staticmethod
-    def _with_dependencies(fn: Callable, deps: dict[str, _Dep], force_async: bool = False,
-                           finish: Callable | None = None) -> tuple[Callable, bool]:
-        """Wrap `fn` so dependencies are resolved (once per request) before it runs. `finish(result, values)`
-        makes the answer while they are still open."""
-        sig_names = [n for n in inspect.signature(fn).parameters if n not in deps]
-
+    def _with_dependencies(fn: Callable, deps: dict[str, _Dep], names: dict[str, str], force_async: bool = False,
+                           finish: Callable | None = None, stream: Callable | None = None) -> tuple[Callable, bool]:
+        """Wrap `fn` so dependencies are resolved (once per request) before it runs. `names`: its own
+        parameters, {name: name in the plan}. `finish(result, values)` makes the answer while they are still open. `stream(generator, close, values)` makes it for a handler that
+        yields; they stay open until it calls `await close(error)`."""
         def any_async(ds: dict[str, _Dep]) -> bool:
             return any(d.is_async or any_async(d.deps) for d in ds.values())
 
@@ -3375,7 +3683,7 @@ class Salama(_RouteMethods):
             def resolve(d: _Dep, values: dict, cache: dict, cleanup: list):
                 if d.use_cache and d.key in cache:
                     return cache[d.key]
-                kw = {n: values[n] for n in d.args}
+                kw = {n: values[k] for n, k in d.args.items()}
                 for n, sub in d.deps.items():
                     kw[n] = resolve(sub, values, cache, cleanup)
                 if d.is_gen:
@@ -3392,7 +3700,7 @@ class Salama(_RouteMethods):
                 cleanup: list = []
                 exc = None
                 try:
-                    kw = {n: values[n] for n in sig_names}
+                    kw = {n: values[k] for n, k in names.items()}
                     for n, d in deps.items():
                         v = resolve(d, values, cache, cleanup)
                         if not n.startswith("__dep"):  # dependencies=[...]: only run
@@ -3410,7 +3718,7 @@ class Salama(_RouteMethods):
         async def aresolve(d: _Dep, values: dict, cache: dict, cleanup: list):
             if d.use_cache and d.key in cache:
                 return cache[d.key]
-            kw = {n: values[n] for n in d.args}
+            kw = {n: values[k] for n, k in d.args.items()}
             for n, sub in d.deps.items():
                 kw[n] = await aresolve(sub, values, cache, cleanup)
             if d.is_agen:
@@ -3431,13 +3739,17 @@ class Salama(_RouteMethods):
         async def async_handler(**values):
             cache: dict = {}
             cleanup: list = []
-            exc = None
+            exc, streaming = None, False
             try:
-                kw = {n: values[n] for n in sig_names}
+                kw = {n: values[k] for n, k in names.items()}
                 for n, d in deps.items():
                     v = await aresolve(d, values, cache, cleanup)
                     if not n.startswith("__dep"):  # dependencies=[...]: only run
                         kw[n] = v
+                if stream is not None:
+                    out = stream(fn(**kw), lambda error: _afinish_deps(cleanup, error), values)
+                    streaming = True
+                    return out
                 if fn_async:
                     out = await fn(**kw)
                     return out if finish is None else finish(out, values)
@@ -3454,9 +3766,38 @@ class Salama(_RouteMethods):
                 exc = e
                 raise
             finally:
-                await _afinish_deps(cleanup, exc)
+                if not streaming:
+                    await _afinish_deps(cleanup, exc)
 
         return async_handler, True
+
+    def _stream_handler(self, fn: Callable, deps: dict, names: dict, meta: dict, response_param: str | None, tasks_param: str | None) -> Callable:
+        """The handler of a route that yields."""
+        from ._streams import encoder, respond
+        kind, item = meta["stream"]
+        encode = encoder(kind, item, {"by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}, **meta["fields"]})
+
+        def stream(gen: Any, close: Callable, values: dict) -> StreamingResponse:
+            resp = values[response_param] if response_param is not None else None
+            status = (resp.status_code if resp is not None else None) or meta["status_code"]
+            tasks = values[tasks_param] if tasks_param is not None else None
+            out = respond(gen, close, kind, encode, meta["response_class"], status, tasks)
+            if resp is not None:
+                out.headers.update(resp.headers)
+                out._cookies.extend(resp._cookies)
+            return out
+
+        inner, _ = self._with_dependencies(fn, deps, names, True, stream=stream)
+        if response_param is None and tasks_param is None:
+            return inner
+
+        async def handler(**values):
+            if response_param is not None:
+                values[response_param] = Response(status_code=None)
+            if tasks_param is not None:
+                values[tasks_param] = BackgroundTasks()
+            return await inner(**values)
+        return handler
 
     # -- OpenAPI from the same plan ----------------------------------------
     def openapi(self) -> dict:
@@ -3464,6 +3805,7 @@ class Salama(_RouteMethods):
         components: dict[str, dict] = {}
         schemes: dict[str, dict] = {}
         from .encoders import jsonable_encoder
+        from . import _streams
         from .routing import APIRoute, generate_unique_id
 
         def with_default(schema: dict, required: bool, default: Any) -> dict:
@@ -3506,7 +3848,12 @@ class Salama(_RouteMethods):
             ok: dict[str, Any] = {"description": meta.get("response_description")
                                   or (http.HTTPStatus(int(code)).phrase if code.isdigit() else "OK")}
             rclass = meta.get("response_class")
-            if rclass is not None and not issubclass(rclass, JSONResponse):
+            if meta.get("stream") is not None:
+                kind, item = meta["stream"]
+                ok["content"] = _streams.openapi_content(kind, item and _adapter_schema(item, components, "serialization"))
+                if not ok["content"]:
+                    del ok["content"]
+            elif rclass is not None and not issubclass(rclass, JSONResponse):
                 ok["content"] = {"text/html" if issubclass(rclass, HTMLResponse) else "text/plain": {"schema": {"type": "string"}}}
             elif meta.get("response") is not None:
                 ok["content"] = {"application/json": {"schema": _adapter_schema(meta["response"], components, "serialization")}}
@@ -3519,7 +3866,7 @@ class Salama(_RouteMethods):
             unique = meta.get("operation_id")
             if not unique:
                 unique = (meta.get("unique_id") or generate_unique_id)(
-                    APIRoute(method, _REST_PARAM.sub(r"{\1}", path), meta.get("endpoint"), meta, meta.get("name") or name))
+                    APIRoute._of(method, _REST_PARAM.sub(r"{\1}", path), meta.get("endpoint"), meta, meta.get("name") or name))
             op: dict[str, Any] = {"operationId": unique, "responses": {code: ok}}
             if any(s != "request" for _, s, *_ in plan) or meta.get("models"):
                 components.setdefault("HTTPValidationError", _HTTP_VALIDATION_ERROR)
@@ -3557,11 +3904,13 @@ class Salama(_RouteMethods):
                 params.append(param)
             for m in meta.get("models", ()):
                 params += m.openapi(components)
+            params = list({(x["in"], x["name"]): x for x in reversed(params)}.values())[::-1]
             if params:
                 op["parameters"] = params
-            body = [p for p in plan if p[1] == "body"]
+            bodies = [p for p in plan if p[1] == "body"]
+            body = list({p[5]: p for p in bodies}.values())
             if body:
-                if len(body) > 1 or body[0][6]:
+                if _embedded(bodies):
                     schema = named({"type": "object", "properties": {
                         p[5]: with_default(schema_of(p[0], p[2], known), p[3], p[4]) for p in body},
                         **({"required": need} if (need := [p[5] for p in body if p[3]]) else {})}, unique)
@@ -3750,7 +4099,8 @@ class Salama(_RouteMethods):
         out = [(r[0], _REST_PARAM.sub(r"{*\1}", r[1]), r[2], [(p[0], p[1], _rust_kind(p[2]), *p[3:]) for p in r[3]], r[4],
                 self._meta.get((r[0], r[1]), {}).get("cache", 0.0),
                 self._meta.get((r[0], r[1]), {}).get("vary", []),
-                self._meta.get((r[0], r[1]), {}).get("ws")) for r in routes]
+                self._meta.get((r[0], r[1]), {}).get("ws"),
+                bool((m := self._meta.get((r[0], r[1]), {})).get("guard") or m.get("custom"))) for r in routes]
         mounts = []
         for prefix, app, _, after in self._mounts:
             sub, n, deeper = app._build((self, *outer), root + prefix)
@@ -3814,6 +4164,7 @@ class Salama(_RouteMethods):
                 if loop in _LOOPS:
                     _LOOPS.remove(loop)
                 _QUEUES.pop(loop, None)
+                _LOOP_THREADS.pop(loop).join(5)
             for fn in self._shutdown:
                 try:
                     self._run_hook(fn, [])
@@ -3886,6 +4237,12 @@ class Salama(_RouteMethods):
         finally:
             self._lifespan_states.pop(here, None)
             self.state._loop_closed(here)
+            # what the app started itself and left running, as asyncio.run() does (and so uvicorn)
+            left = asyncio.all_tasks() - {asyncio.current_task()}
+            for t in left:
+                t.cancel()
+            if left:
+                await asyncio.wait(left, timeout=5)
             if (fd := _QUEUES[here].fileno()) is not None:
                 here.remove_reader(fd)
 
@@ -3925,15 +4282,28 @@ class Salama(_RouteMethods):
                         self._lifespan_states[loop] = yielded
             except BaseException as e:  # surface startup errors to the caller
                 error.append(e)
+                _QUEUES.pop(loop, None)
+                if loop in _LOOPS:
+                    _LOOPS.remove(loop)
+                if fd is not None:
+                    loop.remove_reader(fd)
+                loop.close()
                 ready.set()
                 return
             _STARTING.set(None)
             ready.set()
-            loop.run_forever()
+            try:
+                loop.run_forever()
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
 
-        threading.Thread(target=main, name=f"salama-loop-{i}", daemon=True).start()
+        t = _LOOP_THREADS[loop] = threading.Thread(target=main, name=f"salama-loop-{i}", daemon=True)
+        t.start()
         ready.wait()
         if error:
+            del _LOOP_THREADS[loop]
             raise error[0]
         return loop
 

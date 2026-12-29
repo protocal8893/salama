@@ -204,7 +204,7 @@ pub fn encode_streaming(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let gone = Arc::new(Gone::default());
     let sink = Py::new(py, StreamSink { tx: Mutex::new(Some(tx)), gone: gone.clone() })?;
     let status: u16 = out.getattr("status_code")?.extract()?;
-    let media_type: String = out.getattr("media_type")?.extract()?;
+    let media_type = crate::with_charset(out.getattr("media_type")?.extract()?);
     let mut r = head(status, &out.getattr("headers")?, &media_type, channel_body(rx, Some(gone)))?;
     for v in crate::cookies_of(out)? {
         r.headers_mut().append(hyper::header::SET_COOKIE, v);

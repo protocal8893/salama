@@ -21,7 +21,7 @@ app = Salama(title="Shop")
 ```
 
 ชื่อโมดูลเหมือนกัน: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect` ชื่อที่ import จาก
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect`, `.requests`, `.routing`, `.sse`, `.types` ชื่อที่ import จาก
 `starlette` ก็อยู่ที่เดียวกัน ตัวอย่างทั้งแอปอยู่ที่ [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 เป็นแอป FastAPI ที่ชุดเทสต์นำมารันบน salama โดยเปลี่ยนแค่ import
 
@@ -37,6 +37,10 @@ app = Salama(title="Shop")
 | `@app.exception_handler(MyError)` รวมถึง `RequestValidationError` | เหมือนเดิม |
 | `app.frontend("/", directory="dist")` สำหรับหน้าเว็บ React หรือ Vue ที่ build แล้ว ใช้กับ router ก็ได้ | เหมือนกัน เสิร์ฟจาก Rust (ดูเรื่อง `dependencies=` และ middleware ในหมายเหตุด้านล่าง) |
 | `generate_unique_id_function=`, `operation_id=`, `fastapi.routing.APIRoute` และการวน `app.routes` เพื่อตั้ง `operation_id` | เหมือนกัน จาก `salama.routing` |
+| `APIRouter(route_class=MyRoute)` ที่มี `get_route_handler()` ของตัวเอง, `router.routes`, `add_api_route`, `router.url_path_for` | เหมือนกัน |
+| handler ที่ใช้ `yield`: ส่ง JSON ทีละบรรทัด หรือส่ง event ด้วย `response_class=EventSourceResponse` และ `ServerSentEvent` จาก `fastapi.sse` | เหมือนกัน จาก `salama.sse` |
+| `StaticFiles(html=True)` ที่มี `404.html` และคลาสลูกที่มี `get_response()` ของตัวเอง | เหมือนกัน เฉพาะคลาสลูกที่ทำงานใน Python |
+| `response.body`, `await response(scope, receive, send)` ใน ASGI middleware และ `Request(scope)` | เหมือนกัน แต่ `Request(scope)` ไม่มี body |
 | `app.mount("/admin", admin_app)`: แอป `Salama` อีกตัวที่มี middleware, exception handler และ `/admin/docs` ของตัวเอง | เหมือนเดิม `lifespan` ของแอปย่อยก็ไม่ทำงานเหมือนกัน และ salama จะเตือนตอนเริ่มแอป |
 | `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})` และ `url_for` ใน template (ต้องมี `jinja2`) | เหมือนเดิม |
 | SQLAlchemy (`Session` จาก dependency แบบ `yield` และแถวข้อมูลที่ใช้ `from_attributes`) และ PyJWT | เหมือนเดิม ดูแอป FastAPI ตัวอย่างที่ใช้ทั้งสองตัวได้ที่ [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) |
@@ -142,8 +146,9 @@ app = Salama(title="Shop")
 - **error มาเป็นสองรอบ:** salama แจ้งสิ่งที่ Rust ตรวจ (ชนิดข้อมูล, ขอบเขต) ก่อน เมื่อถูกแล้วจึงแจ้งสิ่งที่ pydantic
   ตรวจ (`pattern=`, validator) ส่วน FastAPI รวมไว้ใน 422 เดียว
 - **error ที่ไม่มีใครจัดการ** ได้ `{"detail": "Internal Server Error"}` ไม่ใช่ข้อความล้วน
+- **`TestClient(app)` ที่ไม่ใช้ `with` ก็รัน lifespan** ตอนส่งคำขอแรก ส่วน FastAPI รันเฉพาะ `with TestClient(app)`
 - **handler ที่ return `str` จะส่งเป็นข้อความธรรมดา** ไม่ใช่ JSON ที่มีเครื่องหมายคำพูด ถ้าต้องการแบบ JSON ใช้
-  `JSONResponse("hi")`
+  `JSONResponse("hi")` หรือใส่ `response_model=str` ให้ route
 - **ใน route แบบ `def`** exception handler ที่เป็น `async def` ต้องไม่รออะไร (`await`)
 - **`response_model` (หรือ `-> Model`) ใช้ pydantic** ตรวจและกรองค่าที่ return (เหมือน FastAPI) route ที่ไม่ใส่จะข้ามขั้นนี้
   และแปลงเป็น JSON ใน Rust โดยตรง ซึ่งเร็วกว่า ถ้าใส่ `-> Model` แต่ไม่อยากให้กรอง ใช้ `response_model=None`

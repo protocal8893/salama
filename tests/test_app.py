@@ -23,6 +23,14 @@ def start(script: Path, port: int, *extra: str) -> subprocess.Popen:
 
 
 def start_cmd(cmd: list[str], port: int, **kw) -> subprocess.Popen:
+    # python.exe of a venv on Windows is a launcher: the server it started outlives kill() for a moment,
+    # and would answer the check below in place of the new one
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            time.sleep(0.05)
+        except OSError:
+            break
     proc = subprocess.Popen(cmd, **kw)
     for _ in range(100):
         try:
@@ -1832,7 +1840,7 @@ def compat_tests(check) -> None:
         got = "header parameters read as a model" in str(e)
     check("compat: cache= with a header model is refused", got, True)
     check("compat: Response bodies", [Response(b"x").body, Response(status_code=202).body, Response(None).content, Response({"a": 1}).content,
-                                    Response("a", media_type="text/csv").media_type], [b"x", b"", None, {"a": 1}, "text/csv; charset=utf-8"])
+                                    Response("a", media_type="text/csv").media_type], [b"x", b"", None, {"a": 1}, "text/csv"])
 
     async def slow_handler(request, exc):
         import asyncio
@@ -3256,9 +3264,9 @@ def basic_tests(check) -> None:
         s, b = call(8301, "/ame/3")
         check("async handler + async yield dep", (s, json.loads(b)), (200, {"user": "hi:anon", "session": "asess", "n": 3}))
         s, b = call(8301, "/ame/x")
-        check("422 before handler runs", s, 422)
+        check("422: the dependencies run, the handler does not (as in FastAPI)", s, 422)
         s, b = call(8301, "/events")
-        check("yield deps cleaned up", json.loads(b), ["open", "close", "aopen", "aclose"])
+        check("yield deps cleaned up", json.loads(b), ["open", "close", "aopen", "aclose", "aopen", "aclose"])
     finally:
         p.terminate()
 
@@ -3384,9 +3392,13 @@ def main() -> None:
         from ws_tests import ws_tests
         ws_tests(check, start, call, ROOT)
 
+    def routes(check) -> None:
+        from routes_tests import routes_tests
+        routes_tests(check)
+
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stall": stall_tests, "numbers": numbers_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests}
+                "slow_start": slow_start_tests, "stall": stall_tests, "numbers": numbers_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests, "routes": routes}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

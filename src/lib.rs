@@ -136,6 +136,8 @@ struct Param {
 }
 
 struct Route {
+    /// has dependencies that run before a 422, or a route_class
+    guard: bool,
     /// how long a `def` handler takes: decides if it runs in place (see SyncMode::Auto)
     cost: stall::Cost,
     /// argument names as a tuple of interned str, for a vectorcall
@@ -176,6 +178,8 @@ struct App {
     /// The route that answers what no other can (404, 405, 422), when the app has middleware or
     /// handlers for these errors; without them Rust answers alone.
     fallback: Option<usize>,
+    /// false: the fallback is only for invalid input of a route with `guard`
+    fallback_all: bool,
     /// the Salama object: `request.app`
     py_app: Py<PyAny>,
     /// the app that was started: `py_app`, unless this one is mounted in another
@@ -185,6 +189,31 @@ struct App {
     mounts: Vec<AppMount>,
     /// routes[..user_routes] are the app's own; after them come /docs and the like
     user_routes: usize,
+}
+
+impl App {
+    /// An app without routes that serves nothing, for `Request(scope)`.
+    fn empty(py_app: Py<PyAny>, root_app: Py<PyAny>) -> PyResult<App> {
+        Ok(App {
+            watch: stall::Watch::new(),
+            routers: HashMap::new(),
+            routes: Vec::new(),
+            loops: Vec::new(),
+            next_loop: std::sync::atomic::AtomicUsize::new(0),
+            cors: None,
+            guard: None,
+            statics: Vec::new(),
+            gzip: None,
+            limits: Limits { max_body: 0, header_timeout: Duration::ZERO, body_timeout: Duration::ZERO, max_connections: 1 },
+            fallback: None,
+            fallback_all: false,
+            py_app,
+            root_app,
+            proxies: client::Proxies::new(&[])?,
+            mounts: Vec::new(),
+            user_routes: 0,
+        })
+    }
 }
 
 struct AppMount {
@@ -579,6 +608,8 @@ fn cache_stats() -> (u64, u64, usize, usize) {
 
 /// `app.mount_static(prefix, directory)`: files served from Rust when no route matches.
 struct StaticMount {
+    /// a missing file gets the 404.html of the folder, if there is one (`StaticFiles(html=True)`)
+    not_found: bool,
     prefix: String,
     dir: std::path::PathBuf,
     /// canonical form of `dir`, computed once (None: folder missing)
@@ -861,7 +892,7 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 /// prefix, folder, index file, and for app.frontend() what to send for a missing file
-type StaticSpec = (String, String, String, Option<String>);
+type StaticSpec = (String, String, String, Option<String>, bool);
 type GzipSpec = (usize, u32);
 
 /// allowed hosts, www redirect, https only
@@ -952,15 +983,16 @@ fn build_app(
         cors,
         statics: statics
             .into_iter()
-            .map(|(prefix, dir, index, frontend)| {
+            .map(|(prefix, dir, index, frontend, not_found)| {
                 let dir = std::path::PathBuf::from(dir);
                 let root = std::fs::canonicalize(&dir).ok();
-                StaticMount { prefix, dir, root, index, frontend, cache: std::sync::RwLock::new(HashMap::new()) }
+                StaticMount { prefix, dir, root, index, frontend, not_found, cache: std::sync::RwLock::new(HashMap::new()) }
             })
             .collect(),
         gzip: gzip.map(|(min_size, level)| Gzip { min_size, level: level.min(9) }),
         limits,
         fallback: None,
+        fallback_all: false,
         py_app,
         root_app,
         proxies: client::Proxies::new(&trusted_proxies)?,
@@ -1035,6 +1067,7 @@ fn build_app(
         let names: Vec<_> = params.iter().map(|p: &Param| PyString::intern(py, &p.name)).collect();
         let kwnames = PyTuple::new(py, names)?.unbind();
         let route = Route {
+            guard: t.len() > 8 && t.get_item(8)?.extract()?,
             cost: stall::Cost::new(),
             kwnames,
             path: path.clone(),
@@ -1052,7 +1085,8 @@ fn build_app(
             handler,
             params,
         };
-        if method == "FALLBACK" {
+        if method == "FALLBACK" || method == "GUARD" {
+            app.fallback_all = method == "FALLBACK";
             app.fallback = Some(app.routes.len());
             app.routes.push(route);
             continue;
@@ -1084,6 +1118,8 @@ enum Val {
     Form(Arc<form::Form>),
     Request,
     Missing,
+    /// did not pass its checks
+    Invalid,
 }
 
 /// Everything about the request a `salama.Request` object can expose.
@@ -1104,6 +1140,8 @@ struct ReqData {
     problem: Option<Problem>,
     /// the path of the route whose input was wrong
     missed: Option<String>,
+    /// that route and its arguments, `Val::Invalid` for the wrong ones
+    refused: Option<(usize, Arc<std::sync::Mutex<Vec<Val>>>)>,
 }
 
 #[derive(Clone)]
@@ -1125,13 +1163,19 @@ struct PyRequest {
     outer: std::sync::Mutex<Option<Py<PyAny>>>,
     /// the ASGI scope, once somebody asked for it; ASGI middleware may change it
     scope: std::sync::Mutex<Option<Py<PyAny>>>,
+    /// made in Python from a scope, not by the server
+    alone: bool,
 }
 
 impl PyRequest {
     fn make_url(&self, py: Python<'_>, path: &str, query: &str) -> PyResult<Py<PyAny>> {
         if let Some(s) = self.changed(py) {
-            let scheme: String = s.bind(py).get_item("scheme")?.extract()?;
-            return self.d.app.root_app.call_method1(py, "_url", (scheme, self.header("host"), path, query));
+            let scheme: String = s.bind(py).call_method1("get", ("scheme", "http"))?.extract()?;
+            let host = match self.header("host") {
+                None if self.alone => s.bind(py).py().import("salama._asgi")?.call_method1("server_of", (s,))?.extract::<Option<String>>()?,
+                h => h.map(str::to_owned),
+            };
+            return self.d.app.root_app.call_method1(py, "_url", (scheme, host, path, query));
         }
         let scheme = match (self.d.ws.is_some(), self.d.app.proxies.secure(self.d.peer, &self.d.headers)) {
             (false, false) => "http",
@@ -1143,7 +1187,7 @@ impl PyRequest {
     }
 
     fn new(d: Arc<ReqData>) -> PyRequest {
-        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), sessions: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None), scope: std::sync::Mutex::new(None) }
+        PyRequest { d, state: pyo3::sync::PyOnceLock::new(), sessions: pyo3::sync::PyOnceLock::new(), outer: std::sync::Mutex::new(None), scope: std::sync::Mutex::new(None), alone: false }
     }
 
     fn changed(&self, py: Python<'_>) -> Option<Py<PyAny>> {
@@ -1157,6 +1201,39 @@ impl PyRequest {
 
 #[pymethods]
 impl PyRequest {
+    /// `Request(scope)`, as in Starlette: for tests and for code that has only an ASGI scope. It has no body.
+    #[new]
+    #[pyo3(signature = (scope, receive=None, send=None))]
+    #[allow(clippy::type_complexity)]
+    fn from_scope(scope: Bound<'_, PyDict>, receive: Option<Py<PyAny>>, send: Option<Py<PyAny>>) -> PyResult<PyRequest> {
+        let _ = (receive, send);
+        let py = scope.py();
+        let asgi = py.import("salama._asgi")?;
+        let (app, root_app, method, path, query, headers, path_params, root): (
+            Py<PyAny>, Py<PyAny>, String, String, String, Vec<(String, String)>, Vec<(String, String)>, String,
+        ) = asgi.call_method1("scope_parts", (&scope,))?.extract()?;
+        let state = asgi.call_method1("scope_state", (&scope,))?.unbind();
+        let d = ReqData {
+            method,
+            path,
+            query,
+            headers,
+            path_params,
+            body: Bytes::new(),
+            ws: None,
+            app: Arc::new(App::empty(app, root_app)?),
+            peer: SocketAddr::from(([0, 0, 0, 0], 0)),
+            root,
+            problem: None,
+            missed: None,
+            refused: None,
+        };
+        let r = PyRequest { alone: true, ..PyRequest::new(Arc::new(d)) };
+        let _ = r.state.set(py, state);
+        r._set_scope(scope.into_any().unbind());
+        Ok(r)
+    }
+
     /// the WebSocket of a websocket route (used by salama.WebSocket)
     fn _ws(&self) -> PyResult<ws::WsConn> {
         match &self.d.ws {
@@ -1212,6 +1289,20 @@ impl PyRequest {
     fn _missed(&self) -> Option<&str> {
         self.d.missed.as_deref()
     }
+    /// For the fallback route after a 422: {name: argument} of the route, `_INVALID` for the wrong ones.
+    fn _values<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        let out = PyDict::new(py);
+        let d = &slf.get().d;
+        if let Some((ix, values)) = &d.refused {
+            let route = &d.app.routes[*ix];
+            let values = std::mem::take(&mut *values.lock().unwrap());
+            for (p, v) in route.params.iter().zip(build_args_for(py, route, &values, Some(d), Some(slf.clone().unbind()))?) {
+                out.set_item(&p.name, v)?;
+            }
+        }
+        Ok(out)
+    }
     /// the scope if there is one already
     #[getter]
     fn _scope(&self, py: Python<'_>) -> Option<Py<PyAny>> {
@@ -1254,7 +1345,7 @@ impl PyRequest {
     #[getter]
     fn client(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if let Some(s) = self.changed(py) {
-            let c = s.bind(py).get_item("client")?;
+            let c = s.bind(py).call_method1("get", ("client",))?;
             return if c.is_none() { Ok(py.None()) } else { self.d.app.py_app.call_method1(py, "_address", (c.get_item(0)?, c.get_item(1)?)) };
         }
         let (host, port) = self.d.app.proxies.client(self.d.peer, &self.d.headers);
@@ -2241,13 +2332,14 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     let root = root_of(&req).to_owned();
     let mut problem = None;
     let mut missed: Option<String> = None;
+    let mut refused = None;
     let (route_ix, raw_params): (usize, Vec<(String, String)>) = match ws_match {
         Some(m) => m,
         None => {
             let matched = app.routers.get(req.method()).and_then(|r| r.at(&path).ok());
             match matched {
                 Some(m) => (*m.value, m.params.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()),
-                None => match (not_found(&app, &req).await, app.fallback) {
+                None => match (not_found(&app, &req).await, app.fallback.filter(|_| app.fallback_all)) {
                     (Ok(r), _) => return Ok(r),
                     (Err(allow), Some(ix)) => {
                         problem = Some(Problem::NoRoute(allow));
@@ -2289,7 +2381,9 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request || app.fallback.is_some() {
+    // the route that answers in Python when the input is wrong
+    let fallback = app.fallback.filter(|_| app.fallback_all || route.guard);
+    let raw_headers: Vec<(String, String)> = if route.needs_headers || route.needs_request || fallback.is_some() {
         req.headers()
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
@@ -2302,7 +2396,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     } else {
         HashMap::new()
     };
-    let (method, query_string) = if route.needs_request || app.fallback.is_some() {
+    let (method, query_string) = if route.needs_request || fallback.is_some() {
         (req.method().as_str().to_owned(), req.uri().query().unwrap_or("").to_owned())
     } else {
         (String::new(), String::new())
@@ -2356,12 +2450,15 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     let mut values = Vec::with_capacity(route.params.len());
     let body_ok = bad_json.is_none();
     errs.extend(bad_json);
-    let embedded = route.params.iter().filter(|p| p.source == Source::Body).count() > 1
+    let first_body = route.params.iter().find(|p| p.source == Source::Body);
+    let embedded = route.params.iter().any(|p| p.source == Source::Body && first_body.is_some_and(|f| own_name(f) != own_name(p)))
         || route.params.iter().any(|p| p.embed);
     let mut before_raw = 0; // errors found before the parameter of `raw_body`
+    let mut marks = Vec::with_capacity(route.params.len()); // errors before each parameter
     for p in &route.params {
+        marks.push(errs.len());
         let raw: Option<Result<Value, VErr>> = match p.source {
-            Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| coerce_str(&p.kind, v)),
+            Source::Path => path_params.iter().find(|(k, _)| *k == p.name || *k == p.wire).map(|(_, v)| coerce_str(&p.kind, v)),
             Source::Query if route.needs_query_multi && is_list(&p.kind) => {
                 query_multi.get(&p.wire).map(|vals| coerce_query_list(&p.kind, vals, &p.wire, &mut errs))
             }
@@ -2437,7 +2534,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             Some(Err(err)) => {
                 if !err.0.is_empty() {
                     let sent = match p.source {
-                        Source::Path => path_params.iter().find(|(k, _)| *k == p.name).map(|(_, v)| v),
+                        Source::Path => path_params.iter().find(|(k, _)| *k == p.name || *k == p.wire).map(|(_, v)| v),
                         Source::Query => query.get(&p.wire),
                         _ => None,
                     };
@@ -2458,15 +2555,28 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             None => values.push(Val::Missing),
         }
     }
+    let wrong = |i: usize, p: &Param| {
+        marks[i] < marks.get(i + 1).copied().unwrap_or(errs.len()) || p.source == Source::Body && !body_ok
+    };
+    let wrong: Vec<usize> = if errs.is_empty() || fallback.is_none() {
+        Vec::new()
+    } else {
+        route.params.iter().enumerate().filter(|(i, p)| wrong(*i, p)).map(|(i, _)| i).collect()
+    };
     if let (Some(ix), true) = (route.parse_body.filter(|_| raw_body), !errs.is_empty()) {
         // the 422 also tells what is wrong with the body
-        let (_, more) = check_body(&route.params[ix], &bytes);
+        let (value, more) = check_body(&route.params[ix], &bytes);
+        values[ix] = if more.is_empty() { value } else { Val::Invalid };
         let at = if more.first().is_some_and(|e| e.err.0 == "json_invalid") { 0 } else { before_raw };
         errs.splice(at..at, more);
     }
     let raw_body = raw_body && errs.is_empty();
     if !errs.is_empty() {
-        let Some(ix) = app.fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
+        let Some(ix) = fallback.filter(|_| route.ws.is_none()) else { return Ok(validation_response(errs)) };
+        for i in wrong {
+            values[i] = Val::Invalid;
+        }
+        refused = Some((route_ix, Arc::new(std::sync::Mutex::new(std::mem::take(&mut values)))));
         problem = Some(Problem::Invalid(error_list(errs)));
         missed = Some(route.path.clone());
         route_ix = ix;
@@ -2475,7 +2585,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     }
 
     let mut ws_conn = route.ws.as_ref().map(|cfg| ws::new_conn(cfg.clone()));
-    let mut data = if route.needs_request || raw_body && app.fallback.is_some() {
+    let mut data = if route.needs_request || raw_body && fallback.is_some() {
         Some(Arc::new(ReqData {
             method,
             path: if root.is_empty() { path } else { root.clone() + &path },
@@ -2489,6 +2599,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             root,
             problem,
             missed,
+            refused,
         }))
     } else {
         None
@@ -2498,7 +2609,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
     // the body.
     loop {
         let req_data = data.as_ref().filter(|_| route.needs_request);
-        let refused = if route.is_async {
+        let back = if route.is_async {
             let (tx, rx) = tokio::sync::oneshot::channel::<Resp>();
             let ws_parts = ws_conn.take().map(|(_, pending)| pending).zip(ws_up.take());
             let i = app.next_loop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % app.loops.len();
@@ -2537,7 +2648,7 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
                 Err(e) => return Ok(Python::attach(|py| error_response(py, e))),
             }
         };
-        values = refused;
+        values = back;
         let Some(ix) = route.parse_body else { unreachable!("only a body can be refused") };
         let Val::Raw(bytes) = &values[ix] else { unreachable!("only a body can be refused") };
         let (value, errs) = check_body(&route.params[ix], bytes);
@@ -2545,13 +2656,15 @@ async fn handle(app: Arc<App>, mut req: Request<Incoming>) -> Result<Resp, Infal
             values[ix] = value; // Rust is less strict in this case
             continue;
         }
-        let Some(ix) = app.fallback else { return Ok(validation_response(errs)) };
+        let Some(fb) = fallback else { return Ok(validation_response(errs)) };
+        values[ix] = Val::Invalid;
         let mut d = (**data.as_ref().unwrap()).clone();
         d.problem = Some(Problem::Invalid(error_list(errs)));
         d.missed = Some(route.path.clone());
+        d.refused = Some((route_ix, Arc::new(std::sync::Mutex::new(values))));
         data = Some(Arc::new(d));
-        route_ix = ix;
-        route = &app.routes[ix];
+        route_ix = fb;
+        route = &app.routes[fb];
         values = vec![Val::Request];
     }
 }
@@ -2689,6 +2802,12 @@ fn json_error_at(text: &[u8], e: &serde_json::Error) -> usize {
     (lines + e.column().saturating_sub(1)).min(text.len())
 }
 
+/// The name in the function: a second parameter called `item`, of a dependency, is `item:2` in the plan. FastAPI
+/// counts these names, not the aliases, to see whether the body is one parameter or several.
+fn own_name(p: &Param) -> &str {
+    p.name.split(':').next().unwrap_or("")
+}
+
 /// A static file or a redirect to the path with or without the last `/`; else Err: the methods this path has.
 async fn not_found(app: &App, req: &Request<Incoming>) -> Result<Resp, Option<String>> {
     if !app.statics.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
@@ -2765,6 +2884,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 
 async fn serve_static(app: &App, req: &Request<Incoming>) -> Option<Resp> {
     let path = req.uri().path();
+    let mut missing = None;
     for m in app.statics.iter().filter(|m| m.frontend.is_none()) {
         let Some(rest) = path.strip_prefix(m.prefix.as_str()) else { continue };
         if !(m.prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')) {
@@ -2788,11 +2908,21 @@ async fn serve_static(app: &App, req: &Request<Incoming>) -> Option<Resp> {
             clean.push(part);
         }
         let key = clean.to_string_lossy().into_owned();
-        let Some(f) = m.lookup(&key, &clean) else { continue };
+        let Some(f) = m.lookup(&key, &clean) else {
+            if m.not_found && missing.is_none() {
+                missing = m.lookup("404.html", std::path::Path::new("404.html"));
+            }
+            continue;
+        };
         let Some(r) = send_file(&f, req).await else { continue };
         return Some(r);
     }
-    None
+    let page = missing?;
+    let mut r = send_file(&page, req).await?;
+    if r.status() == StatusCode::OK {
+        *r.status_mut() = StatusCode::NOT_FOUND;
+    }
+    Some(r)
 }
 
 /// Does a browser ask for a page (not a script, an image or an API answer)?
@@ -3095,8 +3225,18 @@ fn build_args<'py>(
     values: &[Val],
     req: Option<&Arc<ReqData>>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    build_args_for(py, route, values, req, None)
+}
+
+/// `request`: the Request object, if there is one already.
+fn build_args_for<'py>(
+    py: Python<'py>,
+    route: &Route,
+    values: &[Val],
+    req: Option<&Arc<ReqData>>,
+    mut request: Option<Py<PyRequest>>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let mut args: Vec<Bound<'py, PyAny>> = Vec::with_capacity(route.params.len());
-    let mut request: Option<Py<PyRequest>> = None;
     for (p, v) in route.params.iter().zip(values) {
         match v {
             Val::Request => {
@@ -3122,6 +3262,7 @@ fn build_args<'py>(
             Val::Raw(_) => return Err(PyRuntimeError::new_err("the body was not parsed")),
             Val::Py(o) => args.push(o.bind(py).clone()),
             Val::Json(j) => args.push(typed_to_py(py, &p.kind, j)?),
+            Val::Invalid => args.push(py.import("salama")?.getattr("_INVALID")?),
             Val::Missing => match &p.default {
                 Some(d) => args.push(d.bind(py).clone()),
                 None => args.push(py.None().into_bound(py)),
@@ -3177,6 +3318,15 @@ fn cookies_of(out: &Bound<'_, PyAny>) -> PyResult<Vec<HeaderValue>> {
     cookies.iter().map(|c| HeaderValue::from_str(c).map_err(|e| PyValueError::new_err(e.to_string()))).collect()
 }
 
+/// The content-type of a media type: text is always UTF-8 here.
+#[pyfunction]
+fn with_charset(media_type: String) -> String {
+    if media_type.starts_with("text/") && !media_type.contains("charset") && media_type != "text/event-stream" {
+        return media_type + "; charset=utf-8";
+    }
+    media_type
+}
+
 /// salama.Response: status_code, headers, body (bytes/str) or content (JSON), media_type.
 fn encode_response(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
     let (r, bytes) = encode_parts(out)?;
@@ -3206,7 +3356,7 @@ fn response_parts<'py>(out: &Bound<'py, PyAny>) -> PyResult<(u16, Vec<(Bound<'py
 fn encode_parts(out: &Bound<'_, PyAny>) -> PyResult<(Response<()>, Vec<u8>)> {
     let status = StatusCode::from_u16(out.getattr("status_code")?.extract()?)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let body = out.getattr("body")?;
+    let body = out.getattr("_body")?; // `body` is a property: it encodes the content
     let (bytes, default_type): (Vec<u8>, &'static str) = if !body.is_none() {
         if let Ok(b) = body.cast::<PyBytes>() {
             (b.as_bytes().to_vec(), "application/octet-stream")
@@ -3233,7 +3383,7 @@ fn encode_parts(out: &Bound<'_, PyAny>) -> PyResult<(Response<()>, Vec<u8>)> {
         let mt: String = media_type.extract()?;
         r.headers_mut().insert(
             CONTENT_TYPE,
-            HeaderValue::from_str(&mt).map_err(|e| PyValueError::new_err(e.to_string()))?,
+            HeaderValue::from_str(&with_charset(mt)).map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
     }
     if media_type.is_none() && bytes.is_empty() {
@@ -3587,6 +3737,7 @@ fn serve(
 fn salama_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(response_parts, m)?)?;
+    m.add_function(wrap_pyfunction!(with_charset, m)?)?;
     m.add_function(wrap_pyfunction!(cache_configure, m)?)?;
     m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;
     m.add_function(wrap_pyfunction!(cache_stats, m)?)?;

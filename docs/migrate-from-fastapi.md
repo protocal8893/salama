@@ -22,7 +22,7 @@ app = Salama(title="Shop")
 ```
 
 The modules have the same names: `salama.responses`, `.status`, `.exceptions`, `.testclient`, `.staticfiles`,
-`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect`. Names imported from
+`.concurrency`, `.encoders`, `.security`, `.templating`, `.background`, `.middleware.cors`, `.middleware.gzip`, `.middleware.base`, `.middleware.sessions`, `.middleware.trustedhost`, `.middleware.httpsredirect`, `.requests`, `.routing`, `.sse`, `.types`. Names imported from
 `starlette` are found in the same places. A whole example: [`tests/ported/shop`](https://github.com/protocal8893/salama/tree/main/tests/ported/shop)
 is a FastAPI app that the tests run on salama with nothing changed but the imports.
 
@@ -38,6 +38,10 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 | `@app.exception_handler(MyError)`, also for `RequestValidationError` | same |
 | `app.frontend("/", directory="dist")` for a built React or Vue app, also on a router | same, from Rust; see the notes below for `dependencies=` and middleware |
 | `generate_unique_id_function=`, `operation_id=`, `fastapi.routing.APIRoute`, a loop over `app.routes` that sets `operation_id` | same, from `salama.routing` |
+| `APIRouter(route_class=MyRoute)` with its own `get_route_handler()`, `router.routes`, `add_api_route`, `router.url_path_for` | same |
+| a handler that yields: JSON lines, or events with `response_class=EventSourceResponse` and `ServerSentEvent` from `fastapi.sse` | same, from `salama.sse` |
+| `StaticFiles(html=True)` with a `404.html`; a subclass with its own `get_response()` | same; only the subclass runs in Python |
+| `response.body`, `await response(scope, receive, send)` in an ASGI middleware, `Request(scope)` | same; `Request(scope)` has no body |
 | `app.mount("/admin", admin_app)`: another `Salama` app with its own middleware, exception handlers and `/admin/docs` | same; its `lifespan` does not run either, and salama says so at startup |
 | `Jinja2Templates`, `TemplateResponse(request, "page.html", {...})`, `url_for` in templates (needs `jinja2`) | same |
 | SQLAlchemy (`Session` from a `yield` dependency, rows with `from_attributes`), PyJWT | same: [`tests/ported_blog`](https://github.com/protocal8893/salama/tree/main/tests/ported_blog) is a FastAPI app with both |
@@ -148,8 +152,9 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
   these headers.
 - **`request.url.path` is as it was sent:** `/a%20b`, where FastAPI gives `/a b`. Routes are matched the same
   way, so a check on the path in a middleware sees what the router sees.
+- **`TestClient(app)` without `with` runs the lifespan too**, at its first request; in FastAPI only `with TestClient(app)` does.
 - **A `str` returned from a handler is sent as text**, not as a quoted JSON string; `JSONResponse("hi")`
-  sends `"hi"` in quotes.
+  sends `"hi"` in quotes, and so does a route with `response_model=str`.
 - **In a `def` route**, an `async def` exception handler must not wait for anything.
 - **`response_model` (or `-> Model`) uses pydantic** to validate and filter the result (like FastAPI).
   Routes without it skip that step and encode the return value directly in Rust, which is faster;
