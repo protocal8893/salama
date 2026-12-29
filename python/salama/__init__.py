@@ -213,13 +213,14 @@ class BackgroundTasks:
     def _start(self) -> None:
         if not self.tasks:
             return
+        run = self if _WATCHED_TASKS is None else _watched(self)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:  # a `def` route, on a Rust thread
-            t = threading.Thread(target=lambda: asyncio.run(self()), name="salama-background")
+            t = threading.Thread(target=lambda: asyncio.run(run()), name="salama-background")
             t.start()  # not a daemon: the process waits for it before it exits
             return
-        task = _keep(loop.create_task(self()))
+        task = _keep(loop.create_task(run()))
         if not task.done():
             _BACKGROUND.add(task)
             task.add_done_callback(_BACKGROUND.discard)
@@ -250,6 +251,20 @@ def _then_sync(chunks: Any, background: Any):
 
 
 _BACKGROUND: set = set()  # running background tasks; shutdown waits for them
+_WATCHED_TASKS: set | None = None  # with a TestClient: an Event for each that is not done, for the client to wait for
+
+
+def _watched(tasks: BackgroundTasks) -> Callable:
+    done = threading.Event()
+    _WATCHED_TASKS.add(done)
+
+    async def run() -> None:
+        try:
+            await tasks()
+        finally:
+            _WATCHED_TASKS.discard(done)
+            done.set()
+    return run
 
 
 # ------------------------------------------------------------------ streamed responses

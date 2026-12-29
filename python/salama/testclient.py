@@ -11,6 +11,7 @@
 The app runs in this process, behind the real Rust server on a free local port, so tests see
 exactly what users get. It starts at the first request; `with TestClient(app) as client:` also
 runs the shutdown code at the end of the block. Changing `app.dependency_overrides` restarts it.
+A request returns once its background tasks are done, or after `timeout`.
 
     with client.websocket_connect("/ws") as ws:
         ws.send_text("hi")
@@ -26,12 +27,15 @@ import os
 import socket
 import struct
 import threading
+import time
 from typing import Any
 
 try:
     import httpx
 except ImportError:
     raise ImportError("salama.testclient needs httpx: pip install httpx") from None
+
+import salama
 
 from . import WebSocketDisconnect, _WS_WATCH, _listen, salama_core
 
@@ -89,10 +93,21 @@ class TestClient(httpx.Client):
         self.app = app
         self._server: _Server | None = None
         self._overrides: list = []
+        if salama._WATCHED_TASKS is None:
+            salama._WATCHED_TASKS = set()
         super().__init__(headers={"user-agent": "testclient", **(headers or {})}, cookies=cookies,
                          base_url=base_url, follow_redirects=follow_redirects, timeout=timeout,
                          transport=_Transport(self), trust_env=False)
         atexit.register(self._stop)
+
+    def send(self, request: httpx.Request, *, stream: bool = False, **kw: Any) -> httpx.Response:
+        r = super().send(request, stream=stream, **kw)
+        if not stream:  # the tasks were started before the answer was sent
+            limit = self.timeout.read
+            end = None if limit is None else time.monotonic() + limit
+            for done in list(salama._WATCHED_TASKS):
+                done.wait(None if end is None else max(0.0, end - time.monotonic()))
+        return r
 
     def _port(self) -> int:
         if self._server is not None and self._overrides != self.app._overrides():

@@ -1197,6 +1197,51 @@ def port_tests(check) -> None:
               {"url": "http://a.example/x", "secret": "**********", "day": 86400.0})
     check("port: on_event; shutdown waits for background tasks", ran, ["up", "work", "down"])
 
+    import threading
+    from salama import BackgroundTasks, JSONResponse, StreamingResponse
+    from salama.background import BackgroundTask
+    app, ran, release = Salama(), [], threading.Event()
+
+    def later(name: str) -> None:
+        time.sleep(0.2)
+        ran.append(name)
+
+    @app.get("/def")
+    def in_thread(tasks: BackgroundTasks):
+        tasks.add_task(later, "def")
+
+    @app.get("/async")
+    async def on_loop(tasks: BackgroundTasks):
+        tasks.add_task(later, "async 1")
+        tasks.add_task(later, "async 2")
+
+    @app.get("/response")
+    async def in_response():
+        return JSONResponse({}, background=BackgroundTask(later, "response"))
+
+    @app.get("/stream")
+    async def in_stream():
+        async def parts():
+            yield "a"
+        return StreamingResponse(parts(), background=BackgroundTask(later, "stream"))
+
+    @app.get("/endless")
+    async def endless(tasks: BackgroundTasks):
+        tasks.add_task(release.wait, 20)
+
+    seen = []
+    with TestClient(app) as c:
+        for path in ("/def", "/async", "/response", "/stream"):
+            c.get(path)
+            seen.append(ran[:])
+            ran.clear()
+        c.timeout = 2
+        c.get("/endless")
+        seen.append(release.is_set())
+        release.set()
+    check("port: TestClient waits for background tasks, up to its timeout", seen,
+          [["def"], ["async 1", "async 2"], ["response"], ["stream"], False])
+
 
 def form_tests(check) -> None:
     """Form(), File(), UploadFile, form models and request.form()."""
