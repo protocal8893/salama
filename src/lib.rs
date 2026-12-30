@@ -3290,13 +3290,11 @@ fn call_named<'py>(py: Python<'py>, route: &Route, args: &[Bound<'py, PyAny>]) -
 }
 
 fn encode_result(out: &Bound<'_, PyAny>) -> PyResult<Resp> {
-    if let Ok(s) = out.cast::<PyString>() {
-        return Ok(respond(StatusCode::OK, "text/plain; charset=utf-8", s.to_str()?.to_owned()));
-    }
     if let Ok(b) = out.cast::<PyBytes>() {
         return Ok(respond(StatusCode::OK, "application/octet-stream", b.as_bytes().to_vec()));
     }
-    if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>()) {
+    // a returned str is JSON too, as in FastAPI; text is PlainTextResponse or Response
+    if !(out.is_instance_of::<PyDict>() || out.is_instance_of::<PyList>() || out.is_instance_of::<PyString>()) {
         if out.hasattr("__salama_stream__")? {
             return stream::encode_streaming(out);
         }

@@ -1981,7 +1981,7 @@ def asgi_tests(check) -> None:
             for i in range(40):
                 x = f"{k}-{i}"
                 r = c.get("/id" if i % 2 else "/id-sync", headers={"x-id": x})
-                if r.text != x or r.headers.get("x-pass") != "1":
+                if r.json() != x or r.headers.get("x-pass") != "1":
                     wrong.append((x, r.status_code, r.text))
         threads = [threading.Thread(target=many, args=(k,)) for k in range(8)]
         [t.start() for t in threads]
@@ -2008,7 +2008,7 @@ def asgi_tests(check) -> None:
             cut = True
         check("asgi: a stream that breaks is cut", cut, True)
         r = c.get("/relay", headers={"x-up": host})
-        check("asgi: ProxyStream", [r.text, r.headers.get("x-pass")], ["up", "1"])
+        check("asgi: ProxyStream", [r.json(), r.headers.get("x-pass")], ["up", "1"])
         with c.websocket_connect("/ws", headers={"x-id": "!"}) as ws:
             ws.send_text("hi")
             check("asgi: publish past the middleware", ws.receive_text(), "hi!")
@@ -2442,15 +2442,15 @@ def guards_tests(check) -> None:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["Example.com", "*.wild.org", "www.site.com", "[::1]"])
         with TestClient(app) as c:
             port = c._port()
-            for host, want in (("example.com", [200, None, "1"]), ("EXAMPLE.com:81", [200, None, "1"]), ("a.wild.org", [200, None, "1"]),
-                               ("a.b.wild.org:5", [200, None, "1"]), ("[::1]:80", [200, None, "1"]), ("wild.org", bad), ("evilwild.org", bad),
+            for host, want in (("example.com", [200, None, '"1"']), ("EXAMPLE.com:81", [200, None, '"1"']), ("a.wild.org", [200, None, '"1"']),
+                               ("a.b.wild.org:5", [200, None, '"1"']), ("[::1]:80", [200, None, '"1"']), ("wild.org", bad), ("evilwild.org", bad),
                                ("evil.com", bad), ("evil.com/.wild.org", bad), ("example.com:x", bad), ("ex ample.com", bad), ("", bad), (None, bad),
                                ("site.com:8080", [307, "http://www.site.com:8080/a/1?q=%20", ""])):
                 check(f"guards: host {host}", _raw(port, "GET", "/a/1?q=%20", host), want)
             for name, method, path, more, body in (("static file", "GET", "/static/f.txt", {}, b""), ("cached answer", "GET", "/a/1?q=%20", {}, b""), ("mounted app", "GET", "/sub/s", {}, b""),
                                                    ("websocket", "GET", "/ws", up, b""), ("404", "GET", "/nope", {}, b""), ("upload", "POST", "/p", {}, b"x" * 300_000)):
                 check(f"guards: {name} of a wrong host", _raw(port, method, path, "evil.com", more, body), bad)
-            check("guards: the rest works", [_raw(port, "GET", "/static/f.txt", "example.com")[2], _raw(port, "GET", "/sub/s", "example.com")[2], _raw(port, "GET", "/ws", "example.com", up)[0]], ["file", "sub", 101])
+            check("guards: the rest works", [_raw(port, "GET", "/static/f.txt", "example.com")[2], _raw(port, "GET", "/sub/s", "example.com")[2], _raw(port, "GET", "/ws", "example.com", up)[0]], ["file", '"sub"', 101])
         app = build(tmp)
         app.add_middleware(HTTPSRedirectMiddleware)
         with TestClient(app) as c:
@@ -2459,7 +2459,7 @@ def guards_tests(check) -> None:
                                      ("/static/f.txt", "e.com", "https://e.com/static/f.txt"), ("/sub/s?x=1", "e.com", "https://e.com/sub/s?x=1")):
                 check(f"guards: https for {host}{path}", _raw(port, "GET", path, host), [307, want, ""])
             check("guards: websocket to wss", _raw(port, "GET", "/ws", "e.com", up)[:2], [307, "wss://e.com/ws"])
-            check("guards: already https at the proxy", _raw(port, "GET", "/a/1", "e.com", {"X-Forwarded-Proto": "https"}), [200, None, "1"])
+            check("guards: already https at the proxy", _raw(port, "GET", "/a/1", "e.com", {"X-Forwarded-Proto": "https"}), [200, None, '"1"'])
         app = Salama(trusted_proxies=["10.0.0.1"])
         app.add_middleware(HTTPSRedirectMiddleware)
         with TestClient(app) as c:
@@ -2647,7 +2647,7 @@ def session_tests(check) -> None:
         except AssertionError as e:
             return str(e)[:27]
     with TestClient(app) as c:
-        check("session: not installed", c.get("/").text, "SessionMiddleware must be i")
+        check("session: not installed", c.get("/").json(), "SessionMiddleware must be i")
     for bad in ({"secret_key": ""}, {"secret_key": "x", "same_site": "Lux"}):
         try:
             Salama().add_middleware(SessionMiddleware, **bad)

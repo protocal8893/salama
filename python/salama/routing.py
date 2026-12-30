@@ -6,7 +6,7 @@ import inspect
 import re
 from typing import Any, Callable, Iterable, Iterator
 
-from . import _MISSING, APIRouter, Depends, ProxyStream, Response, SalamaError, StreamingResponse, _hints, _holds_response
+from . import _MISSING, APIRouter, Depends, ProxyStream, Response, SalamaError, StreamingResponse, _hints, _holds_response, _response_of
 
 __all__ = ["APIRoute", "APIRouter", "APIWebSocketRoute", "Route", "WebSocketRoute", "iter_route_contexts"]
 
@@ -176,7 +176,7 @@ def _as_response(out: Any) -> Any:
         return out
     from . import salama_core
     from ._asgi import _response
-    r = out if isinstance(out, Response) else Response(out)
+    r = out if isinstance(out, Response) else _response_of(out)
     status, raw, body = salama_core.response_parts(r)
     return _response(status, raw, bytes(body), background=r.background)
 

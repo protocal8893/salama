@@ -153,8 +153,8 @@ Run with `salama run main:app` instead of `uvicorn main:app`.
 - **`request.url.path` is as it was sent:** `/a%20b`, where FastAPI gives `/a b`. Routes are matched the same
   way, so a check on the path in a middleware sees what the router sees.
 - **`TestClient(app)` without `with` runs the lifespan too**, at its first request; in FastAPI only `with TestClient(app)` does.
-- **A `str` returned from a handler is sent as text**, not as a quoted JSON string; `JSONResponse("hi")`
-  sends `"hi"` in quotes, and so does a route with `response_model=str`.
+- **A `str` returned from a handler is JSON**, `"hi"` in quotes, as in FastAPI. Up to salama 0.0.17 it was sent as
+  text; for text, use `response_class=PlainTextResponse` (or `HTMLResponse`), or return `Response("hi")`.
 - **In a `def` route**, an `async def` exception handler must not wait for anything.
 - **`response_model` (or `-> Model`) uses pydantic** to validate and filter the result (like FastAPI).
   Routes without it skip that step and encode the return value directly in Rust, which is faster;

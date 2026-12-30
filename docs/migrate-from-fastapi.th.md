@@ -147,8 +147,9 @@ app = Salama(title="Shop")
   ตรวจ (`pattern=`, validator) ส่วน FastAPI รวมไว้ใน 422 เดียว
 - **error ที่ไม่มีใครจัดการ** ได้ `{"detail": "Internal Server Error"}` ไม่ใช่ข้อความล้วน
 - **`TestClient(app)` ที่ไม่ใช้ `with` ก็รัน lifespan** ตอนส่งคำขอแรก ส่วน FastAPI รันเฉพาะ `with TestClient(app)`
-- **handler ที่ return `str` จะส่งเป็นข้อความธรรมดา** ไม่ใช่ JSON ที่มีเครื่องหมายคำพูด ถ้าต้องการแบบ JSON ใช้
-  `JSONResponse("hi")` หรือใส่ `response_model=str` ให้ route
+- **handler ที่ return `str` จะส่งเป็น JSON** คือ `"hi"` ที่มีเครื่องหมายคำพูด เหมือน FastAPI (salama ถึงรุ่น 0.0.17 ส่งเป็น
+  ข้อความธรรมดา) ถ้าต้องการข้อความธรรมดา ใส่ `response_class=PlainTextResponse` (หรือ `HTMLResponse`) ให้ route
+  หรือ return `Response("hi")`
 - **ใน route แบบ `def`** exception handler ที่เป็น `async def` ต้องไม่รออะไร (`await`)
 - **`response_model` (หรือ `-> Model`) ใช้ pydantic** ตรวจและกรองค่าที่ return (เหมือน FastAPI) route ที่ไม่ใส่จะข้ามขั้นนี้
   และแปลงเป็น JSON ใน Rust โดยตรง ซึ่งเร็วกว่า ถ้าใส่ `-> Model` แต่ไม่อยากให้กรอง ใช้ `response_model=None`

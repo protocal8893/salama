@@ -169,6 +169,11 @@ class JSONResponse(Response):
         super().__init__(content, status_code, headers, media_type or "application/json", body, background)
 
 
+def _response_of(out: Any, status_code: int = 200) -> Response:
+    """What a handler returned, as a response: a str is JSON, as in FastAPI."""
+    return (JSONResponse if isinstance(out, str) else Response)(out, status_code=status_code)
+
+
 class PlainTextResponse(Response):
     def __init__(self, content: str = "", status_code: int = 200, headers: dict | None = None,
                  media_type: str | None = None, background: Any = None):
@@ -1884,7 +1889,7 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
     response_class = meta["response_class"]
     force_json = response_class is not None and issubclass(response_class, JSONResponse)
     if force_json:
-        response_class = None  # JSON is what happens anyway, except for a str
+        response_class = None  # JSON is what happens anyway
     dump = {"mode": "json", "by_alias": meta["by_alias"], **{k: True for k in meta["exclude"]}, **meta["fields"]}
     # a plain JSON answer: pydantic writes the text itself (middleware sees it as RawJSON)
     straight = status_code == 200 and response_class is None and response_param is None and not force_json
@@ -1905,10 +1910,8 @@ def _wrap_output(fn: Callable, with_deps: Callable, adapter: Any, meta: dict, na
             code = (resp.status_code if resp is not None else None) or status_code
             if response_class is not None:
                 out = response_class(out, status_code=code)
-            elif isinstance(out, str) and (force_json or adapter is not None):  # with a response_model it is JSON
-                out = JSONResponse(out, status_code=code)
             elif code != 200 or resp is not None:
-                out = Response(out, status_code=code)
+                out = _response_of(out, code)
             if resp is not None:
                 out.headers.update(resp.headers)
                 out._cookies.extend(resp._cookies)
@@ -3342,7 +3345,7 @@ class Salama(_RouteMethods):
         found = self._scope_route(inner or self, method, path) if asgi else None
 
         def to_response(out: Any) -> Response:
-            return out if isinstance(out, (Response, StreamingResponse, ProxyStream)) else Response(content=out)
+            return out if isinstance(out, (Response, StreamingResponse, ProxyStream)) else _response_of(out)
 
         if is_async or any_async_mw:
             async def wrapped(**values):
@@ -3483,7 +3486,7 @@ class Salama(_RouteMethods):
             if error is not None:
                 out = error._salama_as_response()
             elif not isinstance(out, (Response, StreamingResponse, ProxyStream)):
-                out = Response(content=out)
+                out = _response_of(out)
             return self._sessions.save(session, out)
 
         if is_async:

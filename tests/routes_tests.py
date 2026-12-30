@@ -48,7 +48,7 @@ def against_fastapi(check) -> None:
 def by_hand(check) -> None:
     import salama
     from salama import APIRouter, NoMatchFound, Request, Response, Salama
-    from salama.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+    from salama.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
     from salama.staticfiles import StaticFiles
     from salama.testclient import TestClient
 
@@ -116,7 +116,24 @@ def by_hand(check) -> None:
 
         @app.get("/text")
         def text():
+            return 'ชา "x"\n'
+
+        @app.post("/text", status_code=201)
+        async def text_201():
             return "tea"
+
+        @app.put("/text")
+        def text_with(response: Response):
+            response.headers["x-a"] = "1"
+            return "tea"
+
+        @app.patch("/text", response_class=PlainTextResponse)
+        def text_plain():
+            return "tea"
+
+        @app.delete("/text")
+        def text_response():
+            return Response("tea")
 
         @app.get("/cookie")
         def cookie(response: Response):
@@ -149,10 +166,13 @@ def by_hand(check) -> None:
                 r = c.request(method, path, **kw)
                 return [r.status_code, r.headers.get("content-type", "").split(";")[0], r.text]
 
-            check("router.url_path_for", get("/api/items/where/x")[2], "/items/5")
+            check("router.url_path_for", get("/api/items/where/x")[2], '"/items/5"')
             check("response_model=str is JSON", get("/slug"), [200, "application/json", '"tea"'])
             check("response_model=str, status", get("/slug", "POST"), [201, "application/json", '"te\\"a"'])
-            check("a str without a model is text", get("/text"), [200, "text/plain", "tea"])
+            check("a str is JSON", get("/text"), [200, "application/json", '"ชา \\"x\\"\\n"'])
+            for method, want in (("POST", [201, "application/json", '"tea"']), ("PUT", [200, "application/json", '"tea"']),
+                                 ("PATCH", [200, "text/plain", "tea"]), ("DELETE", [200, "text/plain", "tea"])):
+                check(f"a str: {method}", get("/text", method), want)
             check("partitioned cookies", ["; Partitioned" in v for v in c.get("/cookie").headers.get_list("set-cookie")], [True, True])
             for kind, want in (("space", "attachment; filename*=utf-8''a%20b.css"), ("plain", 'attachment; filename="a.css"'),
                                ("inline", 'inline; filename="a.css"')):
