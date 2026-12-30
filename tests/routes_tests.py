@@ -143,6 +143,7 @@ def by_hand(check) -> None:
         app.mount("/plain", StaticFiles(directory=site, html=True))
         app.mount("/no404", StaticFiles(directory=site))
 
+        before = list(salama._LOOPS)  # a client that another section left open
         with TestClient(app, follow_redirects=False) as c:
             def get(path, method="GET", **kw):
                 r = c.request(method, path, **kw)
@@ -180,7 +181,7 @@ def by_hand(check) -> None:
             for n in (1.6778336978210935, 4.4215825892125356, 5e-324, 1.7976931348623157e308, 0.1):
                 check(f"JSON keeps every digit of {n}", c.post("/number", json={"n": n}).json(), {"n": n})
             c.get("/task")
-            loops = list(salama._LOOPS)
+            loops = [x for x in salama._LOOPS if x not in before]
         check("the event loops are closed at shutdown", [bool(loops), all(x.is_closed() for x in loops)], [True, True])
         check("tasks still running at shutdown are cancelled", ended, ["cancelled"])
 
