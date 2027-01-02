@@ -3396,9 +3396,13 @@ def main() -> None:
         from routes_tests import routes_tests
         routes_tests(check)
 
+    def migrate(check) -> None:
+        from migrate_tests import migrate_tests
+        migrate_tests(check)
+
     sections = {"basic": basic_tests, "errors": startup_errors, "phase1": phase1_tests, "cache": cache_tests,
                 "audit": audit_tests, "images": images_tests, "db": database, "lifespan": lifespan_tests,
-                "slow_start": slow_start_tests, "stall": stall_tests, "numbers": numbers_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests, "routes": routes}
+                "slow_start": slow_start_tests, "stall": stall_tests, "numbers": numbers_tests, "stream": stream_tests, "ws": websockets, "port": port_tests, "form": form_tests, "security": security_tests, "request": request_tests, "links": links_tests, "compat": compat_tests, "mount": mount_tests, "ported": ported_tests, "blog": blog_tests, "answer": answer_tests, "guards": guards_tests, "session": session_tests, "frontend": frontend_tests, "asgi": asgi_tests, "loops": loops_tests, "cli": cli_tests, "migrate": migrate, "routes": routes}
     names = sys.argv[1:] or list(sections)  # python tests/test_app.py [section ...]
     for name in names:
         try:

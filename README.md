@@ -69,6 +69,9 @@ from fastapi import FastAPI, Depends     # before
 from salama import Salama, Depends       # after
 ```
 
+`salama migrate .` changes the imports of a whole project and lists what to look at by hand. It only shows the
+changes until you add `--write`.
+
 The backend of [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) was tried this
 way: with only its imports changed, its own 58 tests pass on salama. SQLAlchemy (sync and async), SQLModel, PyJWT,
 Jinja2 and Sentry were tried too.

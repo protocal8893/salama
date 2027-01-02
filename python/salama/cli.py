@@ -1,4 +1,4 @@
-"""Command line: `salama run main:app`, `salama new myapi`, `salama --version`.
+"""Command line: `salama run main:app`, `salama new myapi`, `salama migrate .`, `salama --version`.
 
 Also available as `python -m salama ...`.
 """
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import io
 import os
 import subprocess
 import sys
@@ -222,12 +223,24 @@ def main(argv: list[str] | None = None) -> None:
     new = sub.add_parser("new", help="create a starter project, e.g. `salama new myapi`")
     new.add_argument("name")
 
+    move = sub.add_parser("migrate", help="move a FastAPI project to salama, e.g. `salama migrate .` (shows the changes first)")
+    move.add_argument("path", help="a folder or a .py file")
+    move.add_argument("--write", action="store_true", help="change the files (without it they are only read)")
+
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_help()
         return
     if args.cmd == "new":
         _new(args.name)
+        return
+    if args.cmd == "migrate":
+        from .migrate import migrate
+        for stream in (sys.stdout, sys.stderr):  # a console or a pipe that cannot show every letter of the project
+            if isinstance(stream, io.TextIOWrapper):
+                stream.reconfigure(errors="replace")
+        if code := migrate(args.path, args.write):
+            sys.exit(code)
         return
     if args.reload:
         _reload_loop(args)

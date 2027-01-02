@@ -7,6 +7,16 @@ differs, and what is not there yet.
 
 ## 1. Change the imports
 
+`salama migrate` does it for a whole project (new in 0.0.19):
+
+```
+salama migrate .            # shows the changes, and what to look at by hand
+salama migrate . --write    # changes the files
+```
+
+It reads the files without running them, and changes only the imports and the name `FastAPI`. An import that salama has
+nothing for stays as it is and is listed, and so are options, libraries and start commands that need a person. By hand:
+
 ```python
 # before
 from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status

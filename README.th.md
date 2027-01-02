@@ -37,7 +37,7 @@ HTTP request ─► Rust (hyper + tokio หลายเธรด)
 |---|---|
 | `src/lib.rs` | แกน Rust: server, router, validation, แปลงค่า Rust↔Python, JSON encoder |
 | `python/salama/__init__.py` | API ฝั่ง Python: `Salama`, `@app.get/post/put/delete`, `Query`, `Header`; แปลง type hints เป็น request plan และสร้าง OpenAPI 3.1 (`/openapi.json`) |
-| `python/salama/cli.py` | คำสั่ง `salama run` (`--reload`, `--workers`, `--threads`) และ `salama new` |
+| `python/salama/cli.py` | คำสั่ง `salama run` (`--reload`, `--workers`, `--threads`) `salama new` และ `salama migrate` (ย้ายแอปจาก FastAPI) |
 | `docs/` | คู่มือเริ่มต้นและการย้ายจาก FastAPI (ไทย / อังกฤษ) |
 | `.github/workflows/release.yml` | CI: build wheel ทุกระบบ (3.12, 3.13, 3.14, 3.14t), ทดสอบ wheel, ขึ้น PyPI เมื่อติด tag `v*` |
 | `examples/anime/seed/` | ข้อมูลทดสอบเว็บอนิเมะ: ดึงจาก AniList (`fetch_anilist.py`), ตรวจ trailer (`check_trailers.py`), สร้างผู้ใช้/รีวิว/คอมเมนต์จำลอง (`generate.py`) ใช้ทดสอบภายในเท่านั้น ดู `NOTICE.md` |

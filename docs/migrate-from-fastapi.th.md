@@ -6,6 +6,16 @@
 
 ## 1. เปลี่ยน import
 
+คำสั่ง `salama migrate` แก้ให้ทั้งโปรเจกต์ (มีตั้งแต่รุ่น 0.0.19):
+
+```
+salama migrate .            # แสดงจุดที่จะแก้ และจุดที่ต้องดูเอง
+salama migrate . --write    # แก้ไฟล์จริง
+```
+
+คำสั่งนี้อ่านไฟล์โดยไม่รันโค้ด และแก้เฉพาะ import กับชื่อ `FastAPI` ถ้า import ไหนยังไม่มีใน salama จะปล่อยไว้ตามเดิมแล้วแจ้งให้ทราบ
+รวมถึงตัวเลือก ไลบรารี และคำสั่งเปิดเซิร์ฟเวอร์ที่ต้องแก้เอง ถ้าอยากแก้เองทั้งหมด ทำแบบนี้:
+
 ```python
 # เดิม
 from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
